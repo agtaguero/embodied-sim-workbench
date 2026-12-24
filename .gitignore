@@ -1,0 +1,40 @@
+# Private local state and build inputs
+/.local/
+/.local-data/
+/.cache/
+/.materials/
+/.models/
+/.runtimes/
+/backups/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.kubeconfig
+/deploy/sites/*.local.*
+/deploy/sites/private/
+
+# Python and browser tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+node_modules/
+/apps/web/dist/
+playwright-report/
+test-results/
+coverage/
+
+# Local build and test outputs
+/build/
+/dist/
+/out/
+*.log
+*.sqlite*
+.DS_Store
