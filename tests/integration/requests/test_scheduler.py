@@ -305,3 +305,33 @@ def test_device_capacity_and_priority_yield(site, enabled, tmp_path):
         site.call("POST", "runs/" + item.key[1] + "/actions/resume", code=409)
         gates.maintenance(db, "open")
         assert site.call("GET", "runs/" + item.key[1] + "/status")["paused"]
+
+
+def test_spurious_pod_and_revoked_owner_cannot_publish(site, enabled):
+    run = site.call("PUT", "requests/one", enabled.default)
+    with site.db.session() as db:
+        free(db, registered(site, db, "prepare"), "succeeded")
+        item = registered(site, db, "device")
+        uid = site.tokens["worker"].uid
+        bind(db, item.key, item.attempt, uid, False)
+        with pytest.raises(ValueError):
+            bind(db, item.key, item.attempt, uuid4().hex, False)
+        prepare(
+            site,
+            Binding(
+                project_id=site.project,
+                run_id=run["run_id"],
+                attempt_id=item.attempt,
+                pod_uid=uid,
+                config_sha256=run["config_sha256"],
+            ),
+        )
+        site.tokens["unrelated"] = Pod(uuid4().hex)
+        site.call("POST", "uploads/part0/commit", who="unrelated", code=403)
+        db.execute(
+            "UPDATE project_members SET access='reader' WHERE project=%s AND subject=%s",
+            (site.project, site.tokens["owner"].subject),
+        )
+        site.call("POST", "uploads/part0/commit", who="worker", code=403)
+        free(db, item, "interrupted")
+        assert not site.call("GET", "runs/" + run["run_id"])["results"]
