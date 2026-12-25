@@ -207,3 +207,17 @@ def test_only_pinned_gpu_configurations(trial):
     data["inputs"]["images"]["policy"] = "localhost/policy:latest"
     with pytest.raises(ValueError):
         Trial.model_validate(data)
+
+
+@pytest.mark.parametrize(("prep", "data"), [(True, False), (False, True), (False, False)])
+def test_packaged_workers_never_shadow_image_code(trial, prep, data):
+    packed = trial.model_copy(update={"packaged": True})
+    pod = specification(packed, "run", "attempt", prep, data=data, start=1)["spec"]["template"][
+        "spec"
+    ]
+    assert not any(v["name"] == "code" for v in pod["volumes"])
+    for role in pod["containers"]:
+        assert "@sha256:" in role["image"]
+        assert not any(v["mountPath"] == "/code" for v in role["volumeMounts"])
+        assert {"name": "WORK_INDEX", "value": "1"} in role["env"]
+    assert ("resourceClaims" in pod) == (not prep and not data)

@@ -36,6 +36,7 @@ class Trial(Contract):
     default: CreateRun
     selected: CreateRun
     recipe: Version | None = None
+    packaged: bool = False
 
     @model_validator(mode="after")
     def coherent(self) -> Self:

@@ -98,6 +98,7 @@ def prepare():
         default=plan(versions, inputs.images, False, resumable=scheduled),
         selected=plan(versions, inputs.images, True, resumable=scheduled),
         recipe=versions["data"] if scheduled else None,
+        packaged=site.get("packaged", False),
     )
     (CONFIG / "trial.json").write_bytes(trial.canonical_bytes())
     db = database()
