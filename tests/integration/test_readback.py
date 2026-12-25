@@ -10,6 +10,7 @@ from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 from openpi.training import config, data_loader
 from PIL import Image
 
+from contracts.api import Manifest
 from contracts.artifacts import Batch, Member
 from contracts.trajectory import Sidecar
 from workbench.execution.batches import check_batch
@@ -105,6 +106,7 @@ def test_native_time_feedback_terminal_and_png(prefixes):
                 Image.fromarray(rgb(seed, k, camera)).save(expected, format="PNG", compress_level=6)
                 assert rows[k][key]["bytes"] == expected.getvalue()
         last = sidecar.terminal
+        assert set(last.images) <= set(Manifest.from_batch(batch).members)
         assert last.raw_ns == origin + steps * PERIOD
         np.testing.assert_array_equal(last.state, state(seed, steps))
         for camera, file in enumerate(last.images):

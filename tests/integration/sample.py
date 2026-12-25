@@ -111,7 +111,7 @@ def write_sidecar(directory, task, record):
     )
     path = f"sidecars/{i}.json"
     (directory / path).write_bytes(sidecar.canonical_bytes())
-    return sidecar.trajectory_id, Member.measure(directory, path)
+    return sidecar.trajectory_id, Member.measure(directory, path), tuple(images)
 
 
 def snapshots(parent, task):
@@ -143,7 +143,7 @@ def snapshots(parent, task):
                 }
             )
         writer.save_episode()
-        trace_id, sidecar = write_sidecar(draft, task, record)
+        trace_id, sidecar, images = write_sidecar(draft, task, record)
         root = parent / f"prefix-{i}"
         shutil.copytree(draft, root)
         data = writer.meta.get_data_file_path(i)
@@ -167,7 +167,7 @@ def snapshots(parent, task):
             batch_index=i,
             results=(result,),
             metadata=tuple(Member.measure(root, "lerobot/" + p) for p in META),
-            attachments=(),
+            attachments=images,
             checkpoints=tuple(
                 Checkpoint(role=r, work_id=item.work_id, steps=steps)
                 for r in ("benchmark", "policy")

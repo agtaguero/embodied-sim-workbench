@@ -20,3 +20,15 @@ target "readback" {
   target = "readback"
   tags = ["workbench-contracts:readback"]
 }
+
+variable "REQUEST_WHEELS" { default = ".local/m12/wh" }
+
+target "requests" {
+  inherits = ["dev"]
+  contexts = {
+    pgbase = "docker-image://localhost/workbench-postgres:76500a7555b1"
+    requestwheels = REQUEST_WHEELS
+  }
+  target = "requests"
+  tags = ["workbench-contracts:requests"]
+}

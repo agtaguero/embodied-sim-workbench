@@ -1,0 +1,157 @@
+"""Compose the control API with a site-provided, fail-closed credential verifier."""
+
+import json
+from collections.abc import Callable
+from tempfile import SpooledTemporaryFile
+from typing import Annotated, BinaryIO
+
+import psycopg
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BeforeValidator
+
+from contracts import Id, Sha256, Version
+from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
+from contracts.artifacts import Batch
+from workbench.access import Conflict, Denied, Missing, Pod, User, member
+from workbench.execution import runs
+from workbench.resources.versions import Registry
+from workbench.storage.content import Mismatch
+
+
+def wire(model):
+    # FastAPI already decoded the body. Strict tuples accept arrays only in JSON mode.
+    return BeforeValidator(
+        lambda value: model.model_validate_json(json.dumps(value, allow_nan=False))
+    )
+
+
+def buffer():
+    with SpooledTemporaryFile(max_size=1024 * 1024) as stream:
+        yield stream
+
+
+def chunks(stream):
+    while block := stream.read(1024 * 1024):
+        yield block
+
+
+def create_app(registry: Registry, verify: Callable[[str], User | Pod | None]) -> FastAPI:
+    app = FastAPI(title="Workbench", version="1")
+    router = APIRouter(prefix="/v1/projects/{project}")
+
+    def credentials(token: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]):
+        original = None
+
+        def identify():
+            nonlocal original
+            identity = verify(token.credentials)
+            if not isinstance(identity, (User, Pod)) or (
+                original is not None and identity != original
+            ):
+                raise HTTPException(401, "invalid or expired identity")
+            original = identity
+            return identity
+
+        return identify
+
+    Auth = Annotated[Callable, Depends(credentials)]
+
+    @app.exception_handler(Denied)
+    def denied(request, exc):
+        return JSONResponse({"detail": "not authorized"}, 403)
+
+    @app.exception_handler(Missing)
+    def missing(request, exc):
+        return JSONResponse({"detail": "not found"}, 404)
+
+    @app.exception_handler(Conflict)
+    def conflict(request, exc):
+        return JSONResponse({"detail": str(exc)}, 409)
+
+    @app.exception_handler(Mismatch)
+    def mismatch(request, exc):
+        return JSONResponse({"detail": "missing or conflicting content"}, 409)
+
+    @app.exception_handler(psycopg.Error)
+    @app.exception_handler(BotoCoreError)
+    @app.exception_handler(ClientError)
+    def unavailable(request, exc):
+        if isinstance(exc, ClientError) and exc.response["Error"]["Code"] == "NoSuchKey":
+            return JSONResponse({"detail": "staged member missing"}, 409)
+        return JSONResponse({"detail": "storage status unknown, recheck original request"}, 503)
+
+    @router.put("/versions/{version_id}/external")
+    def register(project: Id, version_id: Id, body: External, auth: Auth) -> Inventory:
+        return registry.register(project, auth, version_id, body)
+
+    @router.get("/versions/{version_id}")
+    def inventory(project: Id, version_id: Id, auth: Auth) -> Inventory:
+        return registry.inspect(project, auth(), version_id)
+
+    @router.get("/versions/{version_id}/members/{index}", response_class=StreamingResponse)
+    def read(
+        project: Id,
+        version_id: Id,
+        index: int,
+        sha256: Sha256,
+        auth: Auth,
+        stream: Annotated[BinaryIO, Depends(buffer)],
+    ):
+        ref = Version(version_id=version_id, sha256=sha256)
+        registry.read(project, auth, ref, index, stream)
+        return StreamingResponse(chunks(stream), media_type="application/octet-stream")
+
+    @router.delete("/versions/{version_id}")
+    def hide(project: Id, version_id: Id, auth: Auth) -> Inventory:
+        return registry.change(project, auth(), version_id)
+
+    @router.put("/versions/{version_id}/protection")
+    def protect(project: Id, version_id: Id, enabled: bool, auth: Auth) -> Inventory:
+        return registry.change(project, auth(), version_id, protect=enabled)
+
+    @router.put("/uploads/{upload_id}")
+    def reserve(
+        project: Id, upload_id: Id, body: Annotated[Upload, wire(Upload)], auth: Auth
+    ) -> Version:
+        return registry.reserve(project, auth(), upload_id, body)
+
+    @router.put("/batches/{upload_id}")
+    def batch(
+        project: Id, upload_id: Id, body: Annotated[Batch, wire(Batch)], auth: Auth
+    ) -> Version:
+        return registry.reserve(project, auth(), upload_id, body)
+
+    @router.post("/uploads/{upload_id}/members/{index}")
+    def stage(project: Id, upload_id: Id, index: int, auth: Auth) -> Grant:
+        return registry.grant(project, auth(), upload_id, index)
+
+    @router.post("/uploads/{upload_id}/commit")
+    def commit(project: Id, upload_id: Id, auth: Auth) -> Version:
+        return registry.publish(project, auth, upload_id)
+
+    @router.put("/requests/{key}")
+    def create(
+        project: Id, key: Id, body: Annotated[CreateRun, wire(CreateRun)], auth: Auth
+    ) -> Run:
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            return runs.create(db, project, actor, key, body)
+
+    @router.get("/runs/{run_id}")
+    def get(project: Id, run_id: Id, auth: Auth) -> Run:
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            member(db, project, actor)
+            return runs.snapshot(db, project, run_id)
+
+    @router.post("/runs/{run_id}/cancel")
+    def cancel(project: Id, run_id: Id, auth: Auth) -> Run:
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            return runs.cancel(db, project, actor, run_id)
+
+    app.include_router(router)
+    return app

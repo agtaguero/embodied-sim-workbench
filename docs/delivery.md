@@ -14,16 +14,17 @@
 
 ## 开发与测试容器
 
-[Bake 定义](../deploy/images/docker-bake.hcl)面向 Linux amd64。两个目标共用已锁定的 Python 3.11.18 基础镜像和开发层，均为测试工具，不占业务目标。按[离线材料](#离线材料与仓库)和[卷预算](#容量与保留)检查后，在工程根目录操作。
+[Bake 定义](../deploy/images/docker-bake.hcl)面向 Linux amd64。三个目标共用已锁定的 Python 3.11.18 基础镜像和开发层，均为测试工具，不占业务目标。按[离线材料](#离线材料与仓库)和[卷预算](#容量与保留)检查后，在工程根目录操作。
 
 | 目标 | 只读构建输入 | 默认检查 |
 | --- | --- | --- |
 | `dev` | `BASE_OCI` 指向含指定清单的 OCI 目录，`WHEELS` 提供 [dev.lock](../deploy/images/dev.lock) 的 wheel | 契约和批次规则单元测试 |
-| `readback` | 同一 wheel 目录另备 [readback.lock](../deploy/images/readback.lock) 的 CPU 依赖，`SOURCES` 提供 [两个源码包](../deploy/images/sources.sha256)，修订见[轨迹契约](../contracts/trajectory/README.md#存储与读取) | 全部单元和集成测试 |
+| `readback` | 同一 wheel 目录另备 [readback.lock](../deploy/images/readback.lock) 的 CPU 依赖，`SOURCES` 提供 [两个源码包](../deploy/images/sources.sha256)，修订见[轨迹契约](../contracts/trajectory/README.md#存储与读取) | 单元与轨迹读回测试 |
+| `requests` | `REQUEST_WHEELS` 提供 [requests.lock](../deploy/images/requests.lock) 的 wheel，从 PostgreSQL 16.16 Bookworm 镜像复用 libpq 及依赖 | [请求与存储集成](../tests/integration/requests)，使用 `readback` 生成的合成快照 |
 
-先导出上述路径。只向构建器提供选定的输入，不传整个材料库。Buildx 要求确认工程外输入时，按实际目录给构建命令加 `--allow="fs.read=$WHEELS"` 和 `--allow="fs.read=$SOURCES"`。只构建开发层时不需要源码包目录。
+先导出上述路径。只向构建器提供选定的输入，不传整个材料库。Buildx 要求确认工程外输入时，按实际目录给构建命令加 `--allow="fs.read=$WHEELS"`、`--allow="fs.read=$SOURCES"` 和 `--allow="fs.read=$REQUEST_WHEELS"`。只构建开发层时不需要源码包目录。
 
-[Dockerfile](../deploy/images/Dockerfile.contracts)禁用安装联网，校验 wheel 和源码包摘要。缺件或不匹配时停止并补核材料。测试使用本地镜像，[脚本](../deploy/images/check.sh)只读挂载代码与测试目录，关闭网络，临时数据随容器退出释放。
+[Dockerfile](../deploy/images/Dockerfile.contracts)禁用安装联网，校验 wheel 和源码包摘要。缺件或不匹配时停止并补核材料。[轻量与读回检查](../deploy/images/check.sh)只读挂载代码与测试目录，关闭网络。完整软件回归还须运行下方的请求与存储检查。
 
 ```bash
 # 构建器支持 OCI layout 上下文时
@@ -31,8 +32,8 @@ docker buildx bake -f deploy/images/docker-bake.hcl --load dev readback
 
 # 仅运行轻量测试时可只构建 dev
 deploy/images/check.sh dev
-deploy/images/check.sh dev ruff check --select E4,E7,E9,F,I,B,UP,SIM contracts src workers tests
-deploy/images/check.sh dev ruff format --check --line-length 100 contracts src workers tests
+deploy/images/check.sh dev ruff check --select E4,E7,E9,F,I,B,UP,SIM apps contracts src workers tests
+deploy/images/check.sh dev ruff format --check --line-length 100 apps contracts src workers tests
 deploy/images/check.sh readback
 ```
 
@@ -49,6 +50,22 @@ test "$(docker image inspect "$base" --format '{{.Id}}')" = sha256:cf2dad23925ed
 docker buildx bake -f deploy/images/docker-bake.hcl --load \
   --set "*.contexts.pythonbase=docker-image://$base" dev readback
 ```
+
+请求与存储检查使用上面的本地 Python 标签和默认 Docker 驱动。`PG_OCI` 指向 PostgreSQL 16.16 Bookworm 的 linux/amd64 OCI 目录，`WEED` 指向[选型试验](m0.1-results.md#大对象受控发布)核验的 SeaweedFS 4.59 可执行文件。两者只读。两个基础镜像均为 Debian 12，使用 Psycopg 的 Python 实现和同发行版客户端库，避免混用 Python 3.10 二进制扩展。
+
+```bash
+set -euo pipefail
+pg=localhost/workbench-postgres:76500a7555b1
+if ! docker image inspect "$pg" >/dev/null 2>&1; then
+  regctl image export "ocidir://$PG_OCI@sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998" --name "$pg" | docker image load
+fi
+test "$(docker image inspect "$pg" --format '{{.Id}}')" = sha256:76500a7555b1f245546af93974bb208366013cf537fa3038f0bdd493efe0c612
+docker buildx bake -f deploy/images/docker-bake.hcl --load \
+  --set "*.contexts.pythonbase=docker-image://$base" requests
+deploy/images/requests.sh
+```
+
+[集成脚本](../deploy/images/requests.sh)在独立 Docker 内部网络创建空库及两个桶，不映射宿主端口。每次生成凭据，建桶、暂存写入和发布分用身份。服务与测试容器内存上限合计 8 GiB，数据库与对象目录分别用 512 MiB 和 2 GiB 临时内存卷。脚本退出时按容器和网络 ID 回收本次资源。异常中断须先确认归属再清理。测试数据可丢弃，退出不作为[存储停机](#对象存储维护)或恢复证据。
 
 ## 模块职责
 
