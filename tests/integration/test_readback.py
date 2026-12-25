@@ -222,6 +222,47 @@ def test_resealed_prefix_metadata(candidate, task, filename, message):
     reject(candidate, task, message)
 
 
+def post_at(side, ns):
+    # Reuse a complete synthetic observation so only the clock changes.
+    return {**side["terminal"], "relative_ns": ns, "raw_ns": side["origin_ns"] + ns}
+
+
+@pytest.mark.parametrize(
+    ("delay_ns", "post_offset_ns", "error"),
+    [
+        (0, None, None),
+        (1, None, "implicit post-observation"),
+        (100_000_000, None, "implicit post-observation"),
+        (100_000_000, -1, "invalid post-observation timestamp"),
+        (100_000_000, 0, None),
+    ],
+)
+def test_resealed_post_observation_timing(candidate, task, delay_ns, post_offset_ns, error):
+    root, first, raw = candidate
+    member = raw["results"][0]["trajectory"]["sidecar"]
+    path = root / member["path"]
+    side = json.loads(path.read_bytes())
+    # Keep both streams at 20 Hz. Delay delivery and execution, but not capture.
+    for frame in side["frames"]:
+        frame["available_ns"] += delay_ns
+        frame["applied_ns"] += delay_ns
+        frame["until_ns"] += delay_ns
+        for sample in frame["feedback"]:
+            sample["relative_ns"] += delay_ns
+            sample["raw_ns"] += delay_ns
+    side["terminal"] = post_at(side, side["frames"][-1]["until_ns"])
+    if post_offset_ns is not None:
+        for frame in side["frames"][:-1]:
+            frame["post"] = post_at(side, frame["until_ns"] + post_offset_ns)
+    path.write_text(json.dumps(side))
+    member.update(Member.measure(root, member["path"]).model_dump())
+    if error:
+        reject(candidate, task, error)
+    else:
+        sources, _ = source_inventory()
+        verify_snapshot(root, task.config, (first, Batch(**raw)), sources)
+
+
 @pytest.mark.parametrize(
     ("fault", "message"),
     [
@@ -260,6 +301,9 @@ def test_resealed_sidecar(candidate, task, fault, message):
         case "cadence":
             side["frames"][-1]["until_ns"] -= 1000
         case "duplicate_capture":
+            # Keep the previous post valid to test capture cadence independently.
+            previous = side["frames"][0]
+            previous["post"] = post_at(side, previous["until_ns"])
             frame["captured_ns"] = 0
             frame["raw_ns"] = side["origin_ns"]
         case "feedback":

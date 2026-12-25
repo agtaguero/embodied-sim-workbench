@@ -83,8 +83,12 @@ class Sidecar(Contract):
         for index, frame in enumerate(self.frames):
             if frame.step != index or frame.raw_ns != self.origin_ns + frame.captured_ns:
                 raise ValueError("misaligned frame or raw timestamp")
-            if index and frame.applied_ns != self.frames[index - 1].until_ns:
-                raise ValueError("discontinuous action intervals")
+            if index:
+                previous = self.frames[index - 1]
+                if frame.applied_ns != previous.until_ns:
+                    raise ValueError("discontinuous action intervals")
+                if previous.post is None and frame.captured_ns < previous.until_ns:
+                    raise ValueError("implicit post-observation predates action end")
             if any(s.raw_ns != self.origin_ns + s.relative_ns for s in frame.feedback):
                 raise ValueError("misaligned feedback timestamp")
             if frame.post:
