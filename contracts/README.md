@@ -13,11 +13,11 @@
 
 ## 项目请求
 
-通过 [Database.initialize](../src/workbench/storage/database.py) 在空库应用[首版结构](../src/workbench/storage/001.sql)。同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
+通过 [Database.initialize](../src/workbench/storage/database.py) 依次应用[首版结构](../src/workbench/storage/001.sql)和 [Job 记录](../src/workbench/storage/002.sql)。已有库只补齐未应用的迁移，同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
 
 1. `PUT versions/{id}/external` 仅接受库、条目和摘要。站点按项目限定可登记清单及材料或权重类型，原件缺失或变化时重新核验相同登记。成员路径按字符串升序排列且唯一，单文件版本取原始文件摘要，多文件版本取 `Manifest` 的规范摘要。
 2. `PUT uploads/{id}` 预约平台材料或权重，执行实例用 `PUT batches/{id}` 预约批次。上传 ID 即项目内版本 ID。按 `Manifest.from_batch` 列出本批文件，终止和后观测图片列入附件。对每个从零计数的成员请求 `POST uploads/{id}/members/{index}`，按返回长度向限时地址 PUT 暂存字节。调用 `POST uploads/{id}/commit` 后才可按版本和摘要读取。批次提交只登记结果及核验过的文件，轨迹可用性还需[独立读回](#批次读回)。
-3. `PUT requests/{key}` 固定配置、资源需求和原生来源版本。来源文件须在绑定的材料清单内。用 `GET runs/{id}` 查询已提交批次及续跑位置，`POST runs/{id}/cancel` 按[取消规则](../docs/architecture.md#任务生命周期)处理。未派发时直接取消，存在在途实例时先持久化意图。
+3. `PUT requests/{key}` 固定配置、资源需求和原生来源版本。预先提供的来源文件须在绑定的材料清单内。原生运行可不指定输入来源，此时按[同批来源](#批次读回)核验。用 `GET runs/{id}` 查询已提交批次及续跑位置，`POST runs/{id}/cancel` 按[取消规则](../docs/architecture.md#任务生命周期)处理。未派发时直接取消，存在在途实例时先持久化意图。
 4. 提交响应不明时，先查原版本或运行，沿用原 ID 和清单重试。只在原键缺失时补传。摘要或条件冲突时保留现场，身份失效后停止写入。按[受控发布](../docs/architecture.md#业务版本与对象发布)核验完成后再登记。
 5. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[手动回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。
 
@@ -29,10 +29,12 @@
 - 项目、运行、尝试、Pod UID 和配置摘要共同定位实例。[身份核验](../docs/architecture.md#实例身份与双容器退出)由调用方负责。进度序号在实例和角色内递增，进度不计作已提交结果。取消后的提交按[生命周期](../docs/architecture.md#任务生命周期)裁决。
 - `Observation` 关联原生载荷摘要，载荷沿用选定的原生接口。`ActionChunk.check_response` 对照当前请求检查实例、工作项、重置标识、步序、观测摘要和动作矩阵形状。重置后换标识、丢弃未执行动作。训练轨迹只记录实际执行量。
 
+[固定闭环试验](api/trial.py)从 `GET /trial` 取得两种协议模板，准备 Pod 从 `GET /preparation` 取得输入摘要，执行 Pod 从 `GET /instance` 取得绑定、留存项和本地核对信息。后两项均由[服务端](../apps/api/trial.py)复查投射令牌，等待绑定时返回 425。容器间使用[本机连接](../workers/common/session.py)，每段以四字节大端长度开头，上限 1 MiB。观测消息后跟 OpenPI 客户端编码的原生载荷。动作响应沿用同一游标。最后一次返回后由仿真端发送 `finish`，收到批次确认 `committed` 后发送 `stop`。任何一方提前断开均结束会话。
+
 ## 批次读回
 
 1. 按[顺序校验](../src/workbench/execution/batches.py)处理同一运行内从零开始的批次。已提交前缀由调用方提供，精确重发返回原记录，同号异内容、工作项乱序、角色边界不齐、续跑位置错误或失效实例新增提交均拒绝。样例按工作项种子和初始条件从回合边界重建。
-2. `Source` 按原生版本、文件、文件内回合与左闭右开的步区间定位。清单成员使用快照内的 POSIX 相对路径。只在受控且不可并发改写的目录中核对文件，拒绝符号链接。原生引用另与独立来源清单核对。
+2. `Source` 按原生版本、文件、文件内回合与左闭右开的步区间定位。清单成员使用快照内的 POSIX 相对路径。只在受控且不可并发改写的目录中核对文件，拒绝符号链接。预置来源另与独立来源清单核对。对于同批生成的原生来源，先确定上传 ID，按全批文件清单生成该 ID 的版本，来源必须引用这个版本及本批附件，回合号与工作项顺序一致，步区间为 `[0, steps)`。批次 JSON 不作为自身的文件成员。
 3. [轨迹检查](../workers/data/trajectory.py)使用本次前缀的最新元数据及各批已固定的回合文件。检查通过才接受新快照。失败时保留上次已确认的前缀，禁止把失败快照标为可用。无轨迹的原生结果可独立提交。
 
 [集成样例](../tests/integration/test_readback.py)用静态目录和内存中的批次前缀演示以上约束。[对象发布](../docs/architecture.md#业务版本与对象发布)、持久化事务与实例授权由业务入口另行执行。

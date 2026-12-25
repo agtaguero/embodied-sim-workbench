@@ -72,7 +72,7 @@ def authorize_upload(db, project, actor, row):
         if row["registered_at"]:
             instance(db, project, actor, batch.binding)
         else:
-            check_submission(db, project, actor, batch)
+            check_submission(db, project, actor, batch, row["id"])
     elif isinstance(actor, Pod) or actor.subject != row["owner_id"]:
         raise Denied
     if not row["registered_at"] and (
@@ -169,7 +169,7 @@ class Registry:
                     raise Conflict("upload already bound")
             else:
                 owner = (
-                    check_submission(db, project, actor, batch)
+                    check_submission(db, project, actor, batch, upload_id)
                     if batch
                     else member(db, project, actor, "write")
                 )

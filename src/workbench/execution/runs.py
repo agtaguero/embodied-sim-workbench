@@ -104,7 +104,9 @@ def create(db, project, actor, key, request: CreateRun):
 def cancel(db, project, actor, run_id):
     subject = member(db, project, actor, "write")
     db.execute(
-        """UPDATE runs SET state=CASE WHEN state='preparing' THEN 'cancelled'
+        """UPDATE runs SET state=CASE WHEN state='preparing' AND NOT EXISTS (
+        SELECT 1 FROM native_jobs j WHERE j.project=runs.project AND j.run_id=runs.id
+        AND j.released IS NULL) THEN 'cancelled'
         ELSE 'cancelling' END,cancelled_by=%s WHERE project=%s AND id=%s
         AND state IN ('preparing','running')""",
         (subject, project, run_id),
@@ -115,7 +117,7 @@ def cancel(db, project, actor, run_id):
     return snapshot(db, project, run_id)
 
 
-def check_submission(db, project, actor, batch: Batch):
+def check_submission(db, project, actor, batch: Batch, upload_id):
     run = instance(db, project, actor, batch.binding)
     if run["state"] != "running":
         raise Conflict("run not accepting submissions")
@@ -130,8 +132,19 @@ def check_submission(db, project, actor, batch: Batch):
         raise Conflict(str(exc)) from exc
     if not new:
         raise Conflict("batch already bound to another upload")
-    for result in batch.results:
+    generated = Manifest.from_batch(batch).version(upload_id)
+    offset = sum(len(entry.batch.results) for entry in history)
+    for index, result in enumerate(batch.results, offset):
         source = result.source
+        # Live runs produce a native score or recording in this very transaction.
+        if (
+            not request.sources
+            and source.version == generated
+            and source.member in batch.attachments
+        ):
+            if (source.episode, source.first_step, source.stop_step) != (index, 0, result.steps):
+                raise Conflict("inconsistent generated source")
+            continue
         if source.version not in request.sources:
             raise Denied
         row = db.execute(

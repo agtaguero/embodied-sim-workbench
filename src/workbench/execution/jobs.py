@@ -1,0 +1,189 @@
+"""Closed set of single-node trial Jobs. Site and immutable inputs come from bootstrap."""
+
+from dataclasses import dataclass
+
+from contracts.api.trial import Trial
+
+ROLES = {"benchmark": "workers.benchmarks.libero", "policy": "workers.policies.pi05"}
+PYTHON = "/opt/python/bin/python3"
+
+
+def specification(trial: Trial, run_id, attempt, preparation):
+    inputs = trial.inputs
+    name = ("prepare-" if preparation else "trial-") + attempt
+    labels = {"workbench-attempt": attempt}
+    volumes = [
+        {
+            "name": "identity",
+            "projected": {
+                "sources": [
+                    {
+                        "serviceAccountToken": {
+                            "path": "token",
+                            "audience": "workbench",
+                            "expirationSeconds": 600,
+                        }
+                    }
+                ]
+            },
+        }
+    ]
+    pod = dict(
+        automountServiceAccountToken=False,
+        restartPolicy="Never",
+        terminationGracePeriodSeconds=6,
+        serviceAccountName="prepare" if preparation else inputs.account,
+        nodeSelector={"kubernetes.io/hostname": inputs.node},
+        volumes=volumes,
+        containers=[],
+    )
+    security = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
+
+    def volume(key, path):
+        volumes.append(
+            {"name": key, "hostPath": {"type": "Directory", "path": trial.root + "/" + path}}
+        )
+
+    def mount(key, path=None, write=False):
+        return {
+            "name": key,
+            "mountPath": path or "/" + key,
+            **({} if write else {"readOnly": True}),
+        }
+
+    volume("code", "runtime/" + inputs.code)
+    volume("trust", "trust")
+    base = [mount(k) for k in ("identity", "trust", "code")]
+
+    def container(role, cmd, env, mounts, cpu, ram):
+        values = {
+            "RUN_ID": run_id,
+            "CONTROL": trial.control_url,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": "/tmp",
+            "XDG_CACHE_HOME": "/tmp/cache",
+            "GIT_PYTHON_REFRESH": "quiet",
+            **env,
+        }
+        limits = {"cpu": str(cpu), "memory": f"{ram}Gi"}
+        resources = {"requests": limits, "limits": limits}
+        if not preparation:
+            resources["claims"] = [{"name": "gpu"}]
+        pod["containers"].append(
+            dict(
+                name=role,
+                image=inputs.images[role],
+                command=cmd,
+                imagePullPolicy="IfNotPresent" if preparation else "Never",
+                securityContext=security,
+                volumeMounts=base + mounts,
+                resources=resources,
+                env=[dict(name=k, value=v) for k, v in values.items()]
+                + [dict(name="POD_UID", valueFrom={"fieldRef": {"fieldPath": "metadata.uid"}})],
+            )
+        )
+
+    if preparation:
+        volume("original", "original")
+        volume("config", "config")
+        volume("cache", "ready")
+        pod["initContainers"] = [
+            dict(
+                name="fetch-" + role,
+                image=inputs.images[role],
+                imagePullPolicy="IfNotPresent",
+                securityContext=security,
+                command=[
+                    PYTHON,
+                    "-I",
+                    "-c",
+                    "import glob,sys; sys.exit(bool(glob.glob('/dev/nvidia[0-9]*')))",
+                ],
+            )
+            for role in ROLES
+        ]
+        container(
+            "data",
+            ["python", "-u", "-m", "workers.data.prepare"],
+            {"PYTHONPATH": "/code"},
+            [mount("original"), mount("config"), mount("cache", write=True)],
+            2,
+            4,
+        )
+    else:
+        pod["resourceClaims"] = [dict(name="gpu", resourceClaimTemplateName="one-gpu")]
+        volumes.append({"name": "shared", "emptyDir": {"sizeLimit": "1Mi"}})
+        volume("out", "output")
+        base.extend(
+            [mount("shared", write=True), dict(mount("out", write=True), subPathExpr="$(POD_UID)")]
+        )
+        key = "ready/" + inputs.digest()
+        volume("verified", key)
+        base.append(dict(mount("verified", "/bundle-key"), subPath="ready"))
+        volume("benchmark", key + "/libero")
+        volume("policy", key + "/input")
+        common = {
+            "MINIMUM_MIB": str(trial.minimum_mib),
+            "BUNDLE_KEY": trial.inputs.digest(),
+            "TOKENIZERS_PARALLELISM": "false",
+        }
+        for role, module in ROLES.items():
+            path = "/code:/app:/app/packages/openpi-client/src:"
+            if role == "policy":
+                env = dict(
+                    PYTHONPATH=path + "/app/src",
+                    XLA_PYTHON_CLIENT_MEM_FRACTION="0.4",
+                    XLA_PYTHON_CLIENT_PREALLOCATE="true",
+                    XLA_FLAGS="--xla_gpu_autotune_level=0",
+                )
+                target = "/inputs"
+                cpu, ram = 5, 32
+            else:
+                target = "/app/third_party/libero"
+                env = dict(PYTHONPATH=path + target)
+                cpu, ram = 2, 8
+            container(
+                role,
+                [PYTHON, "-u", "-m", module],
+                {**common, **env, "ROLE": role},
+                [mount(role, target)],
+                cpu,
+                ram,
+            )
+    return dict(
+        apiVersion="batch/v1",
+        kind="Job",
+        metadata=dict(namespace=inputs.namespace, name=name, labels=labels),
+        spec=dict(backoffLimit=0, template=dict(metadata={"labels": labels}, spec=pod)),
+    )
+
+
+@dataclass
+class Startup:
+    """First observations on a monotonic clock. Queueing never consumes the startup budget."""
+
+    cpu: bool
+    timeout: float
+    scheduled: float | None = None
+    allocated: float | None = None
+    ready: float | None = None
+
+    @property
+    def start(self):
+        if self.cpu or self.scheduled is None:
+            return self.scheduled
+        return max(self.scheduled, self.allocated) if self.allocated is not None else None
+
+    def observe(self, now, scheduled, allocated, ready):
+        if scheduled and self.scheduled is None:
+            self.scheduled = now
+        if allocated and self.allocated is None:
+            self.allocated = now
+        if self.start is None:
+            return "waiting"
+        if self.ready is None:
+            if now - self.start >= self.timeout:
+                return "startup-timeout"
+            if ready:
+                self.ready = now
+        return "running" if self.ready is not None else "starting"

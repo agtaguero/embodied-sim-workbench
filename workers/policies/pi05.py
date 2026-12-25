@@ -1,0 +1,160 @@
+"""One local OpenPI server per assigned LIBERO Pod."""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from workers.common.device import admit
+from workers.common.session import PORT, assignment, digest, event, receive, send
+
+
+def load():
+    import numpy as np
+
+    cache = Path(os.environ["OPENPI_DATA_HOME"]) / "big_vision"
+    cache.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        "/inputs/tokenizer/paligemma_tokenizer.model", cache / "paligemma_tokenizer.model"
+    )
+    import jax
+    from openpi.policies import policy_config
+    from openpi.training import config
+
+    cfg = config.get_config("pi05_libero")
+    if (
+        jax.__version__ != "0.5.3"
+        or len(jax.devices("gpu")) != 1
+        or cfg.model.action_horizon != 10
+        or str(cfg.model.dtype) != "bfloat16"
+        or cfg.model.action_dim != 32
+        or os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] != "0.4"
+        or os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] != "true"
+        or os.environ["XLA_FLAGS"] != "--xla_gpu_autotune_level=0"
+    ):
+        raise RuntimeError("unverified inference configuration")
+    policy = policy_config.create_trained_policy(cfg, "/inputs/libero")
+    # This pinned OpenPI revision exposes the pre-transform tensor here.
+    transform = policy._output_transform
+    stats = json.loads(
+        Path("/inputs/libero/assets/physical-intelligence/libero/norm_stats.json").read_bytes()
+    )
+    bounds = stats["norm_stats"]["actions"]
+    lo, hi = (np.asarray(bounds[k]) for k in ("q01", "q99"))
+
+    def checked(output):
+        raw = output["actions"].astype(np.float32)
+        if raw.shape != (10, 32) or not np.isfinite(raw).all():
+            raise ValueError("invalid raw actions")
+        result = transform(output)
+        expected = (raw[:, :7] + 1) / 2 * (hi - lo + 1e-6) + lo
+        np.testing.assert_allclose(result["actions"], expected, atol=1e-5, rtol=1e-5)
+        return result
+
+    policy._output_transform = checked
+    event("loaded", jax=jax.__version__, precision=str(cfg.model.dtype))
+
+    def infer(obs, noise=None):
+        for name in ("observation/image", "observation/wrist_image"):
+            if obs[name].shape != (224, 224, 3) or obs[name].dtype != np.uint8:
+                raise ValueError("invalid camera")
+        if (
+            obs["observation/state"].shape != (8,)
+            or not np.isfinite(obs["observation/state"]).all()
+        ):
+            raise ValueError("invalid state")
+        commands = policy.infer(obs, noise=noise)["actions"]
+        if commands.shape != (10, 7) or not np.isfinite(commands).all():
+            raise ValueError("invalid action")
+        return commands
+
+    return infer
+
+
+def serve(stream, task, infer, retain):
+    from openpi_client import msgpack_numpy
+
+    from contracts.execution import ActionChunk, Assignment, Observation
+
+    active = Assignment.model_validate_json(json.dumps(task))
+    work = iter(active.config.work)
+    index = 0
+    item = None
+    reset = None
+    while True:
+        data = receive(stream)
+        if data == b"finish":
+            break
+        query = Observation.model_validate_json(data)
+        cursor = query.cursor
+        if cursor.step == 0:
+            item = next(work)
+            if cursor.reset_id == reset:
+                raise ValueError("reset reused")
+            index = 0
+            reset = cursor.reset_id
+        if (
+            not item
+            or query.binding != active.binding
+            or cursor.work_id != item.work_id
+            or cursor.step != index
+            or reset != cursor.reset_id
+        ):
+            raise ValueError("stale observation")
+        payload = receive(stream)
+        if digest(payload) != query.payload_sha256:
+            raise ValueError("changed observation")
+        obs = msgpack_numpy.unpackb(payload)
+        if obs["prompt"] != item.instruction:
+            raise ValueError("wrong instruction")
+        begin = time.monotonic()
+        actions = infer(obs)
+        response = ActionChunk(
+            schema_version="execution/1",
+            kind="actions",
+            binding=active.binding,
+            cursor=cursor,
+            observation_sha256=query.payload_sha256,
+            actions=tuple(tuple(row) for row in actions.tolist()),
+        )
+        response.check_response(active, query)
+        send(stream, response.canonical_bytes())
+        event("forward", step=index, seconds=time.monotonic() - begin, work=item.work_id)
+        index += 5
+    if not item or next(work, None) is not None:
+        raise ValueError("missing episodes")
+    # The CPU converter uses the pinned LeRobot packages already in this role's image.
+    subprocess.run(
+        [sys.executable, "-m", "workers.data.libero"],
+        check=True,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"},
+        timeout=180,
+    )
+    send(stream, b"committed")
+    if receive(stream) != b"stop":
+        raise ValueError("missing shutdown")
+    event("closed")
+
+
+def main():
+    task, retain = assignment()
+    admit(False)
+    event("loading")
+    predict = load()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", PORT))
+        listener.listen(1)
+        listener.settimeout(90)
+        event("ready")
+        channel, _ = listener.accept()
+        with channel:
+            channel.settimeout(180)
+            serve(channel, task, predict, retain)
+
+
+if __name__ == "__main__":
+    main()
