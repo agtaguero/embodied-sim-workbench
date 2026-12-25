@@ -1,0 +1,5 @@
+apiVersion: v2
+name: workbench
+version: 0.2.0
+type: application
+description: Single-site role and runtime bindings for the workbench
