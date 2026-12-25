@@ -1,0 +1,110 @@
+{
+  "schema_version": "execution/1",
+  "kind": "task",
+  "binding": {
+    "project_id": "synthetic",
+    "run_id": "readback",
+    "attempt_id": "attempt-1",
+    "pod_uid": "pod-1",
+    "config_sha256": "72d4e431736399a98390d14d574b21b8811a66b2b874df0f2e0d8050e5bc3973"
+  },
+  "config": {
+    "schema_version": "execution/1",
+    "task": {
+      "version_id": "fixture-tasks",
+      "sha256": "6e197db6bf4d43bc67fc436143f4fc18722d2caa51a13c36edc519b643ecdccf"
+    },
+    "environment": {
+      "version_id": "fixture-environment",
+      "sha256": "ed803ebaf5e6802cca2132164095a8cd8e61b613c53b7f8de1d7c1e37aa6dc12"
+    },
+    "protocol": {
+      "version_id": "fixture-protocol",
+      "sha256": "483da5ef208d32ba0f61d40b91fc6fd5d3d5009f8e4589ec3cbbf284323ca285"
+    },
+    "layout": {
+      "robot": "panda",
+      "fps": 20,
+      "cameras": [
+        {"name": "image", "height": 32, "width": 48},
+        {"name": "wrist_image", "height": 32, "width": 48}
+      ],
+      "state": [
+        {"name": "arm.ee.x", "unit": "m", "frame": "base", "mode": "absolute", "meaning": "tool position"},
+        {"name": "arm.ee.y", "unit": "m", "frame": "base", "mode": "absolute", "meaning": "tool position"},
+        {"name": "arm.ee.z", "unit": "m", "frame": "base", "mode": "absolute", "meaning": "tool position"},
+        {"name": "arm.ee.rx", "unit": "rad", "frame": "base", "mode": "absolute", "meaning": "tool to base rotation vector"},
+        {"name": "arm.ee.ry", "unit": "rad", "frame": "base", "mode": "absolute", "meaning": "tool to base rotation vector"},
+        {"name": "arm.ee.rz", "unit": "rad", "frame": "base", "mode": "absolute", "meaning": "tool to base rotation vector"},
+        {"name": "arm.finger.left", "unit": "m", "frame": "gripper", "mode": "absolute", "meaning": "finger joint position"},
+        {"name": "arm.finger.right", "unit": "m", "frame": "gripper", "mode": "absolute", "meaning": "finger joint position"}
+      ],
+      "actions": [
+        {"name": "arm.ee.dx", "unit": "m", "frame": "base", "mode": "delta", "meaning": "executed translation"},
+        {"name": "arm.ee.dy", "unit": "m", "frame": "base", "mode": "delta", "meaning": "executed translation"},
+        {"name": "arm.ee.dz", "unit": "m", "frame": "base", "mode": "delta", "meaning": "executed translation"},
+        {"name": "arm.ee.drx", "unit": "rad", "frame": "base", "mode": "delta", "meaning": "executed rotation vector"},
+        {"name": "arm.ee.dry", "unit": "rad", "frame": "base", "mode": "delta", "meaning": "executed rotation vector"},
+        {"name": "arm.ee.drz", "unit": "rad", "frame": "base", "mode": "delta", "meaning": "executed rotation vector"},
+        {"name": "arm.gripper", "unit": "1", "frame": "gripper", "mode": "command", "meaning": "-1 open, +1 close"}
+      ]
+    },
+    "action_source": "policy",
+    "policy": {
+      "weights": {
+        "version_id": "fixture-weights",
+        "sha256": "fd52ec918228da2902f69b311d2f59f865befce889f786ea1e9481091fbcb1c7"
+      },
+      "normalization": {
+        "version_id": "fixture-normalization",
+        "sha256": "7780498b149b6b6f94338c4fc8878f757d2ea2cdedeb3e82b2c417e1c81c8ca7"
+      },
+      "entry": "fixture-policy",
+      "precision": "float32",
+      "memory": "cpu",
+      "compilation": "none",
+      "preprocessing": "RGB uint8 HWC",
+      "sampling": "deterministic",
+      "action_mapping": "translation and rotation deltas, gripper sign",
+      "horizon": 10
+    },
+    "work": [
+      {
+        "work_id": "trial-0",
+        "seed": 37,
+        "instruction": "Move the cup to the left.",
+        "initial_condition": {
+          "version_id": "fixture-initial-0",
+          "sha256": "885859f3df1c2b4442ca9e86f966c12c55ccf9f5f3cddbec0b5fb16d705c79cd"
+        }
+      },
+      {
+        "work_id": "trial-1",
+        "seed": 59,
+        "instruction": "Place the block on the tray.",
+        "initial_condition": {
+          "version_id": "fixture-initial-1",
+          "sha256": "d7d266eee4fffafe5650ce7637ecea0246024d3d9d4c0cbf47e9e5179de92e29"
+        }
+      }
+    ],
+    "participants": [
+      {
+        "role": "benchmark",
+        "image_sha256": "6e4d546f4ffcc968ceda8cb403f622f65d8c5bb5a66a8d32d325206b3ce34c7e",
+        "launch_spec": {
+          "version_id": "fixture-benchmark",
+          "sha256": "4938fa5f0d934fd3489929a8cd5f07e99171b11e827c61eb2e366132c4c3f66a"
+        }
+      },
+      {
+        "role": "policy",
+        "image_sha256": "4f1e953f9fa816a6f2b4fe7d3b1d4418d3dab4a97a33c4df4a7fcfaacf9d266c",
+        "launch_spec": {
+          "version_id": "fixture-policy",
+          "sha256": "0065872d5e7721b167f258a49c1a18a1b045ba739a8773995d353bee1de9261c"
+        }
+      }
+    ]
+  }
+}

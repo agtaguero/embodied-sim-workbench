@@ -1,0 +1,11 @@
+{
+  "version": {
+    "version_id": "fixture-native-v1",
+    "sha256": "d258c8560c84c3f2696925ab846b9c7debc3692aef0c309a73524137a0c5ebd5"
+  },
+  "member": {
+    "path": "native.jsonl",
+    "size": 272,
+    "sha256": "d258c8560c84c3f2696925ab846b9c7debc3692aef0c309a73524137a0c5ebd5"
+  }
+}

@@ -1,0 +1,25 @@
+FROM pythonbase AS dev
+ENV PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/tmp RUFF_CACHE_DIR=/tmp/ruff PYTHONPATH=/workspace:/workspace/src
+COPY dev.lock /locks/
+RUN --network=none --mount=type=bind,from=wheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-compile --require-hashes --find-links=/wheels -r /locks/dev.lock && \
+    python -m pip check
+WORKDIR /workspace
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests/unit"]
+
+FROM dev AS readback
+COPY readback.lock /locks/
+RUN --network=none --mount=type=bind,from=wheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-compile --require-hashes --find-links=/wheels -r /locks/readback.lock && \
+    python -m pip check
+COPY sources.sha256 /locks/
+RUN --network=none --mount=type=bind,from=upstream,target=/archives \
+    cd /archives && sha256sum -c /locks/sources.sha256 && \
+    mkdir /opt/openpi /opt/lerobot && \
+    tar xzf openpi.tar.gz --strip-components=1 -C /opt/openpi && \
+    tar xzf lerobot.tar.gz --strip-components=1 -C /opt/lerobot
+ENV PYTHONPATH=${PYTHONPATH}:/opt/lerobot:/opt/openpi/src:/opt/openpi/packages/openpi-client/src \
+    JAX_PLATFORMS=cpu OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+    HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests"]
