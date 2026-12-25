@@ -1,0 +1,89 @@
+"""Manual collector. No background scheduling or implicit deletion of pending work."""
+
+from contracts.api import Manifest
+from contracts.artifacts import Batch
+from workbench.access import Conflict, member
+from workbench.resources.versions import lookup, references
+from workbench.storage.objects import object_key
+
+
+def collect(registry, project, actor, version_id, *, discard=False):
+    """Discard is a separate operator decision after ruling out recovery and active writers."""
+    with registry.database.session(project, version_id) as db:
+        with db.transaction():
+            member(db, project, actor, "manage")
+            row = lookup(db, project, version_id)
+            state = row["state"]
+            if state in ("released", "discarded"):
+                return state
+            if (
+                row["grant_until"]
+                and not db.execute(
+                    "SELECT %s + interval '5 minutes' < now() AS idle", (row["grant_until"],)
+                ).fetchone()["idle"]
+            ):
+                raise Conflict("staging authorization or grace period active")
+            pending = state in ("pending", "discarding")
+            if pending:
+                if (
+                    not discard
+                    or not db.execute(
+                        "SELECT %s + interval '5 minutes' < now() AS expired", (row["expires_at"],)
+                    ).fetchone()["expired"]
+                ):
+                    raise Conflict("pending submission retained")
+                if row["batch"]:
+                    binding = Batch.model_validate_json(row["batch"]).binding
+                    if db.execute(
+                        """SELECT 1 FROM instances WHERE project=%s AND run_id=%s
+                        AND attempt_id=%s AND pod_uid=%s FOR SHARE""",
+                        (project, binding.run_id, binding.attempt_id, binding.pod_uid),
+                    ).fetchone():
+                        raise Conflict("attempt not released")
+            elif discard:
+                raise Conflict("already registered")
+
+            remove = state != "ready"
+            if remove:
+                if row["batch"] and not pending:
+                    run_id = Batch.model_validate_json(row["batch"]).binding.run_id
+                    finished = db.execute(
+                        """SELECT state FROM runs WHERE project=%s AND id=%s
+                        AND state IN ('completed','cancelled') FOR SHARE""",
+                        (project, run_id),
+                    ).fetchone()
+                    if (
+                        not finished
+                        or db.execute(
+                            "SELECT 1 FROM instances WHERE project=%s AND run_id=%s FOR SHARE",
+                            (project, run_id),
+                        ).fetchone()
+                    ):
+                        raise Conflict("run still active")
+                if row["protected"] or references(db, project, version_id):
+                    raise Conflict("version retained")
+                db.execute(
+                    "UPDATE versions SET state=%s WHERE project=%s AND id=%s",
+                    ("discarding" if pending else "deleting", project, version_id),
+                )
+            elif row["staging_cleared"] or row["external_entry"]:
+                return state
+
+        if not row["external_entry"]:
+            manifest = Manifest.model_validate_json(row["manifest"])
+            fingerprint = manifest.digest()
+            for index, item in enumerate(manifest.members):
+                key = object_key(project, version_id, fingerprint, index)
+                if remove:
+                    # A conflicting final object is evidence, never a deletion candidate.
+                    registry.objects.read(key, item)
+                registry.objects.clear(db, key, remove_final=remove)
+        if remove:
+            state = "discarded" if pending else "released"
+        db.execute(
+            """UPDATE versions SET state=%s,staging_cleared=true,
+                   available=available AND NOT %s,removed_at=CASE WHEN %s THEN now() END
+                   WHERE project=%s AND id=%s""",
+            (state, remove, remove, project, version_id),
+        )
+        return state

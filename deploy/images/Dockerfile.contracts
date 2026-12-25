@@ -22,4 +22,13 @@ RUN --network=none --mount=type=bind,from=upstream,target=/archives \
 ENV PYTHONPATH=${PYTHONPATH}:/opt/lerobot:/opt/openpi/src:/opt/openpi/packages/openpi-client/src \
     JAX_PLATFORMS=cpu OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
-CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests"]
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests", "--ignore=tests/integration/requests"]
+
+# Both bases are Bookworm amd64. Use psycopg's Python driver with the server's libpq.
+FROM dev AS requests
+COPY --from=pgbase /usr/lib/x86_64-linux-gnu/libpq.so.5 /usr/lib/x86_64-linux-gnu/libldap-2.5.so.0 /usr/lib/x86_64-linux-gnu/liblber-2.5.so.0 /usr/lib/x86_64-linux-gnu/libsasl2.so.2 /usr/lib/x86_64-linux-gnu/
+COPY requests.lock /locks/
+RUN --network=none --mount=type=bind,from=requestwheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-compile --require-hashes --find-links=/wheels -r /locks/requests.lock && \
+    ldconfig -X && python -m pip check && python -c 'import psycopg, fastapi, httpx, boto3'
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests/integration/requests"]
