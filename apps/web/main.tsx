@@ -46,7 +46,8 @@ function Results({result}: {result: Run['results'][number]}) {
 }
 
 function Inspection({open}: {open: (run: Run) => void}) {
-  const [file, choose] = useState<File>()
+  const [file, choose] = useState<Blob>()
+  const [textMode, setTextMode] = useState(false)
   const [key, setKey] = useState('')
   const [version, setVersion] = useState<Version>()
   const [busy, setBusy] = useState(false)
@@ -66,12 +67,25 @@ function Inspection({open}: {open: (run: Run) => void}) {
   return <section className="upload">
     <h2>文件检查 <small>CPU 任务</small></h2>
     <p>上传一个文件，检查字节分布并生成可下载的摘要。</p>
-    <label className="picker">选择文件
+    <div className="controls">
+      <button className="mode" aria-pressed={!textMode} disabled={busy} onClick={()=>{
+        if (textMode) {setTextMode(false); choose(undefined); setVersion(undefined); setError('')}
+      }}>本地文件</button>
+      <button className="mode" aria-pressed={textMode} disabled={busy} onClick={()=>{
+        if (!textMode) {setTextMode(true); choose(undefined); setVersion(undefined); setError('')}
+      }}>输入文本</button>
+    </div>
+    {textMode ? <label className="picker">文本内容
+      <textarea disabled={busy} rows={4} maxLength={2**20} placeholder="输入需要检查的文本" onChange={e=>{
+        choose(new Blob([e.target.value],{type:'text/plain'})); setVersion(undefined)
+        setError(''); setKey(crypto.randomUUID())
+      }}/>
+    </label> : <label className="picker">选择文件
       <input type="file" disabled={busy} onChange={e => {
         choose(e.target.files?.[0]); setVersion(undefined); setError(''); setKey(crypto.randomUUID())
       }}/>
-    </label>
-    <p className="note">单个文件 · 1 字节至 1 MiB</p>
+    </label>}
+    <p className="note">单个文件 · 1 字节至 1 MiB{file ? ' · 已选 '+file.size+' 字节' : ''}</p>
     {version && <p role="status">已提交输入版本 <code>{version.version_id}</code></p>}
     {error && <p role="alert">{error}</p>}
     <button onClick={proceed} disabled={busy || !file?.size || file.size > 2**20}>
