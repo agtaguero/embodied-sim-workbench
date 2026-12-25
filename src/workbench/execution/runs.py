@@ -102,7 +102,7 @@ def create(db, project, actor, key, request: CreateRun):
 
 
 def cancel(db, project, actor, run_id):
-    subject = member(db, project, actor, "write")
+    subject = member(db, project, actor, "write", finishing=True)
     db.execute(
         """UPDATE runs SET state=CASE WHEN state='preparing' AND NOT EXISTS (
         SELECT 1 FROM native_jobs j WHERE j.project=runs.project AND j.run_id=runs.id

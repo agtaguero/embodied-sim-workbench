@@ -59,7 +59,9 @@ def layout():
     )
 
 
-def plan(versions: dict[str, Version], images: dict[str, str], retain: bool) -> CreateRun:
+def plan(
+    versions: dict[str, Version], images: dict[str, str], retain: bool, *, resumable=False
+) -> CreateRun:
     participants = tuple(
         Participant(
             role=role, image_sha256=images[role].split("@sha256:")[1], launch_spec=versions[role]
@@ -74,7 +76,9 @@ def plan(versions: dict[str, Version], images: dict[str, str], retain: bool) -> 
         memory="JAX 0.5.3 BFC 40%",
         compilation="--xla_gpu_autotune_level=0",
         preprocessing="RGB rotate 180 then resize_with_pad 224",
-        sampling="OpenPI default RNG, replan every 5 controls",
+        sampling="PCG64(seed, episode, step) float32 normal 10x32, replan every 5 controls"
+        if resumable
+        else "OpenPI default RNG, replan every 5 controls",
         action_mapping="LIBERO OSC_POSE and PandaGripper",
         horizon=10,
     )

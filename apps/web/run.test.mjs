@@ -16,3 +16,13 @@ test('use inventory order and the selected immutable version', () => {
   assert.equal(memberUrl(ref, files, files[1]), '/api/versions/trial-3/members/1?sha256=' + ref.sha256)
   assert.throws(() => memberUrl(ref, files, 'b.mp4'))
 })
+
+import {phase} from './run.ts'
+test('pending work and maintenance do not hide explicit pause or cancellation', () => {
+  const info = {attempts: [], gpu:true, mode:'open', uploads:[]}
+  assert.equal(phase('preparing', info), 'GPU 排队中')
+  assert.equal(phase('preparing', {...info,window:true,paused:true}), '已暂停')
+  assert.equal(phase('running', {...info,attempts:[{}],paused:true}), '正在暂停')
+  assert.equal(phase('preparing', {...info,uploads:['pending']}), '有待核对的上传')
+  assert.equal(phase('cancelled', {...info,paused:true}), '已取消')
+})

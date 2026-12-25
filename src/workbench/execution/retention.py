@@ -87,3 +87,44 @@ def collect(registry, project, actor, version_id, *, discard=False):
             (state, remove, remove, project, version_id),
         )
         return state
+
+
+def schedule(db, project, actor, version_id, *, discard=False):
+    """Record a specific operator decision. Never infer consent from age or low disk."""
+    owner = member(db, project, actor, "manage")
+    lookup(db, project, version_id)
+    db.execute(
+        """INSERT INTO collection(project,version_id,requested_by,discard) VALUES(%s,%s,%s,%s)
+        ON CONFLICT(project,version_id) DO UPDATE SET requested_by=excluded.requested_by,
+        discard=excluded.discard,due=clock_timestamp(),reason=NULL""",
+        (project, version_id, owner, discard),
+    )
+
+
+def sweep(registry):
+    from workbench.access import Denied, User
+    from workbench.storage.content import Mismatch
+
+    with registry.database.session() as db:
+        row = db.execute("""SELECT * FROM collection WHERE due<=clock_timestamp()
+            ORDER BY due LIMIT 1""").fetchone()
+        if not row:
+            return False
+        key = (row["project"], row["version_id"], row["due"])
+        try:
+            collect(
+                registry,
+                row["project"],
+                User(row["requested_by"]),
+                row["version_id"],
+                discard=row["discard"],
+            )
+        except (Conflict, Denied, Mismatch) as exc:
+            db.execute(
+                """UPDATE collection SET reason=%s,due=clock_timestamp()+interval '1 minute'
+                WHERE project=%s AND version_id=%s AND due=%s""",
+                (type(exc).__name__, *key),
+            )
+        else:
+            db.execute("DELETE FROM collection WHERE project=%s AND version_id=%s AND due=%s", key)
+        return True
