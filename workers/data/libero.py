@@ -2,9 +2,6 @@
 
 import json
 import os
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +12,8 @@ from contracts.api import Manifest
 from contracts.artifacts import Batch, Checkpoint, Member, Result, Source, TrajectoryRef
 from contracts.execution import Assignment
 from contracts.trajectory import CameraSource, Frame, Observation, Sidecar
-from workers.common.session import assignment, event, request
+from workers.common.publish import publish
+from workers.common.session import assignment
 from workers.data.trajectory import META, features, verify_snapshot
 
 
@@ -102,7 +100,13 @@ def convert(root, task, episode, record, writer, dataset_idx):
     ), images
 
 
-def build(root, task, retain, upload):
+def build(root, task, retain, upload, episode=None):
+    work = task.config.work
+    start = 0 if episode is None else episode
+    stop = len(work) if episode is None else episode + 1
+    if not 0 <= start < stop <= len(work):
+        raise ValueError("invalid batch position")
+    retain = set(retain).intersection(w.work_id for w in work[start:stop])
     layout = task.config.layout
     writer = None
     if retain:
@@ -118,7 +122,7 @@ def build(root, task, retain, upload):
     files = []
     rows = []
     traces = 0
-    for i, item in enumerate(task.config.work):
+    for i, item in enumerate(work[start:stop], start):
         name = item.work_id
         record = json.loads((root / f"{name}.json").read_bytes())
         if (record["episode"], record["work_id"]) != (i, name):
@@ -152,16 +156,16 @@ def build(root, task, retain, upload):
             ),
             trajectory=ref,
         )
-        for i, (row, source, ref) in enumerate(rows)
+        for i, (row, source, ref) in enumerate(rows, start)
     )
     batch = Batch(
         schema_version="artifacts/1",
         binding=task.binding,
-        batch_index=0,
+        batch_index=start,
         results=results,
         metadata=metadata,
         attachments=tuple(files),
-        next_work_id=None,
+        next_work_id=work[stop].work_id if stop < len(work) else None,
         checkpoints=tuple(
             Checkpoint(role=r.role, work_id=results[-1].work_id, steps=results[-1].steps)
             for r in task.config.participants
@@ -172,48 +176,19 @@ def build(root, task, retain, upload):
     return batch
 
 
-def publish(root, batch, upload):
-    api = f"/v1/projects/{batch.binding.project_id}"
-    manifest = Manifest.from_batch(batch)
-    version = manifest.version(upload).model_dump()
-    if request(f"{api}/batches/{upload}", "PUT", batch.canonical_bytes()) != version:
-        raise ValueError("reservation mismatch")
-    for index, member in enumerate(manifest.members):
-        grant = request(f"{api}/uploads/{upload}/members/{index}", "POST")
-        with member.verify(root).open("rb") as body:
-            req = urllib.request.Request(
-                grant["url"], data=body, method="PUT", headers={"Content-Length": str(member.size)}
-            )
-            with urllib.request.urlopen(req, timeout=60) as response:
-                if response.status != 200:
-                    raise RuntimeError("staging failed")
-    for attempt in range(3):
-        try:
-            if request(f"{api}/uploads/{upload}/commit", "POST") != version:
-                raise ValueError("commit mismatch")
-            event(
-                "committed",
-                version=version["version_id"],
-                sha256=version["sha256"],
-                members=len(manifest.members),
-            )
-            return
-        except urllib.error.HTTPError as exc:
-            if exc.code != 503 or attempt == 2:
-                raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            if attempt == 2:
-                raise
-        time.sleep(1)
-
-
 def main():
     record, keep = assignment()
     task = Assignment.model_validate_json(json.dumps(record))
     root = Path("/out") / os.environ["POD_UID"]
     upload = "batch-" + task.binding.attempt_id
-    batch = build(root, task, keep, upload)
-    (root / "batch.json").write_bytes(batch.canonical_bytes())
+    episode = None
+    path = "batch.json"
+    if "BATCH_INDEX" in os.environ:
+        episode = int(os.environ["BATCH_INDEX"])
+        upload += f"-{episode}"
+        path = f"batch-{episode}.json"
+    batch = build(root, task, keep, upload, episode)
+    (root / path).write_bytes(batch.canonical_bytes())
     publish(root, batch, upload)
 
 

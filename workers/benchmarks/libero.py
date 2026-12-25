@@ -154,6 +154,7 @@ def episode(stream, task, item, index, retain, env, initial, directory):
         )
     (directory / (name + ".json")).write_text(json.dumps(native, allow_nan=False))
     event("episode", **native)
+    return len(actions)
 
 
 def main():
@@ -181,10 +182,16 @@ def main():
         event("ready", renderer=renderer.decode())
         with connect() as stream:
             stream.settimeout(230)
-            for index, item in enumerate(work):
+            start = int(os.environ.get("WORK_INDEX", 0))
+            split = "WORK_INDEX" in os.environ
+            for index, item in enumerate(work[start:], start):
                 if item["instruction"] != prompt or item["seed"] != seed:
                     raise ValueError("different task or seed")
-                episode(
+                if split:
+                    random.seed(seed + index)
+                    np.random.seed(seed + index)
+                    env.seed(seed + index)
+                steps = episode(
                     stream,
                     task,
                     item,
@@ -194,9 +201,17 @@ def main():
                     initial[index],
                     directory,
                 )
-            send(stream, b"finish")
-            if receive(stream) != b"committed":
-                raise RuntimeError("unconfirmed result")
+                if split:
+                    send(stream, f"batch {index} {steps}".encode())
+                    answer = receive(stream)
+                    if answer == b"committed":
+                        break
+                    if answer != b"continue" or index + 1 == len(work):
+                        raise RuntimeError("unconfirmed batch")
+            if not split:
+                send(stream, b"finish")
+                if receive(stream) != b"committed":
+                    raise RuntimeError("unconfirmed result")
             send(stream, b"stop")
             event("closed")
     finally:

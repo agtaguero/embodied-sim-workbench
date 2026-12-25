@@ -2,6 +2,7 @@
 
 import os
 import ssl
+from hashlib import sha256 as checksum
 from pathlib import Path
 from typing import Literal
 
@@ -11,11 +12,12 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from contracts import Contract, Id, Sha256
+from contracts import Contract, Id, Sha256, Version
 
 
 class Choice(Contract):
     keep: bool
+    interactive: bool = False
 
 
 def gateway(client, origin, preview, dist, peer):
@@ -57,6 +59,7 @@ def gateway(client, origin, preview, dist, peer):
     def trial():
         first = config["work"][0]
         return dict(
+            scheduled=template.get("scheduled", False),
             instruction=first["instruction"],
             seed=first["seed"],
             weights=config["policy"]["weights"],
@@ -70,8 +73,60 @@ def gateway(client, origin, preview, dist, peer):
     @app.put("/api/requests/{key}")
     def submit(key: Id, choice: Choice):
         return proxy(
-            "PUT", "requests/" + key, json=template["selected" if choice.keep else "default"]
+            "PUT",
+            "requests/" + key,
+            params={"interactive": choice.interactive},
+            json=template["selected" if choice.keep else "default"],
         )
+
+    @app.get("/api/runs")
+    def listing(before: int = 2**63 - 1):
+        return proxy("GET", "runs", params={"limit": 11, "before": before})
+
+    @app.get("/api/runs/{run_id}/status")
+    def status(run_id: Id):
+        return proxy("GET", f"runs/{run_id}/status")
+
+    @app.post("/api/runs/{run_id}/{action}")
+    def command(run_id: Id, action: Literal["cancel", "pause", "resume", "retry"]):
+        suffix = action if action == "cancel" else "actions/" + action
+        return proxy("POST", f"runs/{run_id}/" + suffix)
+
+    @app.put("/api/inputs/{key}")
+    async def upload(key: Id, request: Request):
+        length = request.headers.get("content-length", "")
+        if not length.isdecimal() or not 0 < int(length) <= 2**20:
+            raise HTTPException(413)
+        payload = await request.body()
+        if len(payload) != int(length):
+            raise HTTPException(400)
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(publish, key, payload)
+
+    def publish(key, payload):
+        url = f"/v1/projects/{project}/uploads/input-{key}"
+        file = {"path": "input.bin", "sha256": checksum(payload).hexdigest(), "size": len(payload)}
+        result = client.put(url, json={"kind": "material", "manifest": {"members": [file]}})
+        if not result.is_success:
+            raise HTTPException(result.status_code)
+        grant = client.post(url + "/members/0")
+        if grant.is_success:
+            auth = grant.json()
+            if auth["size"] != len(payload):
+                raise HTTPException(409)
+            # One-use object grant, without the control credential or proxy environment.
+            httpx.put(auth["url"], content=payload, trust_env=False, timeout=30).raise_for_status()
+        elif grant.status_code != 409:
+            raise HTTPException(grant.status_code)
+        committed = client.post(url + "/commit").raise_for_status().json()
+        if committed != result.json():
+            raise HTTPException(409)
+        return committed
+
+    @app.put("/api/inspections/{key}")
+    def inspect_file(key: Id, version: Version):
+        return proxy("PUT", "inspections/" + key, json=version.model_dump())
 
     @app.get("/api/runs/{run_id}")
     def run(run_id: Id):

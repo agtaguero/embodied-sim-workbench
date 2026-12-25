@@ -3,11 +3,11 @@
 import json
 from collections.abc import Callable
 from tempfile import SpooledTemporaryFile
-from typing import Annotated, BinaryIO
+from typing import Annotated, BinaryIO, Literal
 
 import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BeforeValidator
@@ -16,7 +16,8 @@ from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
-from workbench.execution import runs
+from workbench.execution import queue, runs
+from workbench.execution.inspection import inspection
 from workbench.resources.versions import Registry
 from workbench.storage.content import Mismatch
 
@@ -38,7 +39,9 @@ def chunks(stream):
         yield block
 
 
-def create_app(registry: Registry, verify: Callable[[str], User | Pod | None]) -> FastAPI:
+def create_app(
+    registry: Registry, verify: Callable[[str], User | Pod | None], *, site=None
+) -> FastAPI:
     app = FastAPI(title="Workbench", version="1")
     router = APIRouter(prefix="/v1/projects/{project}")
 
@@ -134,11 +137,49 @@ def create_app(registry: Registry, verify: Callable[[str], User | Pod | None]) -
 
     @router.put("/requests/{key}")
     def create(
-        project: Id, key: Id, body: Annotated[CreateRun, wire(CreateRun)], auth: Auth
+        project: Id,
+        key: Id,
+        body: Annotated[CreateRun, wire(CreateRun)],
+        auth: Auth,
+        interactive: bool = False,
     ) -> Run:
         actor = auth()
         with registry.database.session() as db, db.transaction():
+            if site:
+                return queue.enqueue(db, project, actor, key, body, site, interactive)
             return runs.create(db, project, actor, key, body)
+
+    @router.put("/inspections/{key}")
+    def inspect_file(project: Id, key: Id, body: Version, auth: Auth) -> Run:
+        if not site or not site.recipe:
+            raise Missing
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            return queue.enqueue(db, project, actor, key, inspection(site, body), site)
+
+    @router.get("/runs")
+    def listing(
+        project: Id,
+        auth: Auth,
+        before: Annotated[int, Query(gt=0, le=2**63 - 1)] = 2**63 - 1,
+        limit: Annotated[int, Query(gt=0, le=100)] = 20,
+    ):
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            return queue.listing(db, project, actor, before, limit)
+
+    @router.get("/runs/{run_id}/status")
+    def status(project: Id, run_id: Id, auth: Auth):
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            return queue.status(db, (project, run_id), actor)
+
+    @router.post("/runs/{run_id}/actions/{action}")
+    def control(project: Id, run_id: Id, action: Literal["pause", "resume", "retry"], auth: Auth):
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            queue.command(db, (project, run_id), actor, action)
+            return queue.status(db, (project, run_id), actor)
 
     @router.get("/runs/{run_id}")
     def get(project: Id, run_id: Id, auth: Auth) -> Run:

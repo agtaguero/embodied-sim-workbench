@@ -1,8 +1,10 @@
 """Isolated site composition for the single-workstation trial."""
 
+import base64
 import json
 import os
 import secrets
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
@@ -19,6 +21,7 @@ from contracts.api.trial import Trial
 from contracts.execution import Assignment, Binding
 from workbench.access import Denied, User, member
 from workbench.execution import cluster
+from workbench.execution.inspection import inspection
 from workbench.resources.versions import Registry
 from workbench.storage.content import Entry
 from workbench.storage.database import Database
@@ -75,7 +78,7 @@ def application():
             return User("operator")
         return cluster.review(kube, token, config.namespace, config.account)
 
-    app = create_app(registry, verify)
+    app = create_app(registry, verify, site=trial if trial.recipe else None)
     Credential = Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]
 
     @app.exception_handler(httpx.HTTPError)
@@ -86,16 +89,23 @@ def application():
     def templates(credentials: Credential):
         with db.session() as conn:
             member(conn, config.project, verify(credentials.credentials), "write")
-        return {"project": config.project, "default": trial.default, "selected": trial.selected}
+        return {
+            "scheduled": bool(trial.recipe),
+            "project": config.project,
+            "default": trial.default,
+            "selected": trial.selected,
+        }
 
     def job(identity, preparation):
         if not identity:
             raise Denied
         with db.session() as conn:
             row = conn.execute(
-                """SELECT j.run_id,j.attempt,r.request,r.config_sha256,r.created_by FROM native_jobs j
-              JOIN runs r ON (j.project,j.run_id)=(r.project,r.id)
-              WHERE j.project=%s AND j.preparation=%s AND j.pod_uid=%s AND j.released IS NULL
+                """SELECT j.run_id,j.attempt,r.request,r.config_sha256,r.created_by,r.next_work_id,
+              d.site,d.yielding,d.paused,a.mode,a.window_id FROM native_jobs j
+              LEFT JOIN dispatch d USING(project,run_id)
+              JOIN runs r ON (j.project,j.run_id)=(r.project,r.id) CROSS JOIN admission a
+              WHERE a.mode!='closed' AND j.project=%s AND j.preparation=%s AND j.pod_uid=%s AND j.released IS NULL
               AND r.state=%s AND (j.preparation OR EXISTS (SELECT 1 FROM instances i WHERE
                 (i.project,i.run_id,i.attempt_id,i.pod_uid)=(j.project,j.run_id,j.attempt,j.pod_uid)
                 AND i.valid_until>clock_timestamp()))""",
@@ -108,20 +118,24 @@ def application():
             ).fetchone()
             if not row:
                 raise HTTPException(425, "awaiting verified binding")
-            member(conn, config.project, User(row["created_by"]), "write")
+            member(conn, config.project, User(row["created_by"]), "write", finishing=True)
+            row["site"] = Trial.model_validate_json(row["site"]) if row["site"] else trial
             return row
 
     @app.get("/preparation")
     def prepare(credentials: Credential):
         pod = cluster.review(kube, credentials.credentials, config.namespace, "prepare")
-        job(pod, True)
-        return {"key": config.digest(), "pod": pod.uid}
+        row = job(pod, True)
+        return {"key": row["site"].inputs.digest(), "pod": pod.uid}
 
     @app.get("/instance")
     def assigned(credentials: Credential):
         pod = cluster.review(kube, credentials.credentials, config.namespace, config.account)
         row = job(pod, False)
         request = CreateRun.model_validate_json(row["request"])
+        pinned = row["site"]
+        if not request.requirements.gpus and request != inspection(pinned, request.sources[0]):
+            raise Denied
         task = Assignment(
             schema_version="execution/1",
             kind="task",
@@ -136,9 +150,47 @@ def application():
         )
         return {
             "task": task,
-            "retain": trial.retained(request),
-            "bundle": config.digest(),
-            "sizes": {f.path: f.size for f in config.files.members},
+            "retain": pinned.retained(request) if request.requirements.gpus else (),
+            "bundle": pinned.inputs.digest(),
+            "sizes": {f.path: f.size for f in pinned.inputs.files.members},
         }
+
+    @app.get("/boundary")
+    def boundary(credentials: Credential):
+        row = job(
+            cluster.review(kube, credentials.credentials, config.namespace, config.account), False
+        )
+        reason = (
+            "paused"
+            if row["paused"]
+            else "maintenance"
+            if row["mode"] != "open"
+            else "window"
+            if row["window_id"]
+            else row["yielding"]
+        )
+        return {"attempt": row["attempt"], "next": row["next_work_id"], "yielding": reason}
+
+    @app.get("/source")
+    def source(credentials: Credential):
+        def identify():
+            row = job(
+                cluster.review(kube, credentials.credentials, config.namespace, config.account),
+                False,
+            )
+            return row, User(row["created_by"])
+
+        row, user = identify()
+        req = CreateRun.model_validate_json(row["request"])
+        if len(req.sources) != 1 or req != inspection(row["site"], req.sources[0]):
+            raise Denied
+        ref = req.sources[0]
+        info = registry.inspect(config.project, user, ref.version_id)
+        item = info.manifest.members[0]
+        if len(info.manifest.members) != 1 or info.external or item.size > 2**20:
+            raise Denied
+        stream = BytesIO()
+        registry.read(config.project, lambda: identify()[1], ref, 0, stream)
+        return {"member": item, "data": base64.b64encode(stream.getvalue()).decode()}
 
     return app

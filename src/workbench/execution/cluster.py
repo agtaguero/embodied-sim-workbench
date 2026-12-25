@@ -15,7 +15,13 @@ def client(server, credentials: Path):
         base_url=server,
         verify=ssl.create_default_context(cafile=str(credentials / "kube.crt")),
         trust_env=False,
-        headers={"Authorization": "Bearer " + (credentials / "token").read_text().strip()},
+        event_hooks={
+            "request": [
+                lambda r: r.headers.update(
+                    {"Authorization": "Bearer " + (credentials / "token").read_text().strip()}
+                )
+            ]
+        },
         timeout=15,
     )
 
@@ -152,9 +158,7 @@ class Job:
             return ""
         return r.raise_for_status().text
 
-    def release(self):
-        import time
-
+    def delete(self):
         if not self.uid:
             raise RuntimeError("unconfirmed creation, inspect before resuming")
         url = self.jobs + "/" + self.name
@@ -165,19 +169,41 @@ class Job:
         )
         if r.status_code != 404:
             r.raise_for_status()
+
+    def gone(self):
+        return (
+            self.get(self.jobs + "/" + self.name) is None
+            and not self.get(self.pods, self.selector)["items"]
+            and not any(
+                c["metadata"]["name"] == self.claim
+                or any(o["uid"] == self.pod_uid for o in c["metadata"].get("ownerReferences", []))
+                for c in self.get(self.claims)["items"]
+            )
+        )
+
+    def recover(self, uid, pod_uid):
+        """Never adopt by name alone. A missing create acknowledgement is ambiguous."""
+        actual = self.get(self.jobs + "/" + self.name)
+        self.pod_uid = pod_uid
+        self.uid = uid
+        if actual:
+            if not matches(self.body, actual) or uid not in (None, actual["metadata"]["uid"]):
+                raise RuntimeError("job identity changed")
+            self.uid = actual["metadata"]["uid"]
+            if "deletionTimestamp" not in actual["metadata"]:
+                pod = self.current()
+                if pod:
+                    self.allocated(pod)
+        elif not uid or not self.gone():
+            raise RuntimeError("unconfirmed Job, Pod or claim")
+
+    def release(self):
+        import time
+
+        self.delete()
         deadline = time.monotonic() + 70
         while time.monotonic() < deadline:
-            if (
-                self.get(url) is None
-                and not self.get(self.pods, self.selector)["items"]
-                and not any(
-                    c["metadata"]["name"] == self.claim
-                    or any(
-                        o["uid"] == self.pod_uid for o in c["metadata"].get("ownerReferences", [])
-                    )
-                    for c in self.get(self.claims)["items"]
-                )
-            ):
+            if self.gone():
                 return
             time.sleep(0.4)
         raise RuntimeError("release not confirmed")
