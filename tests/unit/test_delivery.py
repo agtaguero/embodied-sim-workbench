@@ -212,3 +212,49 @@ def test_missing_evidence_and_unconfirmed_open_block_promotion(tmp_path):
     assert store.read("Release", state["active"])["revision"] == 1
     with pytest.raises(ValueError, match="pinned"):
         check_retention({"web": image(2)}, [{"web": "ambiguous:latest"}])
+
+
+def test_runtime_only_change_retests_memory_without_copy_and_binds_compatibility(tmp_path):
+    from tools.delivery.release import required_checks
+
+    store = Records(tmp_path / "evidence")
+    store.initialize()
+    platform, registry = Platform(), Registry()
+    builds = {
+        "worker-policy-pi05": store.record(
+            "BuildResult",
+            dict(
+                image=image(1).replace("web", "worker-policy-pi05"),
+                config="x",
+                target="worker-policy-pi05",
+            ),
+        )
+    }
+    initial = {"runtime": "locked", "services": {}, "compatible": False}
+    updated = dict(initial, runtime="retested", compatible=True)
+
+    def qualify_target(target, previous=None):
+        tests = required_checks(previous, builds, target)
+        assert {"gpu", "memory", "policy", "simulation"} <= set(tests)
+        proof = qualify(
+            store,
+            builds,
+            target,
+            {k: [k] for k in tests},
+            lambda *args: dict(passed=True, evidence="fixture"),
+        )
+        return proof
+
+    proof = qualify_target(initial)
+    with pytest.raises(ValueError, match="configuration"):
+        release(store, registry, platform, proof, dict(initial, compatible=True), lambda: [])
+    key = release(
+        store, registry, platform, proof, initial, lambda: [], maintenance=lambda mode: None
+    )
+    proof = qualify_target(updated, store.read("Release", key))
+    assert "compatibility" in store.read("Qualification", proof)["checks"]
+    platform.broken = "retested"
+    with pytest.raises(RuntimeError, match="probe"):
+        release(store, registry, platform, proof, updated, lambda: [])
+    assert platform.live()[1]["runtime"] == "locked"
+    assert registry.copies == 1

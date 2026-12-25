@@ -335,3 +335,48 @@ def test_spurious_pod_and_revoked_owner_cannot_publish(site, enabled):
         site.call("POST", "uploads/part0/commit", who="worker", code=403)
         free(db, item, "interrupted")
         assert not site.call("GET", "runs/" + run["run_id"])["results"]
+
+
+def test_gateway_can_restart_read_only_when_closed(site, enabled, monkeypatch, tmp_path):
+    from apps.api import trial
+    from apps.web.gateway import gateway
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "auth").mkdir()
+    (tmp_path / "config/trial.json").write_bytes(enabled.canonical_bytes())
+    (tmp_path / "auth/user").write_text("local")
+    (tmp_path / "auth/s3.json").write_text("{}")
+    monkeypatch.setattr(trial, "Path", lambda name: tmp_path / name.lstrip("/"))
+    monkeypatch.setattr(trial, "database", lambda: site.db)
+    monkeypatch.setattr(trial, "make_registry", lambda *args: site.registry)
+    monkeypatch.setenv("KUBE_SERVER", "https://kube.test")
+    monkeypatch.setattr(trial.cluster, "client", lambda *args: None)
+    origin = "http://127.0.0.1:8111"
+    with site.db.session() as db:
+        db.execute("INSERT INTO project_members VALUES (%s,'operator','owner')", (site.project,))
+        db.execute("UPDATE admission SET mode='closed'")
+    with (
+        TestClient(trial.application(), headers={"Authorization": "Bearer local"}) as upstream,
+        TestClient(
+            gateway(upstream, origin, tmp_path, tmp_path, "testclient"), base_url=origin
+        ) as web,
+    ):
+        assert web.get("/api/runs").json() == []
+        assert (
+            web.put(
+                "/api/requests/closed", headers={"Origin": origin}, json={"keep": False}
+            ).status_code
+            == 409
+        )
+
+
+@pytest.mark.parametrize("failure", ["missing-input", "missing-image"])
+def test_only_one_automatic_repair_after_confirmed_loss(site, enabled, failure):
+    run = site.call("PUT", "requests/one", enabled.default)
+    with site.db.session() as db:
+        for _ in range(2):
+            free(db, registered(site, db, "prepare"), "succeeded")
+            free(db, registered(site, db, "device"), failure)
+        assert not Scheduler(db, None).register("prepare")
+        assert not Scheduler(db, None).register("device")
+        assert site.call("GET", "runs/" + run["run_id"] + "/status")["failure"] == failure
