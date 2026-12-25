@@ -1,0 +1,7 @@
+{
+  "web": ["apps/web/gateway.py", "contracts/__init__.py"],
+  "control": ["apps/api", "apps/orchestrator", "contracts", "src/workbench"],
+  "worker-data": ["contracts", "workers/common", "workers/data"],
+  "worker-sim-libero": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/libero.py"],
+  "worker-policy-pi05": ["contracts", "workers/common", "workers/policies/pi05.py", "workers/data/libero.py", "workers/data/trajectory.py"]
+}

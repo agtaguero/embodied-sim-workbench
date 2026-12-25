@@ -27,7 +27,7 @@ class Pod:
     uid: str
 
 
-def member(db, project, actor, permission="read"):
+def member(db, project, actor, permission="read", *, finishing=False):
     if not isinstance(actor, User):
         raise Denied
     row = db.execute(
@@ -42,12 +42,15 @@ def member(db, project, actor, permission="read"):
     }
     if not row or row["access"] not in allowed[permission]:
         raise Denied
+    if permission != "read":
+        writable(db, finishing=finishing)
     return actor.subject
 
 
 def instance(db, project, actor, binding: Binding):
     if not isinstance(actor, Pod) or project != binding.project_id or actor.uid != binding.pod_uid:
         raise Denied
+    writable(db, finishing=True)
     row = db.execute(
         """SELECT r.* FROM runs r JOIN instances i
             ON (r.project,r.id)=(i.project,i.run_id)
@@ -65,4 +68,12 @@ def instance(db, project, actor, binding: Binding):
         ).fetchone()
     ):
         raise Denied
+    member(db, project, User(row["created_by"]), "write", finishing=True)
     return row
+
+
+def writable(db, *, finishing=False):
+    # Share the state lock through the final mutation, including late callbacks.
+    mode = db.execute("SELECT mode FROM admission FOR SHARE").fetchone()["mode"]
+    if mode != "open" and not (finishing and mode == "draining"):
+        raise Conflict("site in maintenance")

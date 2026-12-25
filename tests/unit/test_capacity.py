@@ -1,0 +1,65 @@
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+from workbench.storage.capacity import Capacity, Full, identity, load
+
+
+def test_one_filesystem_serializes_reservations_and_survives_restart(tmp_path, monkeypatch):
+    state = tmp_path / "site"
+    state.mkdir(mode=0o700)
+    volumes = {}
+    for key in ("cache", "registry"):
+        path = tmp_path / key
+        path.mkdir()
+        volumes[key] = dict(
+            path=str(path), identity=identity(path), reserve=10, runtime=15, eviction=20
+        )
+    store = Capacity(state, volumes)
+    store.initialize()
+    monkeypatch.setattr("os.statvfs", lambda p: SimpleNamespace(f_flag=0, f_frsize=1, f_bavail=100))
+    with pytest.raises(Full):
+        store.reserve("batch", {"cache": 41, "registry": 40})
+
+    def attempt(i):
+        try:
+            store.reserve(str(i), {"cache": 41})
+            return str(i)
+        except Full:
+            return None
+
+    with ThreadPoolExecutor(6) as pool:
+        winners = [w for w in pool.map(attempt, range(6)) if w]
+    assert len(winners) == 1
+    op = winners[0]
+    store = Capacity(state, volumes)
+    store.reserve(op, {"cache": 41})
+    with pytest.raises(Full, match="unreconciled"):
+        store.reserve(op, {"cache": 41}, exclusive=True)
+    with pytest.raises(ValueError):
+        store.release(op, confirmed=False)
+    with pytest.raises(ValueError):
+        store.reserve(op, {"cache": 1})
+    store.reserve(op, {"cache": 30}, previous={"cache": 41})
+    store.reserve("restore", {"registry": 50}, large=True)
+    with pytest.raises(Full):
+        store.reserve("backup", {"registry": 1}, large=True)
+    store.release(op, confirmed=True)
+    assert list(load(store.path)["operations"]) == ["restore"]
+    (tmp_path / "cache").rename(tmp_path / "missing")
+    with pytest.raises(FileNotFoundError):
+        store.reserve("prepare", {"cache": 2})
+    (tmp_path / "cache").mkdir()
+    with pytest.raises(ValueError, match="wrong volume"):
+        store.reserve("prepare", {"cache": 2})
+    (tmp_path / "cache").rename(tmp_path / "wrong")
+    (tmp_path / "missing").rename(tmp_path / "cache")
+    store.path.write_text('{"value":{},"sha256":"bad"}')
+    with pytest.raises(ValueError, match="checksum"):
+        store.reserve("prepare", {"cache": 2})
+    store.path.unlink()
+    with pytest.raises(ValueError, match="missing"):
+        store.reserve("prepare", {"cache": 2})
+    with pytest.raises(FileExistsError):
+        store.initialize()

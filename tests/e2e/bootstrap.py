@@ -55,7 +55,8 @@ def prepare():
             raise ValueError("unexpected weight content")
     if set(expected) != {i.path for i in all_files if i.path.startswith("input/")}:
         raise ValueError("incomplete checkpoint")
-    for name in ("benchmark", "policy", "default", "selected"):
+    scheduled = site.get("scheduled", False)
+    for name in ("benchmark", "policy", "default", "selected", "data"):
         record = (
             {
                 "role": name,
@@ -73,6 +74,7 @@ def prepare():
                 "cutoff": 220,
                 "retain": [WORK[0]] if name == "selected" else [],
                 "source": "OpenPI example",
+                "batch": "episode" if scheduled else "whole",
             }
         )
         filename = f"{name}.json"
@@ -93,8 +95,10 @@ def prepare():
         minimum_mib=site["minimum_mib"],
         control_url=site["control_url"],
         root=site["root"],
-        default=plan(versions, inputs.images, False),
-        selected=plan(versions, inputs.images, True),
+        default=plan(versions, inputs.images, False, resumable=scheduled),
+        selected=plan(versions, inputs.images, True, resumable=scheduled),
+        recipe=versions["data"] if scheduled else None,
+        packaged=site.get("packaged", False),
     )
     (CONFIG / "trial.json").write_bytes(trial.canonical_bytes())
     db = database()
@@ -121,6 +125,11 @@ def prepare():
             version.version_id,
             External(library="trial", entry=name, sha256=version.sha256),
         )
+    if scheduled:
+        from workbench.execution.gates import activate
+
+        with db.session() as conn:
+            activate(conn, trial)
     print(
         "registered",
         len(versions),

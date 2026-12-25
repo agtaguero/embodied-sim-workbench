@@ -51,3 +51,24 @@ details a {display: block; width: fit-content; margin-top: 8px}
   footer {font-size: 12px}
   header > div {height: 60px}
 }
+nav, .controls {display:flex; gap:10px; flex-wrap:wrap}
+nav {border-bottom:1px solid #dbe5e4; margin-bottom:30px}
+nav button, .controls button, .row {width:auto; margin:0; padding:10px 16px}
+nav button {background:none; border-radius:0; color:#52666a; border-bottom:3px solid transparent}
+nav button[aria-pressed=true], nav button:hover {background:none; color:#006d63; border-bottom-color:currentColor}
+label + label, .detail details, .results, .controls {margin-top:18px}
+.detail details {padding:12px 0; border-top:1px solid #e1e9e9}
+.picker {margin:24px 0 12px; display:grid; background:#f4f7f7; padding:18px; border-radius:9px}
+input[type=file] {font:inherit; width:100%; height:auto}
+.upload {max-width:640px; margin:auto}
+.upload [role=status] {margin-top:18px}
+.controls .cancel {color:#963a2b; background:#fff0eb}
+.history .row {background:transparent; font-weight:400; width:100%; color:inherit; padding:16px 2px; border-top:1px solid #e1e9e9; border-radius:0}
+.history .row:hover {background:#f4f7f7}
+.history .row span {font:inherit; color:#006d63}
+.history code {color:#52666a}
+.results .episodes:has(> :only-child) {grid-template-columns:1fr}
+@media(max-width:440px){nav {gap:2px} nav button{padding:8px 10px} .history .row {font-size:13px}}
+.mode[aria-pressed=false] {background:#edf4f3; color:#325654}
+textarea {resize:vertical; border:1px solid #c7d7d5; border-radius:6px; padding:12px; font:inherit; font-weight:400; width:100%}
+textarea:focus {outline:2px solid #00786b}

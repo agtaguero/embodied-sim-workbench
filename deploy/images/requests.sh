@@ -55,7 +55,7 @@ services+=("$(docker run -d "${common[@]}" --network-alias sea --user "$uid:$gid
   localhost/workbench-python:cf2dad23925e /weed server -dir=/data -ip=sea -ip.bind=0.0.0.0 \
   -s3 -s3.config=/s3.json -s3.iam=false -master.volumeSizeLimitMB=128 -volume.max=45)")
 mounts=()
-for directory in apps contracts src tests; do
+for directory in apps contracts src workers tests tools; do
   mounts+=(--mount "type=bind,src=$PWD/$directory,dst=/workspace/$directory,readonly")
 done
 if (( $# == 0 )); then set -- tests/integration/requests; fi

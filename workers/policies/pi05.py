@@ -10,7 +10,15 @@ import time
 from pathlib import Path
 
 from workers.common.device import admit
-from workers.common.session import PORT, assignment, digest, event, receive, send
+from workers.common.session import (
+    PORT,
+    assignment,
+    digest,
+    event,
+    receive,
+    request,
+    send,
+)
 
 
 def load():
@@ -75,23 +83,63 @@ def load():
     return infer
 
 
+def convert(extra):
+    subprocess.run(
+        [sys.executable, "-m", "workers.data.libero"],
+        check=True,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", **extra},
+        timeout=180,
+    )
+
+
 def serve(stream, task, infer, retain):
     from openpi_client import msgpack_numpy
 
     from contracts.execution import ActionChunk, Assignment, Observation
 
     active = Assignment.model_validate_json(json.dumps(task))
-    work = iter(active.config.work)
+    position = int(os.environ.get("WORK_INDEX", 0))
+    split = "WORK_INDEX" in os.environ
+    work = iter(active.config.work[position:])
     index = 0
     item = None
     reset = None
     while True:
         data = receive(stream)
-        if data == b"finish":
+        if split and data.startswith(b"batch "):
+            _, at, steps = data.split()
+            if not item or int(at) != position or not index - 5 < int(steps) <= index:
+                raise ValueError("roles disagree on batch")
+            record = json.loads(
+                (Path("/out") / os.environ["POD_UID"] / (item.work_id + ".json")).read_bytes()
+            )
+            if (record["steps"], record["reset_id"]) != (int(steps), reset):
+                raise ValueError("incorrect native boundary")
+            convert({"BATCH_INDEX": str(position)})
+            position += 1
+            if position == len(active.config.work):
+                send(stream, b"committed")
+                break
+            state = request("/boundary")
+            if (
+                state["next"] != active.config.work[position].work_id
+                or state["attempt"] != active.binding.attempt_id
+            ):
+                raise ValueError("stale resume cursor")
+            if state["yielding"]:
+                event("yield", reason=state["yielding"])
+                send(stream, b"committed")
+                break
+            item = None
+            send(stream, b"continue")
+            continue
+        if not split and data == b"finish":
             break
         query = Observation.model_validate_json(data)
         cursor = query.cursor
         if cursor.step == 0:
+            if split and item is not None:
+                raise ValueError("missing checkpoint")
             item = next(work)
             if cursor.reset_id == reset:
                 raise ValueError("reset reused")
@@ -112,7 +160,13 @@ def serve(stream, task, infer, retain):
         if obs["prompt"] != item.instruction:
             raise ValueError("wrong instruction")
         begin = time.monotonic()
-        actions = infer(obs)
+        if split:
+            import numpy as np
+
+            rng = np.random.Generator(np.random.PCG64([item.seed, position, index]))
+            actions = infer(obs, noise=rng.standard_normal((10, 32), dtype=np.float32))
+        else:
+            actions = infer(obs)
         response = ActionChunk(
             schema_version="execution/1",
             kind="actions",
@@ -125,16 +179,11 @@ def serve(stream, task, infer, retain):
         send(stream, response.canonical_bytes())
         event("forward", step=index, seconds=time.monotonic() - begin, work=item.work_id)
         index += 5
-    if not item or next(work, None) is not None:
+    if not item or (not split and next(work, None) is not None):
         raise ValueError("missing episodes")
-    # The CPU converter uses the pinned LeRobot packages already in this role's image.
-    subprocess.run(
-        [sys.executable, "-m", "workers.data.libero"],
-        check=True,
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"},
-        timeout=180,
-    )
-    send(stream, b"committed")
+    if not split:
+        convert({})
+        send(stream, b"committed")
     if receive(stream) != b"stop":
         raise ValueError("missing shutdown")
     event("closed")

@@ -5,7 +5,7 @@ from typing import Annotated, Self
 
 from pydantic import Field, StringConstraints, model_validator
 
-from contracts import Contract, Id, Sha256
+from contracts import Contract, Id, Sha256, Version
 from contracts.api import CreateRun, Manifest
 
 DigestImage = Annotated[str, StringConstraints(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")]
@@ -35,6 +35,8 @@ class Trial(Contract):
     root: str
     default: CreateRun
     selected: CreateRun
+    recipe: Version | None = None
+    packaged: bool = False
 
     @model_validator(mode="after")
     def coherent(self) -> Self:

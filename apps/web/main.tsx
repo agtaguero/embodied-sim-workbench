@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {memberUrl, status, submission, type Run, type Trial} from './run.ts'
+import {memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import './style.css'
 
 async function read<T>(url: string, options?: RequestInit): Promise<T> {
@@ -19,18 +19,20 @@ function Results({result}: {result: Run['results'][number]}) {
         if (data.version.sha256 !== version.sha256) throw Error('版本已变化，请重新核对')
         setPaths(data.manifest.members.map(m => m.path))
       }).catch(e => setError(e.message))
-  }, [version])
+  }, [version.version_id, version.sha256])
   const url = (name: string) => paths.includes(name) ? memberUrl(version, paths, name) : undefined
   return <section className="results">
-    <h2>评测结果</h2>
+    <h2>已提交结果 <small>批次 {batch.batch_index+1}</small></h2>
     <p>结果版本 <code>{version.version_id}</code></p>
     {error && <p role="alert">{error}</p>}
     <div className="episodes">{batch.results.map((episode, i) => {
       const name = episode.work_id
+      const report = url('summary.json')
+      if (report) return <Report key={name} url={report}/>
       const movie = url(name + '.mp4')
       return <article key={name}>
-        {movie && <video controls preload="metadata" src={movie} aria-label={'回合 ' + (i+1) + ' 录像'} />}
-        <div><b>回合 {i+1} · {episode.native_result === 'success' ? '成功' : '未成功'}</b>
+        {movie && <video controls preload="metadata" src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'} />}
+        <div><b>回合 {batch.batch_index+i+1} · {episode.native_result === 'success' ? '成功' : '未成功'}</b>
           <p>{episode.steps} 步 · {episode.trajectory ? '已留存轨迹' : '计分与录像'}</p>
           <a href={url(name + '.json')} download={name + '.json'}>计分文件</a>
           {episode.trajectory && <a href={url('sidecars/' + name + '.json')} download>轨迹索引</a>}
@@ -43,7 +45,138 @@ function Results({result}: {result: Run['results'][number]}) {
   </section>
 }
 
+function Inspection({open}: {open: (run: Run) => void}) {
+  const [file, choose] = useState<Blob>()
+  const [textMode, setTextMode] = useState(false)
+  const [key, setKey] = useState('')
+  const [version, setVersion] = useState<Version>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function proceed() {
+    if (!file) return
+    setBusy(true)
+    setError('')
+    try {
+      if (!version) setVersion(await read<Version>('/api/inputs/' + key, {method: 'PUT', body: file}))
+      else open(await read<Run>('/api/inspections/' + key, {
+        method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(version),
+      }))
+    } catch {setError('未能确认操作结果，请重试同一文件。')}
+    finally {setBusy(false)}
+  }
+  return <section className="upload">
+    <h2>文件检查 <small>CPU 任务</small></h2>
+    <p>上传一个文件，检查字节分布并生成可下载的摘要。</p>
+    <div className="controls">
+      <button className="mode" aria-pressed={!textMode} disabled={busy} onClick={()=>{
+        if (textMode) {setTextMode(false); choose(undefined); setVersion(undefined); setError('')}
+      }}>本地文件</button>
+      <button className="mode" aria-pressed={textMode} disabled={busy} onClick={()=>{
+        if (!textMode) {setTextMode(true); choose(undefined); setVersion(undefined); setError('')}
+      }}>输入文本</button>
+    </div>
+    {textMode ? <label className="picker">文本内容
+      <textarea disabled={busy} rows={4} maxLength={2**20} placeholder="输入需要检查的文本" onChange={e=>{
+        choose(new Blob([e.target.value],{type:'text/plain'})); setVersion(undefined)
+        setError(''); setKey(crypto.randomUUID())
+      }}/>
+    </label> : <label className="picker">选择文件
+      <input type="file" disabled={busy} onChange={e => {
+        choose(e.target.files?.[0]); setVersion(undefined); setError(''); setKey(crypto.randomUUID())
+      }}/>
+    </label>}
+    <p className="note">单个文件 · 1 字节至 1 MiB{file ? ' · 已选 '+file.size+' 字节' : ''}</p>
+    {version && <p role="status">已提交输入版本 <code>{version.version_id}</code></p>}
+    {error && <p role="alert">{error}</p>}
+    <button onClick={proceed} disabled={busy || !file?.size || file.size > 2**20}>
+      {busy ? '正在确认…' : version ? '创建 CPU 任务' : '上传文件'} <span>→</span>
+    </button>
+  </section>
+}
+
+function History({open}: {open: (id: string) => void}) {
+  const [rows, setRows] = useState<Row[]>([])
+  const [pages, setPages] = useState<number[]>([])
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let active = true
+    const before = pages[pages.length-1]
+    async function refresh() {
+      try {
+        const updated = await read<Row[]>('/api/runs' + (before ? '?before=' + before : ''))
+        if (active) {setRows(updated); setError(false)}
+      } catch {if (active) setError(true)}
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 5000)
+    return () => {active=false; clearInterval(timer)}
+  },[pages])
+  return <section className="history">
+    <h2>最近任务 <small>第 {pages.length+1} 页</small></h2>
+    {error ? <p role="alert">暂时无法读取列表，正在重试。</p> :
+      !rows.length && <p className="note">还没有任务。提交后可在这里查看进度。</p>}
+    {rows.slice(0,10).map(r => <button key={r.seq} className="row" onClick={() => open(r.run_id)}>
+      <b>{r.gpu ? 'LIBERO 评测' : '文件检查'}</b>
+      <code>{r.run_id.slice(0,8)}</code>
+      <span>{['completed','cancelled','cancelling'].includes(r.state) ? status[r.state] :
+        r.failure ? '中断' : r.paused ? '暂停' : status[r.state]} ›</span>
+    </button>)}
+    {(pages.length>0 || rows.length>10) && <div className="controls">
+      <button disabled={!pages.length} onClick={() => setPages(pages.slice(0,-1))}>上一页</button>
+      <button disabled={rows.length<=10} onClick={() => setPages([...pages, rows[9].seq])}>下一页</button>
+    </div>}
+  </section>
+}
+
+function DetailPanel({run, info}: {run: Run; info: Detail}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = info.attempts.some(a => !a.released)
+  async function act(action: string) {
+    setBusy(true); setError('')
+    try {await read('/api/runs/' + run.run_id + '/' + action, {method: 'POST'})}
+    catch {setError('状态已变化或站点正在维护，请核对最新进度。')}
+    finally {setBusy(false)}
+  }
+  const completed = run.results.reduce((n,r) => n + r.batch.results.length, 0)
+  return <section className="detail">
+    <h2>{info.gpu ? 'LIBERO 评测' : '文件检查'} <small role="status">{phase(run.state, info)}</small></h2>
+    <p>已提交 {completed} / {run.request.config.work.length} 个工作项</p>
+    <code className="run">{run.run_id}</code>
+    {run.request.sources.map(v => <p key={v.version_id}>输入版本 <code>{v.version_id}</code></p>)}
+    {info.failure && <p role="alert">{info.failure} · {info.uploads.length ?
+      '请先核对暂存和提交记录。' : '检查下方日志和运行环境，恢复后可从已提交位置重试。'}</p>}
+    {info.uploads.map(name => <p key={name}>待核对 <code>{name}</code></p>)}
+    {['running','preparing'].includes(run.state) && <div className="controls">
+      {info.failure ? <button disabled={busy || active || !!info.uploads.length} onClick={() => act('retry')}>重试</button> :
+        info.paused ? <button disabled={busy || active} onClick={() => act('resume')}>继续</button> :
+        <button disabled={busy} onClick={() => act('pause')}>暂停</button>}
+      <button disabled={busy} className="cancel" onClick={() => act('cancel')}>取消任务</button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {info.attempts.map(a => <details key={a.attempt}>
+      <summary>{a.preparation ? '准备' : '执行'}日志 · {a.phase} · {a.attempt.slice(0,8)}</summary>
+      <code>Job {a.job_name} · {a.job_uid}<br/>Pod {a.pod_uid ?? '等待绑定'}</code>
+      {a.log?.map((l,i) => <p className="note" key={i}>{new Date(l.at*1000).toLocaleTimeString()}　{l.role} · {l.event}</p>)}
+    </details>)}
+    <p className="note">跨盘保护未启用 · 暂无完整恢复点</p>
+  </section>
+}
+
+function Report({url}: {url: string}) {
+  const [summary, setSummary] = useState<{bytes: number; distinct: number; sha256: string}>()
+  const [error, setError] = useState(false)
+  useEffect(() => {read<NonNullable<typeof summary>>(url).then(setSummary).catch(() => setError(true))}, [url])
+  return <div>{summary && <><b>{summary.bytes} 字节 · {summary.distinct} 种字节值</b>
+    <p>输入 SHA-256　<code>{summary.sha256}</code></p></>}
+    {error && <p role="alert">预览失败，请检查版本。</p>}
+    <a href={url} download="summary.json">下载摘要</a></div>
+}
+
 function App() {
+  const [info, setInfo] = useState<Detail>()
+  const [view, setView] = useState<'gpu'|'cpu'|'list'>('gpu')
+  const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
   const [keep, setKeep] = useState(false)
   const [run, setRun] = useState<Run>()
@@ -55,16 +188,20 @@ function App() {
     read<Trial>('/api/trial').then(setTrial).catch(e => setError(e.message))
   }, [])
   useEffect(() => {
-    if (!id) return
+    setInfo(undefined)
+    setRun(undefined)
+    if (!id || !trial) return
     let active = true
     let timer: number
     async function refresh() {
       try {
         const data = await read<Run>('/api/runs/' + encodeURIComponent(id))
+        const next = trial?.scheduled ? await read<Detail>('/api/runs/'+encodeURIComponent(id)+'/status') : undefined
         if (!active) return
+        setInfo(next)
         setRun(data)
         setError('')
-        if (['completed', 'cancelled'].includes(data.state)) return
+        if (['completed', 'cancelled'].includes(data.state) && !next?.attempts.some(a=>!a.released)) return
       } catch {
         if (!active) return
         setError('暂时无法读取运行状态，正在重试。')
@@ -73,7 +210,12 @@ function App() {
     }
     refresh()
     return () => {active = false; clearTimeout(timer)}
-  }, [id])
+  }, [id,trial])
+  function show(next: string) {
+    history.replaceState(null,'',next ? '#'+next : '/')
+    setId(next)
+    setError('')
+  }
 
   async function submit() {
     const request = submission(keep, pending)
@@ -82,11 +224,9 @@ function App() {
     setError('')
     try {
       const data = await read<Run>('/api/requests/' + request.key, {
-        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({keep: request.keep}),
+        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({keep: request.keep, interactive}),
       })
-      history.replaceState(null, '', '#' + data.run_id)
-      setRun(data)
-      setId(data.run_id)
+      show(data.run_id)
       setPending(undefined)
     } catch {
       setError('提交结果未知，请按原请求重试。')
@@ -98,10 +238,15 @@ function App() {
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
       <span className="site">开发环境</span></div></header>
     <main>
-      <div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
+      {trial?.scheduled && <nav>{(['gpu','cpu','list'] as const).map((v,i) =>
+        <button key={v} aria-pressed={!id && view===v} onClick={() => {show(''); setView(v)}}>
+          {['新建评测','文件检查','任务列表'][i]}</button>)}</nav>}
+      {error && <p role="alert">{error}</p>}
+      {id && trial?.scheduled ? info && run ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
+       view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
+       <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>
-      {error && <p role="alert">{error}</p>}
       <div className="grid">
         <section className="views">
           <h2>初态预览 <small>回合 1</small></h2>
@@ -124,13 +269,16 @@ function App() {
           </> : <>
             <label><input type="checkbox" checked={keep} disabled={!!pending} onChange={e => setKeep(e.target.checked)}/>
               留存回合 1 的完整轨迹</label>
+            {trial?.scheduled && <label><input type="checkbox" checked={interactive} disabled={!!pending}
+              onChange={e=>setInteractive(e.target.checked)}/>交互优先</label>}
             <p className="note">两个回合均保留计分文件和预览录像。</p>
             <button disabled={busy || !trial} onClick={submit}>{busy ? '提交中…' : pending ? '重试原请求' : '提交评测'} <span>→</span></button>
           </>}
         </section>
       </div>
-      {run?.results.map(r => <Results key={r.version.version_id} result={r}/>)}
-      <p className="note">采用 OpenPI 示例配置，仅用于开发验证。提交后由本机编排器手动派发。</p>
+      <p className="note">采用 OpenPI 示例配置，仅用于开发验证。{trial?.scheduled ? '提交后自动排队。' : '由本机编排器手动派发。'}</p></>}
+      {id && run?.results.map(r => <Results key={r.version.version_id} result={r}/>)}
+
     </main>
   </>
 }

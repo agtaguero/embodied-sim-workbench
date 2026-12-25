@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from contracts.api import CreateRun
 from contracts.api.trial import Trial
-from workbench.access import User, member
+from workbench.access import Conflict, Denied, User, member
 from workbench.execution import cluster
 from workbench.execution.jobs import Startup, specification
 from workbench.storage.database import Database
@@ -31,7 +31,7 @@ def authorize(db, key):
     return CreateRun.model_validate_json(row["request"])
 
 
-def bind(db, key, attempt, pod_uid, cpu):
+def bind(db, key, attempt, pod_uid, cpu, *, lease=3600):
     with db.transaction():
         authorize(db, key)
         bound = db.execute(
@@ -43,8 +43,8 @@ def bind(db, key, attempt, pod_uid, cpu):
             raise ValueError("unknown or already bound attempt")
         if not cpu:
             db.execute(
-                "INSERT INTO instances VALUES (%s,%s,%s,%s,clock_timestamp()+interval '1 hour')",
-                (*key, attempt, pod_uid),
+                "INSERT INTO instances VALUES (%s,%s,%s,%s,clock_timestamp()+make_interval(secs=>%s))",
+                (*key, attempt, pod_uid, lease),
             )
             db.execute("UPDATE preparations SET pending=false WHERE project=%s AND run_id=%s", key)
             db.execute("UPDATE runs SET state='running' WHERE project=%s AND id=%s", key)
@@ -90,7 +90,8 @@ def events(log):
             line = line[length:].lstrip()
 
 
-def monitor(db, key, attempt, job, clock, details, begin):
+def watch(db, key, attempt, job, clock, details, begin, *, preparation, scheduled_run=False):
+    """One poll per iteration so preparation and execution can progress independently."""
     bound = False
     phase = None
     seen = {}
@@ -101,6 +102,13 @@ def monitor(db, key, attempt, job, clock, details, begin):
         ]
         if state in ("cancelling", "cancelled"):
             return "cancelled"
+        if scheduled_run:
+            row = db.execute(
+                "SELECT paused,yielding FROM dispatch WHERE project=%s AND run_id=%s", key
+            ).fetchone()
+            reason = "paused" if row["paused"] else row["yielding"]
+            if reason and (preparation or not bound):
+                return reason
         pod = job.current()
         if pod:
             status = pod["status"]
@@ -119,8 +127,36 @@ def monitor(db, key, attempt, job, clock, details, begin):
                     if record["reason"] in ("NodeNotReady", "NodeLost"):
                         return "node-unavailable"
             if scheduled and (clock.cpu or allocated) and not bound:
-                bind(db, key, attempt, job.pod_uid, clock.cpu)
+                try:
+                    bind(
+                        db,
+                        key,
+                        attempt,
+                        job.pod_uid,
+                        preparation,
+                        lease=45 if scheduled_run else 3600,
+                    )
+                except (ValueError, Denied, Conflict):
+                    state = db.execute(
+                        "SELECT state FROM runs WHERE project=%s AND id=%s", key
+                    ).fetchone()
+                    if state["state"] in ("cancelled", "cancelling"):
+                        return "cancelled"
+                    if db.execute("SELECT mode FROM admission").fetchone()["mode"] != "open":
+                        return "maintenance"
+                    return "binding-denied"
                 bound = True
+            if (
+                scheduled_run
+                and bound
+                and not preparation
+                and not db.execute(
+                    """UPDATE instances SET valid_until=clock_timestamp()+interval '45 seconds'
+                  WHERE project=%s AND run_id=%s AND attempt_id=%s AND pod_uid=%s AND valid_until>clock_timestamp()""",
+                    (*key, attempt, job.pod_uid),
+                ).rowcount
+            ):
+                return "lease-expired"
             roles = status.get("containerStatuses", [])
             init = status.get("initContainerStatuses", [])
             details["containers"] = {r["name"]: r["state"] for r in roles + init}
@@ -137,13 +173,27 @@ def monitor(db, key, attempt, job, clock, details, begin):
             for row in roles:
                 role = row["name"]
                 if "waiting" not in row["state"] and (
-                    phase != "running" or "terminated" in row["state"]
+                    phase != "running"
+                    or "terminated" in row["state"]
+                    or scheduled_run
+                    and now >= details.get("poll", 0)
                 ):
                     records = list(events(job.log(pod, role)))
                     for record in records[seen.get(role, 0) :]:
                         print(role, json.dumps(record), flush=True)
                     seen[role] = len(records)
                     details[role] = records
+            if scheduled_run and now >= details.get("poll", 0):
+                details["poll"] = now + 3
+                details["log"] = [
+                    {"role": name, "event": entry["event"][:80], "at": entry["at"]}
+                    for name in ("benchmark", "policy", "data")
+                    for entry in details.get(name, ())[-8:]
+                ]
+                db.execute(
+                    "UPDATE native_jobs SET details=%s WHERE attempt=%s",
+                    (json.dumps(details), attempt),
+                )
             codes = [
                 r["state"]["terminated"]["exitCode"]
                 for r in roles + init
@@ -157,11 +207,22 @@ def monitor(db, key, attempt, job, clock, details, begin):
                 if codes.count(42) == 2:
                     return "insufficient"
                 if status["phase"] != "Succeeded" or (
-                    not clock.cpu
+                    not preparation
                     and not db.execute(
                         "SELECT 1 FROM runs WHERE project=%s AND id=%s AND state='completed'", key
                     ).fetchone()
                 ):
+                    if scheduled_run and status["phase"] == "Succeeded" and not preparation:
+                        for record in details.get("policy", ()):
+                            if record["event"] == "yield" and record.get("reason") in (
+                                "paused",
+                                "window",
+                                "maintenance",
+                                "priority",
+                                "device",
+                                "capacity",
+                            ):
+                                return record["reason"]
                     return "incomplete"
                 return "succeeded"
             ready = (
@@ -179,6 +240,16 @@ def monitor(db, key, attempt, job, clock, details, begin):
                 db.execute("UPDATE native_jobs SET phase=%s WHERE attempt=%s", (stage, attempt))
             if phase == "startup-timeout" or (clock.ready is not None and now - clock.ready > 600):
                 return "startup-timeout" if phase == "startup-timeout" else "execution-timeout"
+        yield
+
+
+def monitor(db, key, attempt, job, clock, details, begin):
+    polls = watch(db, key, attempt, job, clock, details, begin, preparation=clock.cpu)
+    while True:
+        try:
+            next(polls)
+        except StopIteration as end:
+            return end.value
         time.sleep(0.4)
 
 

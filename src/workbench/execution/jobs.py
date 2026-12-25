@@ -8,7 +8,9 @@ ROLES = {"benchmark": "workers.benchmarks.libero", "policy": "workers.policies.p
 PYTHON = "/opt/python/bin/python3"
 
 
-def specification(trial: Trial, run_id, attempt, preparation):
+def specification(trial: Trial, run_id, attempt, preparation, *, data=False, start=None):
+    if data and preparation:
+        raise ValueError("CPU execution is not input preparation")
     inputs = trial.inputs
     name = ("prepare-" if preparation else "trial-") + attempt
     labels = {"workbench-attempt": attempt}
@@ -51,9 +53,11 @@ def specification(trial: Trial, run_id, attempt, preparation):
             **({} if write else {"readOnly": True}),
         }
 
-    volume("code", "runtime/" + inputs.code)
     volume("trust", "trust")
-    base = [mount(k) for k in ("identity", "trust", "code")]
+    base = [mount(k) for k in ("identity", "trust")]
+    if not trial.packaged:
+        volume("code", "runtime/" + inputs.code)
+        base.append(mount("code"))
 
     def container(role, cmd, env, mounts, cpu, ram):
         values = {
@@ -63,18 +67,19 @@ def specification(trial: Trial, run_id, attempt, preparation):
             "HOME": "/tmp",
             "XDG_CACHE_HOME": "/tmp/cache",
             "GIT_PYTHON_REFRESH": "quiet",
+            **({"WORK_INDEX": str(start)} if start is not None else {}),
             **env,
         }
         limits = {"cpu": str(cpu), "memory": f"{ram}Gi"}
         resources = {"requests": limits, "limits": limits}
-        if not preparation:
+        if not preparation and not data:
             resources["claims"] = [{"name": "gpu"}]
         pod["containers"].append(
             dict(
                 name=role,
                 image=inputs.images[role],
                 command=cmd,
-                imagePullPolicy="IfNotPresent" if preparation else "Never",
+                imagePullPolicy="IfNotPresent" if preparation or data else "Never",
                 securityContext=security,
                 volumeMounts=base + mounts,
                 resources=resources,
@@ -109,6 +114,16 @@ def specification(trial: Trial, run_id, attempt, preparation):
             [mount("original"), mount("config"), mount("cache", write=True)],
             2,
             4,
+        )
+    elif data:
+        volume("out", "output")
+        container(
+            "data",
+            ["python", "-u", "-m", "workers.data.inspect_file"],
+            {"PYTHONPATH": "/code"},
+            [dict(mount("out", write=True), subPathExpr="$(POD_UID)")],
+            1,
+            1,
         )
     else:
         pod["resourceClaims"] = [dict(name="gpu", resourceClaimTemplateName="one-gpu")]

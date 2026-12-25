@@ -207,3 +207,64 @@ def test_only_pinned_gpu_configurations(trial):
     data["inputs"]["images"]["policy"] = "localhost/policy:latest"
     with pytest.raises(ValueError):
         Trial.model_validate(data)
+
+
+@pytest.mark.parametrize(("prep", "data"), [(True, False), (False, True), (False, False)])
+def test_packaged_workers_never_shadow_image_code(trial, prep, data):
+    packed = trial.model_copy(update={"packaged": True})
+    pod = specification(packed, "run", "attempt", prep, data=data, start=1)["spec"]["template"][
+        "spec"
+    ]
+    assert not any(v["name"] == "code" for v in pod["volumes"])
+    for role in pod["containers"]:
+        assert "@sha256:" in role["image"]
+        assert not any(v["mountPath"] == "/code" for v in role["volumeMounts"])
+        assert {"name": "WORK_INDEX", "value": "1"} in role["env"]
+    assert ("resourceClaims" in pod) == (not prep and not data)
+
+
+def test_concurrent_prepare_recovers_after_interrupted_copy(trial, tmp_path, monkeypatch):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+
+    source = tmp_path / "original"
+    cache = tmp_path / "stage"
+    cache.mkdir()
+    inputs = trial.inputs
+
+    def partial(source, dest):
+        dest.write_bytes(b"partial")
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copyfile", partial)
+        with pytest.raises(InterruptedError):
+            prepare(inputs, source, cache)
+    assert not (cache / inputs.digest()).exists()
+    with ThreadPoolExecutor(4) as pool:
+        outcomes = list(pool.map(lambda _: prepare(inputs, source, cache), range(4)))
+    assert sorted(outcomes) == ["prepared", "reused", "reused", "reused"]
+    assert (cache / inputs.digest() / "input").read_bytes() == b"verified"
+
+
+def test_projected_token_is_read_again_after_rotation(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    class Opener:
+        def open(self, request, *, timeout):
+            values.append(request.headers["Authorization"])
+            return BytesIO(b"{}")
+
+    values = []
+    token = tmp_path / "token"
+    monkeypatch.setattr(session, "TOKEN", token)
+    monkeypatch.setenv("CONTROL", "https://control.test")
+    monkeypatch.setattr(session.ssl, "create_default_context", lambda **kwargs: None)
+    monkeypatch.setattr(session.urllib.request, "build_opener", lambda *args: Opener())
+    for value in ("initial", "replacement"):
+        token.write_text(value)
+        session.request("/boundary")
+    token.unlink()
+    with pytest.raises(FileNotFoundError):
+        session.request("/boundary")
+    assert values == ["Bearer initial", "Bearer replacement"]
