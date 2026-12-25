@@ -50,6 +50,8 @@ def enabled(site, request_body):
         control_url="https://test",
         recipe=ref,
     )
+    with site.db.session() as db:
+        gates.activate(db, trial)
     with TestClient(create_app(site.registry, site.tokens.get, site=trial)) as api:
         site.api = api
         yield trial
@@ -221,9 +223,85 @@ def test_uploaded_cpu_task_and_checked_collection(site, enabled, tmp_path):
             "UPDATE versions SET grant_until=now()-interval '1 hour' WHERE project=%s",
             (site.project,),
         )
-        retention.schedule(db, site.project, site.tokens["owner"], "report")
+        site.call("PUT", "versions/report/collection?discard=false", who="reader", code=403)
+        site.call("PUT", "versions/report/collection?discard=false", who="owner", code=202)
         assert retention.sweep(site.registry)
         assert site.call("GET", "versions/report")["state"] == "released"
         retention.schedule(db, site.project, site.tokens["owner"], "report")
         assert retention.sweep(site.registry)
         assert not retention.sweep(site.registry)
+
+
+def test_binding_switch_preserves_paused_work_and_blocks_old_writes(site, enabled):
+    before = site.call("PUT", "requests/before", enabled.default)["run_id"]
+    site.call("POST", f"runs/{before}/actions/pause")
+    changed = enabled.model_copy(update={"minimum_mib": enabled.minimum_mib + 128})
+    with site.db.session() as db:
+        with pytest.raises(Conflict):
+            gates.activate(db, changed, "0" * 64)
+        gates.activate(db, changed, enabled.digest())
+        site.call("PUT", "requests/stale", enabled.default, code=409)
+        with db.transaction():
+            after = queue.enqueue(
+                db, site.project, site.tokens["owner"], "after", changed.default, changed
+            )
+        site.call("POST", f"runs/{before}/actions/resume")
+        assert Scheduler(db, None, site=enabled).register("prepare") is None
+        scheduler = Scheduler(db, None, site=changed)
+        item = scheduler.register("prepare")
+        assert item.key[1] == before
+        free(db, item, "succeeded")
+        item = scheduler.register("prepare")
+        assert item.key[1] == after.run_id
+        free(db, item, "succeeded")
+        values = db.execute(
+            "SELECT site FROM dispatch WHERE project=%s ORDER BY seq", (site.project,)
+        ).fetchall()
+        assert [Trial.model_validate_json(v["site"]) for v in values] == [enabled, changed]
+        gates.activate(db, enabled, changed.digest())
+        assert scheduler.register("device") is None
+
+
+def test_device_capacity_and_priority_yield(site, enabled, tmp_path):
+    import time
+
+    from apps.orchestrator.device import Device
+    from workbench.storage.capacity import Full, save
+
+    class NoSpace:
+        def reserve(self, *args):
+            raise Full
+
+    site.call("PUT", "requests/a", enabled.default)
+    observation = tmp_path / "device"
+    with site.db.session() as db:
+        free(db, registered(site, db, "prepare"), "succeeded")
+        scheduler = Scheduler(db, None, device=Device(observation, "expected"))
+        assert scheduler.register("device") is None
+        for fields in (
+            dict(idle=False),
+            dict(uuid="other"),
+            dict(sampled=time.time() - 30),
+            dict(free=enabled.minimum_mib - 1),
+            dict(sampled=time.time() + 60),
+        ):
+            value = dict(sampled=time.time(), uuid="expected", idle=True, free=enabled.minimum_mib)
+            save(observation, {**value, **fields})
+            assert scheduler.register("device") is None
+        save(observation, value)
+        assert Scheduler(db, None, budget=NoSpace()).register("device") is None
+        item = scheduler.register("device")
+        site.call("PUT", "requests/b?interactive=true", enabled.default)
+        free(db, registered(site, db, "prepare"), "succeeded")
+        assert queue.boundary(db, item.key, True, 600) == "priority"
+        assert queue.boundary(db, item.key, True, 600, constraint="capacity") == "capacity"
+        gates.maintenance(db, "draining")
+        site.call("POST", "runs/" + item.key[1] + "/actions/pause")
+        assert queue.boundary(db, item.key, True, 600) == "paused"
+        free(db, item, "maintenance")
+        db.execute("UPDATE admission SET mode='closed'")
+        with pytest.raises(Conflict):
+            gates.window(db, "late", seconds=5)
+        site.call("POST", "runs/" + item.key[1] + "/actions/resume", code=409)
+        gates.maintenance(db, "open")
+        assert site.call("GET", "runs/" + item.key[1] + "/status")["paused"]

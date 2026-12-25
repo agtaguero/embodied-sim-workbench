@@ -13,6 +13,12 @@ LIVE = "SELECT * FROM native_jobs WHERE project=%s AND run_id=%s AND released IS
 def enqueue(db, project, actor, key, request, site, interactive=False):
     if project != site.inputs.project:
         raise Conflict("project not enabled")
+    member(db, project, actor, "write")
+    if not db.execute(
+        "SELECT 1 FROM active_bindings WHERE project=%s AND template=%s FOR SHARE",
+        (project, site.digest()),
+    ).fetchone():
+        raise Conflict("inactive execution binding")
     gpu = bool(request.requirements.gpus)
     if gpu:
         try:
@@ -85,7 +91,7 @@ def command(db, key, actor, action):
         raise Conflict("unknown command")
 
 
-def candidate(db, lane, aging):
+def candidate(db, lane, aging, *, project=None):
     # Aged jobs outrank even interactive ones. Never age before preparation.
     return db.execute(
         """SELECT d.*,p.pending,clock_timestamp()-d.ready_at AS waited,
@@ -93,17 +99,18 @@ def candidate(db, lane, aging):
         FROM dispatch d JOIN runs r ON (r.project,r.id)=(d.project,d.run_id)
         JOIN preparations p ON (p.project,p.run_id)=(d.project,d.run_id)
         WHERE r.state='preparing' AND NOT d.paused AND d.failure IS NULL
+        AND (%s::text IS NULL OR d.project=%s)
         AND (CASE WHEN p.pending THEN 'prepare' WHEN d.gpu THEN 'device' ELSE 'cpu' END)=%s
         AND NOT EXISTS (SELECT FROM native_jobs j WHERE (j.project,j.run_id)=(d.project,d.run_id)
                         AND j.released IS NULL)
         ORDER BY aged DESC NULLS LAST,CASE WHEN d.ready_at > now()-make_interval(secs=>%s)
               THEN d.interactive END DESC NULLS LAST, d.ready_at,d.seq
         LIMIT 1 FOR UPDATE OF r,d,p SKIP LOCKED""",
-        (aging, lane, aging),
+        (aging, project, project, lane, aging),
     ).fetchone()
 
 
-def boundary(db, key, device, aging, *, check=False):
+def boundary(db, key, device, aging, *, constraint=None):
     row = db.execute(
         "SELECT * FROM dispatch WHERE project=%s AND run_id=%s FOR UPDATE", key
     ).fetchone()
@@ -115,11 +122,13 @@ def boundary(db, key, device, aging, *, check=False):
         reason = "maintenance"
     elif device and gate["window_id"]:
         reason = "window"
+    elif constraint:
+        reason = constraint
     elif device:
-        ahead = candidate(db, "device", aging)
+        ahead = candidate(db, "device", aging, project=key[0])
         if ahead and (ahead["aged"] or ahead["interactive"] and not row["interactive"]):
             reason = "priority"
-    if not check and row["yielding"] != reason:
+    if row["yielding"] != reason:
         db.execute("UPDATE dispatch SET yielding=%s WHERE project=%s AND run_id=%s", (reason, *key))
     return reason
 
@@ -127,7 +136,16 @@ def boundary(db, key, device, aging, *, check=False):
 def finish(db, key, preparation, outcome):
     if db.execute(PENDING, key).fetchone():
         failure = "pending-upload"
-    elif outcome in ("succeeded", "paused", "priority", "maintenance", "window", "cancelled"):
+    elif outcome in (
+        "succeeded",
+        "paused",
+        "priority",
+        "maintenance",
+        "window",
+        "cancelled",
+        "device",
+        "capacity",
+    ):
         failure = None
     elif outcome in ("missing-input", "missing-image") and not preparation:
         # Only reprepare on a confirmed miss. Avoid infinite repair loops.

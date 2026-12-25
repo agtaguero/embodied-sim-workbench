@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from contracts.api import CreateRun
 from contracts.api.trial import Trial
-from workbench.access import User, member
+from workbench.access import Conflict, Denied, User, member
 from workbench.execution import cluster
 from workbench.execution.jobs import Startup, specification
 from workbench.storage.database import Database
@@ -127,9 +127,24 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                     if record["reason"] in ("NodeNotReady", "NodeLost"):
                         return "node-unavailable"
             if scheduled and (clock.cpu or allocated) and not bound:
-                bind(
-                    db, key, attempt, job.pod_uid, preparation, lease=45 if scheduled_run else 3600
-                )
+                try:
+                    bind(
+                        db,
+                        key,
+                        attempt,
+                        job.pod_uid,
+                        preparation,
+                        lease=45 if scheduled_run else 3600,
+                    )
+                except (ValueError, Denied, Conflict):
+                    state = db.execute(
+                        "SELECT state FROM runs WHERE project=%s AND id=%s", key
+                    ).fetchone()
+                    if state["state"] in ("cancelled", "cancelling"):
+                        return "cancelled"
+                    if db.execute("SELECT mode FROM admission").fetchone()["mode"] != "open":
+                        return "maintenance"
+                    return "binding-denied"
                 bound = True
             if (
                 scheduled_run
@@ -204,6 +219,8 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                                 "window",
                                 "maintenance",
                                 "priority",
+                                "device",
+                                "capacity",
                             ):
                                 return record["reason"]
                     return "incomplete"

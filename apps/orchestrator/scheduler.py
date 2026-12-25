@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import httpx
 
+from apps.orchestrator.device import Device
 from apps.orchestrator.trial import authorize, release, watch
 from contracts.api.trial import Trial
 from workbench.access import Denied
@@ -34,12 +35,14 @@ class Attempt:
 
 
 class Scheduler:
-    def __init__(self, db, kube, *, aging=300, timeout=90, budget=None):
+    def __init__(self, db, kube, *, aging=300, timeout=90, budget=None, device=None, site=None):
         if not db.execute("SELECT pg_try_advisory_lock(581671) AS owned").fetchone()["owned"]:
             raise RuntimeError("another dispatcher owns the site")
         self.db, self.kube = db, kube
         self.aging, self.timeout = aging, timeout
         self.budget = budget
+        self.device = device
+        self.site = (site.inputs.project, site.digest()) if site else None
         self.active = {}
 
     def recover(self):
@@ -69,11 +72,23 @@ class Scheduler:
             gate = db.execute("SELECT * FROM admission FOR SHARE").fetchone()
             if gate["mode"] != "open" or (device and gate["window_id"]):
                 return
-            row = queue.candidate(db, lane, self.aging)
+            if (
+                self.site
+                and not db.execute(
+                    "SELECT 1 FROM active_bindings WHERE project=%s AND template=%s FOR SHARE",
+                    self.site,
+                ).fetchone()
+            ):
+                return
+            row = queue.candidate(db, lane, self.aging, project=self.site[0] if self.site else None)
             if not row:
                 return
             site = Trial.model_validate_json(row["site"])
             key = (row["project"], row["run_id"])
+            if device and self.device:
+                available = self.device.available(idle=True)
+                if available is None or available < site.minimum_mib:
+                    return
             try:
                 request = authorize(db, key)
                 if row["gpu"]:
@@ -106,7 +121,6 @@ class Scheduler:
                 try:
                     self.budget.reserve(attempt, lane, site)
                 except Full:
-                    queue.finish(db, key, preparation, "capacity")
                     return
             db.execute(
                 """INSERT INTO native_jobs(project,run_id,attempt,preparation,device,job_name,phase,expected,details)
@@ -175,8 +189,22 @@ class Scheduler:
                 if item.job.gone():
                     self.complete(item, item.outcome)
                 continue
+            reason = None
+            if item.device:
+                if self.device:
+                    available = self.device.available(idle=False)
+                    if available is not None and available < 2048:
+                        self.stop(item, "memory-limit")
+                        continue
+                    if available is None or available < 3072:
+                        reason = "device"
+                if self.budget:
+                    try:
+                        self.budget.recheck(item.attempt)
+                    except Full:
+                        reason = "capacity"
             with self.db.transaction():
-                queue.boundary(self.db, item.key, item.device, self.aging)
+                queue.boundary(self.db, item.key, item.device, self.aging, constraint=reason)
             try:
                 next(item.polls)
             except StopIteration as end:
@@ -196,9 +224,15 @@ def main():
         Database(os.environ["PG_DSN"]).session() as db,
         cluster.client(os.environ["KUBE_SERVER"], Path("/auth")) as kube,
     ):
-        budget = DispatchBudget(json.loads(Path("/config/capacity.json").read_bytes()))
+        config = json.loads(Path("/config/capacity.json").read_bytes())
+        budget = DispatchBudget(config)
         scheduler = Scheduler(
-            db, kube, aging=int(os.environ.get("AGING_SECONDS", "300")), budget=budget
+            db,
+            kube,
+            aging=int(os.environ.get("AGING_SECONDS", "300")),
+            budget=budget,
+            device=Device(**config["device"]),
+            site=Trial.model_validate_json(Path("/config/trial.json").read_bytes()),
         )
         scheduler.recover()
         while True:

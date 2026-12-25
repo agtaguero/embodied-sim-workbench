@@ -125,6 +125,11 @@ def prepare():
             version.version_id,
             External(library="trial", entry=name, sha256=version.sha256),
         )
+    if scheduled:
+        from workbench.execution.gates import activate
+
+        with db.session() as conn:
+            activate(conn, trial)
     print(
         "registered",
         len(versions),
