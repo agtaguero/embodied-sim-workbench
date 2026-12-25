@@ -1,0 +1,4 @@
+# The preparation tool exports only the selected tree from the named commit.
+FROM runtime
+COPY --from=payload / /
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/code:/code/src

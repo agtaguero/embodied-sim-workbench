@@ -1,0 +1,15 @@
+{{- $roles := required "enable at least one role" .Values.images -}}
+{{- if gt (len $roles) 8 }}{{ fail "more than eight business targets" }}{{ end -}}
+{{- range $role, $ref := $roles -}}
+{{- if not (regexMatch "^[^@ ]+@sha256:[a-f0-9]{64}$" $ref) }}{{ fail "expected platform manifest digest" }}{{ end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-bindings
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  images.json: {{ toJson $roles | quote }}
+  runtime.json: {{ required "provide runtime bindings" .Values.runtime | toJson | quote }}
+  qualification: {{ required "provide qualification ID" .Values.qualification | quote }}

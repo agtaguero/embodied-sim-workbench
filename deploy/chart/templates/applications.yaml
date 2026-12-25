@@ -1,0 +1,45 @@
+{{- range $component, $app := .Values.services }}
+{{- $role := ternary "web" "control" (eq $component "web") -}}
+{{- $name := printf "%s-%s" $.Release.Name $component }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: 1
+  {{- if eq $component "scheduler" }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app: {{ $name }}
+      annotations:
+        workbench/config: {{ required "immutable configuration revision" $app.revision | quote }}
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ required "account" $app.account }}
+      containers:
+        - name: {{ $component }}
+          image: {{ required "image" (index $.Values.images $role) | quote }}
+          command: {{ required "approved entry point" $app.command | toJson }}
+          envFrom:
+            - secretRef:
+                name: {{ $app.secret }}
+          volumeMounts: {{ required "auth and configuration mounts" $app.mounts | toJson }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          {{- if $app.port }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ $app.port }}
+          {{- end }}
+      volumes: {{ required "existing site volumes" $app.volumes | toJson }}
+{{- end }}
