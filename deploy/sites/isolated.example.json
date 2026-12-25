@@ -1,0 +1,67 @@
+{
+  "site": "isolated-display",
+  "namespace": "display-check",
+  "name": "display-check",
+  "records": "/srv/trial/records",
+  "work": "/srv/trial/build",
+  "helm": "/opt/bin/helm",
+  "registry": {
+    "skopeo": "/opt/bin/skopeo",
+    "policy": "/etc/trial/policy.json",
+    "candidate": {
+      "host": "candidate.invalid:5000",
+      "auth": "/run/trial/candidate/auth.json",
+      "cert": "/run/trial/candidate"
+    },
+    "site": {
+      "host": "site.invalid:5000",
+      "auth": "/run/trial/site/auth.json",
+      "cert": "/run/trial/site"
+    }
+  },
+  "bases": {
+    "web": {
+      "image": "workbench-contracts:requests",
+      "config": "sha256:REPLACE_WITH_VERIFIED_CONFIG"
+    }
+  },
+  "capacity": {
+    "root": "/srv/trial/state",
+    "volumes": {
+      "cache": {"path": "/srv/trial/cache", "identity": [0, 0], "reserve": 0, "runtime": 0, "eviction": 0},
+      "output": {"path": "/srv/trial/output", "identity": [0, 0], "reserve": 0, "runtime": 0, "eviction": 0}
+    },
+    "peaks": {
+      "prepare": {"cache": 0},
+      "cpu": {"output": 0},
+      "device": {"output": 0}
+    },
+    "device": {"path": "/run/trial/host/device.json", "uuid": "GPU-REPLACE"},
+    "build": {"cache": 0},
+    "verify": {"output": 0},
+    "release": {"output": 0}
+  },
+  "runtime": {"display": "example"},
+  "services": {
+    "web": {
+      "account": "display",
+      "revision": "example",
+      "secret": "display-environment",
+      "command": ["python", "-m", "http.server", "8080", "--directory", "/dist"],
+      "port": 8080,
+      "mounts": [{"name": "tmp", "mountPath": "/tmp"}],
+      "volumes": [{"name": "tmp", "emptyDir": {}}]
+    }
+  },
+  "checks": {
+    "software": ["/opt/trial/check", "software"],
+    "render": ["/opt/trial/check", "render"],
+    "browser": ["/opt/trial/check", "browser"]
+  },
+  "probe": ["/opt/trial/check", "live"],
+  "references": ["/opt/trial/check", "references"],
+  "maintenance": {
+    "closed": ["/opt/trial/check", "drain-and-close"],
+    "open": ["/opt/trial/check", "reopen"]
+  }
+}

@@ -35,6 +35,8 @@ def test_one_filesystem_serializes_reservations_and_survives_restart(tmp_path, m
     op = winners[0]
     store = Capacity(state, volumes)
     store.reserve(op, {"cache": 41})
+    with pytest.raises(Full, match="unreconciled"):
+        store.reserve(op, {"cache": 41}, exclusive=True)
     with pytest.raises(ValueError):
         store.release(op, confirmed=False)
     with pytest.raises(ValueError):
