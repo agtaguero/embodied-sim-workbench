@@ -1,0 +1,2 @@
+{"work_id":"trial-0","episode":0,"seed":37,"steps":4,"origin_ns":1720000000000000017,"termination":"terminated","result":"goal_reached"}
+{"work_id":"trial-1","episode":1,"seed":59,"steps":13,"origin_ns":1720000008000000031,"termination":"truncated","result":"step_limit"}

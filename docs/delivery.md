@@ -12,6 +12,44 @@
 | 验收 | 可信的完整 Git 提交、候选或复用镜像的摘要及固定验收输入 | 由可信工具限定候选、操作、输入和时限，按[验收隔离](#验收隔离)取证。无需预先具备待生成的资格，不授予正式业务或部署权限 |
 | 正式 | 已确认的 `Release` 及其角色镜像与运行配置摘要 | 按[站点状态](#站点互斥与维护)受理写入与派发。存量任务按已确认的原绑定继续 |
 
+## 开发与测试容器
+
+[Bake 定义](../deploy/images/docker-bake.hcl)面向 Linux amd64。两个目标共用已锁定的 Python 3.11.18 基础镜像和开发层，均为测试工具，不占业务目标。按[离线材料](#离线材料与仓库)和[卷预算](#容量与保留)检查后，在工程根目录操作。
+
+| 目标 | 只读构建输入 | 默认检查 |
+| --- | --- | --- |
+| `dev` | `BASE_OCI` 指向含指定清单的 OCI 目录，`WHEELS` 提供 [dev.lock](../deploy/images/dev.lock) 的 wheel | 契约和批次规则单元测试 |
+| `readback` | 同一 wheel 目录另备 [readback.lock](../deploy/images/readback.lock) 的 CPU 依赖，`SOURCES` 提供 [两个源码包](../deploy/images/sources.sha256)，修订见[轨迹契约](../contracts/trajectory/README.md#存储与读取) | 全部单元和集成测试 |
+
+先导出上述路径。只向构建器提供选定的输入，不传整个材料库。Buildx 要求确认工程外输入时，按实际目录给构建命令加 `--allow="fs.read=$WHEELS"` 和 `--allow="fs.read=$SOURCES"`。只构建开发层时不需要源码包目录。
+
+[Dockerfile](../deploy/images/Dockerfile.contracts)禁用安装联网，校验 wheel 和源码包摘要。缺件或不匹配时停止并补核材料。测试使用本地镜像，[脚本](../deploy/images/check.sh)只读挂载代码与测试目录，关闭网络，临时数据随容器退出释放。
+
+```bash
+# 构建器支持 OCI layout 上下文时
+docker buildx bake -f deploy/images/docker-bake.hcl --load dev readback
+
+# 仅运行轻量测试时可只构建 dev
+deploy/images/check.sh dev
+deploy/images/check.sh dev ruff check --select E4,E7,E9,F,I,B,UP,SIM contracts src workers tests
+deploy/images/check.sh dev ruff format --check --line-length 100 contracts src workers tests
+deploy/images/check.sh readback
+```
+
+本机 Docker 27.5.1 的默认驱动报 `unknown scheme oci-layout` 时，使用下列离线构建命令替换第一条。用 jq 读取 Bake 解析出的清单位置，首次用 regctl 导入。已有本地标签时只复核镜像配置摘要，冲突即停止。
+
+```bash
+set -euo pipefail
+base=localhost/workbench-python:cf2dad23925e
+if ! docker image inspect "$base" >/dev/null 2>&1; then
+  ref=$(docker buildx bake -f deploy/images/docker-bake.hcl --print dev | jq -er '.target.dev.contexts.pythonbase')
+  regctl image export "ocidir://${ref#oci-layout://}" --name "$base" | docker image load
+fi
+test "$(docker image inspect "$base" --format '{{.Id}}')" = sha256:cf2dad23925ed51a00735f57606b2998aedf4705a1634cb9ae1053b5c145d5ba
+docker buildx bake -f deploy/images/docker-bake.hcl --load \
+  --set "*.contexts.pythonbase=docker-image://$base" dev readback
+```
+
 ## 模块职责
 
 `deploy/images/` 用 [Bake 目标](https://docs.docker.com/build/bake/reference/)定义角色、构建上下文、Dockerfile 阶段、依赖与平台参数。`deploy/chart/` 维护应用 Helm 模板。`deploy/sites/` 仅保存脱敏的[站点配置](architecture.md#运行拓扑)模板，包含[卷映射与挂载约束](architecture.md#工作站存储布局)。
