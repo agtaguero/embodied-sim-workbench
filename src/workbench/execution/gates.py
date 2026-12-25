@@ -3,6 +3,29 @@
 from workbench.access import Conflict
 
 
+def activate(db, site, previous=None):
+    """Operator CAS after verification. A failed install cannot silently replace a baseline."""
+    if not site.recipe:
+        raise ValueError("scheduled template required")
+    project = site.inputs.project
+    template = site.digest()
+    with db.transaction():
+        db.execute("SELECT * FROM admission FOR UPDATE")
+        old = db.execute(
+            "SELECT template FROM active_bindings WHERE project=%s FOR UPDATE", (project,)
+        ).fetchone()
+        if old and old["template"] == template:
+            return template
+        if (old and old["template"]) != previous:
+            raise Conflict("unexpected active binding")
+        db.execute(
+            """INSERT INTO active_bindings VALUES (%s,%s)
+                    ON CONFLICT(project) DO UPDATE SET template=excluded.template""",
+            (project, template),
+        )
+    return template
+
+
 def maintenance(db, mode):
     with db.transaction():
         gate = db.execute("SELECT * FROM admission FOR UPDATE").fetchone()

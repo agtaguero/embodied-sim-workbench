@@ -1,4 +1,4 @@
-"""Manual collector. No background scheduling or implicit deletion of pending work."""
+"""Execute a specific owner decision. Never infer deletion from age or disk pressure."""
 
 from contracts.api import Manifest
 from contracts.artifacts import Batch

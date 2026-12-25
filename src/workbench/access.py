@@ -68,6 +68,7 @@ def instance(db, project, actor, binding: Binding):
         ).fetchone()
     ):
         raise Denied
+    member(db, project, User(row["created_by"]), "write", finishing=True)
     return row
 
 

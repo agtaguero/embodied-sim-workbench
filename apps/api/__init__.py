@@ -16,7 +16,7 @@ from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
-from workbench.execution import queue, runs
+from workbench.execution import queue, retention, runs
 from workbench.execution.inspection import inspection
 from workbench.resources.versions import Registry
 from workbench.storage.content import Mismatch
@@ -110,6 +110,13 @@ def create_app(
     @router.delete("/versions/{version_id}")
     def hide(project: Id, version_id: Id, auth: Auth) -> Inventory:
         return registry.change(project, auth(), version_id)
+
+    @router.put("/versions/{version_id}/collection", status_code=202)
+    def collect(project: Id, version_id: Id, discard: bool, auth: Auth):
+        actor = auth()
+        with registry.database.session(project, version_id) as db, db.transaction():
+            retention.schedule(db, project, actor, version_id, discard=discard)
+        return {"queued": version_id}
 
     @router.put("/versions/{version_id}/protection")
     def protect(project: Id, version_id: Id, enabled: bool, auth: Auth) -> Inventory:

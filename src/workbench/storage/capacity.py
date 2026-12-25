@@ -102,7 +102,7 @@ class Capacity:
                 raise ValueError("site or volume configuration changed")
             yield ledger
 
-    def reserve(self, operation, amounts, *, large=False, previous=None):
+    def reserve(self, operation, amounts, *, large=False, previous=None, exclusive=False):
         """Idempotent acquisition. Changes require the prior remaining peak (compare and swap)."""
         if not operation or not amounts or not any(natural(v) for v in amounts.values()):
             raise ValueError("empty reservation")
@@ -110,6 +110,8 @@ class Capacity:
             rows = ledger["operations"]
             new = {"remaining": amounts, "large": large}
             old = rows.get(operation)
+            if exclusive and old:
+                raise Full("active or unreconciled operation")
             if (
                 old != new
                 and (old or previous is not None)
@@ -164,3 +166,6 @@ class DispatchBudget:
 
     def release(self, attempt):
         self.store.release("job-" + attempt, confirmed=True)
+
+    def recheck(self, attempt):
+        self.store.reserve("job-" + attempt, self.peaks["device"])
