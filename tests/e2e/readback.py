@@ -26,22 +26,24 @@ def restore(root, project, run_id):
 
     run = Run.model_validate_json(fetch("runs/" + run_id))
     assert run.state == "completed" and run.run_id == run_id
-    (part,) = run.results
-    version = part.version
-    path = "versions/" + version.version_id
-    info = Inventory.model_validate_json(fetch(path))
-    assert info.produced_by == run_id and info.version == version
-    assert info.manifest == Manifest.from_batch(part.batch)
-    assert info.manifest.version(version.version_id) == version
-    assert part.sha256 == part.batch.digest()
-    for i, member in enumerate(info.manifest.members):
-        target = root / member.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("xb") as stream:
-            stream.write(fetch(f"{path}/members/{i}?sha256={version.sha256}"))
-        member.verify(root)
+    for part in run.results:
+        version = part.version
+        path = "versions/" + version.version_id
+        info = Inventory.model_validate_json(fetch(path))
+        assert info.produced_by == run_id and info.version == version
+        assert info.manifest == Manifest.from_batch(part.batch)
+        assert info.manifest.version(version.version_id) == version
+        assert part.sha256 == part.batch.digest()
+        for i, member in enumerate(info.manifest.members):
+            target = root / member.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(fetch(f"{path}/members/{i}?sha256={version.sha256}"))
+            member.verify(root)
+        print(
+            run_id, version, len(info.manifest.members), sum(m.size for m in info.manifest.members)
+        )
     (root / "run.json").write_bytes(run.canonical_bytes())
-    print(run_id, version, len(info.manifest.members), sum(m.size for m in info.manifest.members))
 
 
 def check(root, selected, original):
@@ -54,15 +56,18 @@ def check(root, selected, original):
     from workers.data.trajectory import verify_snapshot
 
     run = Run.model_validate_json((root / "run.json").read_bytes())
-    (part,) = run.results
-    batch = part.batch
-    assert (
-        batch.binding.run_id == run.run_id
-        and batch.binding.config_sha256 == run.request.config.digest()
-    )
-    assert len(batch.results) == 2
+    batches = tuple(part.batch for part in run.results)
+    rows = [(part, row) for part in run.results for row in part.batch.results]
+    assert len(rows) == 2 and run.next_work_id is None
+    for i, batch in enumerate(batches):
+        assert batch.batch_index == i and batch.binding.run_id == run.run_id
+        assert batch.binding.config_sha256 == run.request.config.digest()
+        assert batch.next_work_id == (
+            batches[i + 1].results[0].work_id if i + 1 < len(batches) else None
+        )
     resets = set()
-    for i, row in enumerate(batch.results):
+    for i, (part, row) in enumerate(rows):
+        assert row.work_id == run.request.config.work[i].work_id
         keep = i == 0 and selected
         assert bool(row.trajectory) == keep
         name = row.work_id
@@ -89,14 +94,12 @@ def check(root, selected, original):
             keep,
         )
     if not selected:
-        assert {m.path for m in Manifest.from_batch(batch).members} == {
-            r.work_id + ext for r in batch.results for ext in (".json", ".mp4")
+        assert {m.path for b in batches for m in Manifest.from_batch(b).members} == {
+            r.work_id + ext for _, r in rows for ext in (".json", ".mp4")
         }
         return
-    verify_snapshot(
-        root, run.request.config, (batch,), {r.work_id: r.source for r in batch.results}
-    )
-    row = batch.results[0]
+    verify_snapshot(root, run.request.config, batches, {r.work_id: r.source for _, r in rows})
+    row = rows[0][1]
     trace = row.trajectory
     sidecar = Sidecar.model_validate_json(trace.sidecar.verify(root).read_bytes())
     dataset = root / "lerobot"

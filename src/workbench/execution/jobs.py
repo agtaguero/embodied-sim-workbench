@@ -53,9 +53,11 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
             **({} if write else {"readOnly": True}),
         }
 
-    volume("code", "runtime/" + inputs.code)
     volume("trust", "trust")
-    base = [mount(k) for k in ("identity", "trust", "code")]
+    base = [mount(k) for k in ("identity", "trust")]
+    if not trial.packaged:
+        volume("code", "runtime/" + inputs.code)
+        base.append(mount("code"))
 
     def container(role, cmd, env, mounts, cpu, ram):
         values = {
