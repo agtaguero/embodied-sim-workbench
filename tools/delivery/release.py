@@ -22,6 +22,7 @@ def settings(config, tree):
         chart=chart_snapshot(tree / "deploy/chart"),
         runtime=config["runtime"],
         services=config["services"],
+        compatible=config.get("compatible") is True,
     )
 
 
@@ -34,6 +35,13 @@ def changes(previous, builds, target):
     if set(builds) == {"web"} and fields:
         fields = {"web"}
     return roles, fields
+
+
+def required_checks(previous, builds, target):
+    tests = scope(*changes(previous, builds, target))
+    if target.get("compatible") is True:
+        tests.append("compatibility")
+    return tests
 
 
 def check_retention(images, bindings, exceptions=()):
@@ -59,10 +67,9 @@ def qualify(store, builds, target, checks, runner):
     if state["pending"]:
         raise RuntimeError("pending site operation")
     prior = store.read("Release", state["active"]) if state["active"] else None
-    roles, fields = changes(prior, builds, target)
     images = {role: store.read("BuildResult", key)["image"] for role, key in builds.items()}
     evidence = {}
-    for test in scope(roles, fields):
+    for test in required_checks(prior, builds, target):
         argv = checks[test]
         result = runner(argv, images, target)
         if result.get("passed") is not True or not result.get("evidence"):
@@ -157,7 +164,7 @@ def release(store, registry, platform, qualification, target, bindings, *, maint
         roles, fields = changes(current, proof["builds"], target)
         if not roles and not fields:
             return state["active"]
-        if not set(scope(roles, fields)).issubset(proof["checks"]):
+        if not set(required_checks(current, proof["builds"], target)).issubset(proof["checks"]):
             raise ValueError("incomplete qualification")
         old = live["images"] if live else {}
         previous = (

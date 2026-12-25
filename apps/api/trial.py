@@ -88,7 +88,8 @@ def application():
     @app.get("/trial")
     def templates(credentials: Credential):
         with db.session() as conn:
-            member(conn, config.project, verify(credentials.credentials), "write")
+            # The gateway also needs this read to start while writes are closed.
+            member(conn, config.project, verify(credentials.credentials))
         return {
             "scheduled": bool(trial.recipe),
             "project": config.project,
