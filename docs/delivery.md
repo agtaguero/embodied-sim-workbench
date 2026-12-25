@@ -32,8 +32,8 @@ docker buildx bake -f deploy/images/docker-bake.hcl --load dev readback
 
 # 仅运行轻量测试时可只构建 dev
 deploy/images/check.sh dev
-deploy/images/check.sh dev ruff check --select E4,E7,E9,F,I,B,UP,SIM apps contracts src workers tests
-deploy/images/check.sh dev ruff format --check --line-length 100 apps contracts src workers tests
+deploy/images/check.sh dev ruff check --select E4,E7,E9,F,I,B,UP,SIM apps contracts src workers tests tools
+deploy/images/check.sh dev ruff format --check --line-length 100 apps contracts src workers tests tools
 deploy/images/check.sh readback
 ```
 
@@ -77,6 +77,34 @@ deploy/images/requests.sh
 4. **浏览器。** Linux amd64 离线 Node 24.13.0 容器使用[前端锁文件](../apps/web/package-lock.json)中的本地 tgz 和完整性校验。设置 `NPM_PACKAGES` 为选定材料目录，`WEB_DIST` 为新目录，运行 [web.sh](../deploy/images/web.sh) 执行 npm ci、类型检查、测试和生产构建。只读挂载构建结果到 `/dist`，已核对的首个初态双路 PNG 到 `/preview/{image,wrist_image}.png`。用 Uvicorn 启动 [apps.web.gateway:application](../apps/web/gateway.py)，指定 `--factory --no-proxy-headers`，提供 `CONTROL`、`/auth/api.crt`、`WEB_PORT` 与本机入口实际来源地址 `WEB_PEER`。只允许 `127.0.0.1` 回环访问，禁止面向其他用户或外网发布。
 5. **单次执行。** 在浏览器选择留存后提交。用编排器身份运行 `python -m apps.orchestrator.trial <运行 ID>`。可用 `--prepare-only` 单独准备，`--timeout` 仅控制启动秒数。用 [compare.py](../tests/e2e/compare.py) 分进程对照独立上游生成的六组输入和固定噪声输出。仅在隔离节点使用 [faults.py](../tests/e2e/faults.py) 替代前台入口，按 `SCENARIO` 分别验证 `stall`、`exit`、`insufficient` 与 `near`，显存占用限于已授权的试验 Pod。另在独立命名空间持卡超过启动时限，核对相同的等待 Job 和 Pod UID。
 6. **回收与复查。** 通过 [readback.py](../tests/e2e/readback.py) 的 `restore <项目> <运行 ID>` 在空 `/snapshot` 恢复已提交版本。断网切换到 `readback`，只读挂载快照和相应 Pod 的原始帧目录 `/original`，按 `selected` 或 `default` 核对。失败时检查 `native_jobs` 中的阶段、设备申请、事件和退出码。授权或创建响应不明、上传中断或未确认释放时保全暂存及绑定，先核对实际 Job、Pod、设备和提交状态。确认释放且原因消除后才允许人工再派发，禁止直接清库或重跑已提交批次。前台入口不负责后台恢复。
+
+### 单节点后台调度
+
+沿用[单节点闭环](#单节点闭环开发验证)的隔离、材料、身份和读回要求。独立试验项目在 `site.json` 设置 `scheduled: true`，按回合提交。若用[角色镜像](../deploy/images/roles.json)，设 `packaged: true`，不挂载工程源码。首次引导登记 `trial.json` 摘要。已生效的模板不随引导脚本重跑切换。
+
+1. 先核对所用卷的挂载点和 UUID。将[脱敏样例](../deploy/sites/isolated.example.json)中 `capacity` 对象单独提供为编排器的 `/config/capacity.json`。填入真实绝对路径、由 [identity](../src/workbench/storage/capacity.py) 在实际运行环境读出的设备号和目录 inode、各项字节预算、设备 UUID 和观测路径。零值仅为占位。各进程须看见相同路径和卷身份。预建仅属主可读写的状态目录，按下方首次安装方式初始化一次。控制面 API、业务及候选 Pod 均无需挂载预留账本。
+2. 在单卡宿主用 `PYTHONPATH=src python3 -m apps.orchestrator.device "$OBSERVATION"` 运行[只读观测](../apps/orchestrator/device.py)，每 2 秒读取一次 `nvidia-smi`。向编排器只读提供观测目录。超过 8 秒、设备不匹配、已有计算进程或显存不足时停止新 GPU 派发。实际用卡仍须 DRA 分配和加载前复核。
+3. 在独立控制面进程启动 `python -m apps.orchestrator.scheduler` 和 `python -m apps.orchestrator.collector`。前者使用编排器身份、数据库及预留账本。后者仅使用项目目录、数据库和有权处理目标桶中指定对象的存储身份。按[项目请求](../contracts/README.md#项目请求)操作。回收仅处理显式登记项。一个数据库运行一个调度器，单节点试验一次启用一个项目。不要同时用前台编排器派发。重启时先对照预期 Job、实际 UID 和申请，回收后人工重试中断任务。身份或创建结果不明时保留现场。
+4. 可信运维进程用 `python -m tools.delivery.gate` 访问对应站点的 `PG_DSN`。用 `window --operation ID --seconds N` 申请 1 至 3600 秒窗口，同 ID 查询须等到 `ready`，再复核双方实例、设备申请和宿主占用。窗口到期禁止新验收派发。取消、过期或工具重启后均须先核清在途验收及设备释放，再用 `end --operation ID` 恢复。该操作依赖运维方核验。维护依次使用 `draining` 和 `closed`，已有授权到期前不得强行关闭。核验通过后才用 `open`。切换已验模板用 `activate --binding 文件 --previous 原摘要`，回退也须核对当前值。存量任务继续使用其快照。
+
+### 隔离站点手动操作
+
+使用可信工具副本和明确的完整提交。私有配置从[展示组件样例](../deploy/sites/isolated.example.json)复制到仓库外。此样例只在隔离命名空间提供静态文件，不包含真实端点、检查程序或业务凭据。执行前核对[验收隔离](#验收隔离)、授权、完整材料与容量。通过 `bases` 选择角色并锁定本地运行镜像配置摘要，网页构建另需 `NPM_PACKAGES`。Docker 默认驱动通过 Bake 本地加载和临时归档交给 Skopeo。预算须计入归档和新旧层并存。仅运维端持有站点仓库、Helm 和预留账本的写权限。
+
+```bash
+set -euo pipefail
+export PYTHONPATH=src
+# 仅全新站点，预先建好空的私有状态目录，记录目录应尚不存在
+python3 -m tools.delivery "$SITE" init
+python3 -m tools.delivery "$SITE" build "$COMMIT" --operation "$OP" > "$OUT/builds.json"
+proof=$(python3 -m tools.delivery "$SITE" verify "$COMMIT" --operation "$OP" \
+  --builds "$OUT/builds.json" | jq -er .)
+python3 -m tools.delivery "$SITE" release "$COMMIT" --operation "$OP" --qualification "$proof"
+```
+
+- 后续构建另传 `--builds` 指向上次结果并写入新文件。按[有效输入](../tools/delivery/build.py)复核提交、基础镜像、工具版本及角色文件。配置变更可复用构建。验收和发布仍须核对现场基线、目标组合及摘要。每次操作用独立 ID。
+- 站点提供可信的检查命令数组，按 [required_checks](../tools/delivery/release.py) 补齐适用项，通过 `WB_IMAGES` 和 `WB_TARGET` 接收 JSON。普通检查和现场 `probe` 输出须含布尔 `passed` 和非空 `evidence`。现场探针应核实实际 Pod、镜像摘要、版本绑定与代表请求。`references` 实时返回 `passed` 和所有须保留的角色到摘要引用映射数组 `images`。缺项或不可读须报错。默认由 `maintenance.closed` 负责排空和关闭，`maintenance.open` 负责核实生效绑定和恢复服务。命令成功须返回 `passed: true`。设置 `compatible: true` 跳过排空须提供并通过独立的 `checks.compatibility`。该选择纳入验收摘要，不得在验收后改动。
+- 失败时检查[站点记录](../tools/delivery/records.py)中 `active.json` 的未决阶段和实际 Helm 修订。只在复制阶段且确认现场未变时允许 [reconcile_copy](../tools/delivery/release.py) 清除该未决记录。其他阶段按[故障处置](#故障与应用回退)核实后接管。中断保留预留，用 `python3 -m tools.delivery.reservations "$CAPACITY" list` 核查。独立工具可用 `reserve --operation ID --remaining '{"output":1048576}'` 登记，调整须带 `--previous` 和原有大型操作标记。核清余留、未决项和写入者后才可用 `release --operation ID --confirmed-idle`。上述入口不需要业务数据库。预留记录损坏不得重新初始化。
 
 ## 模块职责
 

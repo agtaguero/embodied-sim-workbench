@@ -13,13 +13,14 @@
 
 ## 项目请求
 
-通过 [Database.initialize](../src/workbench/storage/database.py) 依次应用[首版结构](../src/workbench/storage/001.sql)和 [Job 记录](../src/workbench/storage/002.sql)。已有库只补齐未应用的迁移，同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
+通过 [Database.initialize](../src/workbench/storage/database.py) 依次应用[首版结构](../src/workbench/storage/001.sql)、[Job 记录](../src/workbench/storage/002.sql)、[调度与维护](../src/workbench/storage/003.sql)和[生效模板](../src/workbench/storage/004.sql)。已有库只补齐未应用的迁移，同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
 
 1. `PUT versions/{id}/external` 仅接受库、条目和摘要。站点按项目限定可登记清单及材料或权重类型，原件缺失或变化时重新核验相同登记。成员路径按字符串升序排列且唯一，单文件版本取原始文件摘要，多文件版本取 `Manifest` 的规范摘要。
 2. `PUT uploads/{id}` 预约平台材料或权重，执行实例用 `PUT batches/{id}` 预约批次。上传 ID 即项目内版本 ID。按 `Manifest.from_batch` 列出本批文件，终止和后观测图片列入附件。对每个从零计数的成员请求 `POST uploads/{id}/members/{index}`，按返回长度向限时地址 PUT 暂存字节。调用 `POST uploads/{id}/commit` 后才可按版本和摘要读取。批次提交只登记结果及核验过的文件，轨迹可用性还需[独立读回](#批次读回)。
 3. `PUT requests/{key}` 固定配置、资源需求和原生来源版本。预先提供的来源文件须在绑定的材料清单内。原生运行可不指定输入来源，此时按[同批来源](#批次读回)核验。用 `GET runs/{id}` 查询已提交批次及续跑位置，`POST runs/{id}/cancel` 按[取消规则](../docs/architecture.md#任务生命周期)处理。未派发时直接取消，存在在途实例时先持久化意图。
 4. 提交响应不明时，先查原版本或运行，沿用原 ID 和清单重试。只在原键缺失时补传。摘要或条件冲突时保留现场，身份失效后停止写入。按[受控发布](../docs/architecture.md#业务版本与对象发布)核验完成后再登记。
-5. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[手动回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。
+5. 启用[后台调度](../docs/delivery.md#单节点后台调度)后，创建请求可附带 `interactive=true`。同键重放不得修改优先级。对已上传的单文件材料，可用 `PUT inspections/{key}` 传入 `Version`，由 CPU 统计 1 字节至 1 MiB 的字节分布。用 `GET runs?limit=20` 倒序查询，每页 1 至 100 项，续页传入 `before=<末项 seq>`。`GET runs/{id}/status` 返回暂停意图、维护状态、未决上传和最近 20 次准备或执行记录。`POST runs/{id}/actions/{action}` 支持 `pause`、`resume` 和 `retry`。恢复或重试前须核清在途尝试和未决上传。
+6. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。所有者用 `PUT versions/{id}/collection?discard=false` 登记后台回收，仅在明确放弃未登记上传时设为 `true`。202 表示已入队，后台再次核对权限和引用，受阻原因保存在 `collection.reason`。
 
 ## 运行与消息
 
