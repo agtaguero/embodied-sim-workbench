@@ -67,6 +67,17 @@ deploy/images/requests.sh
 
 [集成脚本](../deploy/images/requests.sh)在独立 Docker 内部网络创建空库及两个桶，不映射宿主端口。每次生成凭据，建桶、暂存写入和发布分用身份。服务与测试容器内存上限合计 8 GiB，数据库与对象目录分别用 512 MiB 和 2 GiB 临时内存卷。脚本退出时按容器和网络 ID 回收本次资源。异常中断须先确认归属再清理。测试数据可丢弃，退出不作为[存储停机](#对象存储维护)或恢复证据。
 
+### 单节点闭环开发验证
+
+仅用于已完成[设备检查](m0.1-validation.md#操作与通过条件)的隔离开发节点。目标工作站须单独按宿主原生 K3s 安装方式复验。临时复用 `requests` 容器运行 API、编排器和本机入口，`dev` 执行 CPU 准备，`readback` 独立读回。两个 GPU 角色沿用[选型试验](m0.1-results.md#显存预分配)的独立运行环境，按摘要锁定。开发验证不新增常规业务镜像目标。
+
+1. **隔离输入。** 按[卷身份](architecture.md#工作站存储布局)和[峰值预算](#容量与保留)核对固定节点和隔离目录。仅将已核验的 LIBERO 目录及配套权重、归一化与分词器分别挂到只读 `/original/libero` 和 `/original/input`。后者包含 `libero/` 与 `tokenizer/`。按独立材料清单提供 `/config/expected.json`，键为以 `input/` 开头的成员路径，值为 SHA-256。按[试验配置](../contracts/api/trial.py)提供私有 `/config/site.json`，平铺 `project`、`namespace`、`node`、`account`、`code`、`images`、`root`、`control_url` 与 `minimum_mib`。角色键为 `benchmark`、`policy`、`data`。按 `LC_ALL=C` 路径排序，对工程根目录下 `workers/` 和 `contracts/` 的 Python 文件生成相对路径版 `sha256sum` 清单，对清单再取 SHA-256 得到 `code`。
+2. **准备试验库。** 仅在空白隔离服务上设置 `PG_DSN` 和 `OBJECT_ENDPOINT`。按[请求集成脚本](../deploy/images/requests.sh)分配桶权限。用 `requests` 运行 [bootstrap.py](../tests/e2e/bootstrap.py)，只给该进程完整的 `/auth/s3.json`。API 仅接收按身份名索引的 `uploader` 和 `publisher` 凭据，以及只读材料和生成后的 `/config`。执行节点在 `root` 下预建 `original`、`config`、`runtime/<code>`、`trust`、`ready` 和 `output`，分别提供相同输入、生成的 `inputs.json`、对应源码、API 信任证书 `api.crt`、独立缓存和按 Pod 隔离的暂存空间。
+3. **实例授权。** 独立命名空间内提供 `prepare`、执行账户和 `one-gpu` ResourceClaimTemplate，申请一张 `gpu.nvidia.com`。API 的集群身份仅创建 TokenReview。编排器仅在试验命名空间创建、查询和删除 Job，读取 Pod、容器日志、事件及 ResourceClaim。两者分别配置 `KUBE_SERVER`、`/auth/kube.crt` 和短期 `/auth/token`。由 Uvicorn 以 `--factory` 启动 [apps.api.trial:application](../apps/api/trial.py)，提供 HTTPS。仅 API 与本机入口共享临时 `/auth/user`，隔离验证客户端仅在读回时复用操作员身份。禁止传入工作 Pod。
+4. **浏览器。** Linux amd64 离线 Node 24.13.0 容器使用[前端锁文件](../apps/web/package-lock.json)中的本地 tgz 和完整性校验。设置 `NPM_PACKAGES` 为选定材料目录，`WEB_DIST` 为新目录，运行 [web.sh](../deploy/images/web.sh) 执行 npm ci、类型检查、测试和生产构建。只读挂载构建结果到 `/dist`，已核对的首个初态双路 PNG 到 `/preview/{image,wrist_image}.png`。用 Uvicorn 启动 [apps.web.gateway:application](../apps/web/gateway.py)，指定 `--factory --no-proxy-headers`，提供 `CONTROL`、`/auth/api.crt`、`WEB_PORT` 与本机入口实际来源地址 `WEB_PEER`。只允许 `127.0.0.1` 回环访问，禁止面向其他用户或外网发布。
+5. **单次执行。** 在浏览器选择留存后提交。用编排器身份运行 `python -m apps.orchestrator.trial <运行 ID>`。可用 `--prepare-only` 单独准备，`--timeout` 仅控制启动秒数。用 [compare.py](../tests/e2e/compare.py) 分进程对照独立上游生成的六组输入和固定噪声输出。仅在隔离节点使用 [faults.py](../tests/e2e/faults.py) 替代前台入口，按 `SCENARIO` 分别验证 `stall`、`exit`、`insufficient` 与 `near`，显存占用限于已授权的试验 Pod。另在独立命名空间持卡超过启动时限，核对相同的等待 Job 和 Pod UID。
+6. **回收与复查。** 通过 [readback.py](../tests/e2e/readback.py) 的 `restore <项目> <运行 ID>` 在空 `/snapshot` 恢复已提交版本。断网切换到 `readback`，只读挂载快照和相应 Pod 的原始帧目录 `/original`，按 `selected` 或 `default` 核对。失败时检查 `native_jobs` 中的阶段、设备申请、事件和退出码。授权或创建响应不明、上传中断或未确认释放时保全暂存及绑定，先核对实际 Job、Pod、设备和提交状态。确认释放且原因消除后才允许人工再派发，禁止直接清库或重跑已提交批次。前台入口不负责后台恢复。
+
 ## 模块职责
 
 `deploy/images/` 用 [Bake 目标](https://docs.docker.com/build/bake/reference/)定义角色、构建上下文、Dockerfile 阶段、依赖与平台参数。`deploy/chart/` 维护应用 Helm 模板。`deploy/sites/` 仅保存脱敏的[站点配置](architecture.md#运行拓扑)模板，包含[卷映射与挂载约束](architecture.md#工作站存储布局)。

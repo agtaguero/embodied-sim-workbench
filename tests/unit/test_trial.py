@@ -1,0 +1,209 @@
+import json
+import socket
+import struct
+
+import pytest
+
+from contracts import Version
+from contracts.api import Manifest
+from contracts.api.trial import Inputs, Trial
+from contracts.artifacts import Member
+from workbench.benchmarks.libero import plan
+from workbench.execution.jobs import Startup, specification
+from workers.common import device, session
+from workers.data.prepare import prepare
+
+
+@pytest.fixture
+def trial(tmp_path):
+    roles = ("data", "benchmark", "policy")
+    images = {role: "localhost/" + role + "@sha256:" + "1" * 64 for role in roles}
+    names = (
+        "weights",
+        "normalization",
+        "task",
+        "initial",
+        "environment",
+        "selected",
+        "default",
+        *roles,
+    )
+    versions = {name: Version(version_id=name, sha256="0" * 64) for name in names}
+    original = tmp_path / "original"
+    original.mkdir()
+    for filename in ("input", "libero"):
+        (original / filename).write_bytes(b"verified")
+    manifest = Manifest(members=tuple(Member.measure(original, f) for f in ("input", "libero")))
+    inputs = Inputs(
+        project="test",
+        node="node",
+        namespace="test",
+        account="worker",
+        code="a" * 64,
+        images=images,
+        files=manifest,
+    )
+    return Trial(
+        inputs=inputs,
+        minimum_mib=13660,
+        control_url="https://test",
+        root="/lab",
+        default=plan(versions, images, False),
+        selected=plan(versions, images, True),
+    )
+
+
+def test_only_fixed_run_configs(trial):
+    assert trial.retained(trial.default) == ()
+    assert trial.retained(trial.selected) == ("episode-0",)
+    with pytest.raises(ValueError):
+        trial.retained(trial.default.model_copy(update={"sources": (trial.default.config.task,)}))
+
+
+@pytest.mark.parametrize("cpu", [True, False])
+def test_job_permissions_and_images(trial, cpu):
+    job = specification(trial, "run", "attempt", cpu)
+    pod = job["spec"]["template"]["spec"]
+    assert job["spec"]["backoffLimit"] == 0 and pod["restartPolicy"] == "Never"
+    assert pod["nodeSelector"] == {"kubernetes.io/hostname": "node"}
+    assert "nodeName" not in pod and not pod["automountServiceAccountToken"]
+    mounts = {c["name"]: {m["name"]: m for m in c["volumeMounts"]} for c in pod["containers"]}
+    assert all(v["hostPath"]["type"] == "Directory" for v in pod["volumes"] if "hostPath" in v)
+    assert "sock" not in str(pod)
+    if cpu:
+        assert pod["serviceAccountName"] == "prepare"
+        assert "resourceClaims" not in pod and "claims" not in str(pod)
+        assert mounts["data"]["original"]["readOnly"]
+        assert {c["image"] for c in pod["initContainers"]} == {
+            trial.inputs.images[k] for k in ("benchmark", "policy")
+        }
+        return
+    assert pod["resourceClaims"] == [{"name": "gpu", "resourceClaimTemplateName": "one-gpu"}]
+    assert mounts.keys() == {"benchmark", "policy"}
+    for c in pod["containers"]:
+        assert c["image"] == trial.inputs.images[c["name"]] and c["imagePullPolicy"] == "Never"
+        assert c["resources"]["claims"] == [{"name": "gpu"}]
+        access = mounts[c["name"]]
+        assert "original" not in access and access.keys() & mounts.keys() == {c["name"]}
+        assert access[c["name"]]["readOnly"] and access["out"]["subPathExpr"] == "$(POD_UID)"
+
+
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_wait_is_not_startup(scheduled):
+    clock = Startup(False, 20)
+    assert clock.observe(1, scheduled, not scheduled, False) == "waiting"
+    assert clock.observe(1000, scheduled, not scheduled, False) == "waiting"
+    assert clock.observe(1010, True, True, False) == "starting"
+    assert clock.start == 1010
+    assert clock.observe(1029, True, True, False) == "starting"
+    assert clock.observe(1030, True, True, False) == "startup-timeout"
+
+
+def test_cpu_start_and_role_readiness():
+    cpu = Startup(True, 5)
+    assert cpu.observe(7, True, False, False) == "starting"
+    assert cpu.observe(10, True, False, True) == "running"
+    assert cpu.observe(500, True, False, True) == "running"
+    assert cpu.start == 7 and cpu.ready == 10
+
+
+def test_prepare_reuse_and_quarantine(trial, tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    source = tmp_path / "original"
+    inputs = trial.inputs
+    assert prepare(inputs, source, cache) == "prepared"
+    assert prepare(inputs, source, cache) == "reused"
+    path = cache / inputs.digest() / "input"
+    path.write_bytes(b"corrupt")
+    assert prepare(inputs, source, cache) == "prepared"
+    assert path.read_bytes() == b"verified" and len(list(cache.glob("quarantine-*"))) == 1
+    path.unlink()
+    (source / "input").write_bytes(b"bad source")
+    with pytest.raises(ValueError, match="mismatch"):
+        prepare(inputs, source, cache)
+    assert not path.parent.exists()
+
+
+def test_gate_denies_both_roles_before_loading(monkeypatch, tmp_path):
+    monkeypatch.setattr(device, "Path", lambda _: tmp_path / "device.json")
+    monkeypatch.setattr(device, "memory", lambda: ("card", 13659))
+    monkeypatch.setenv("MINIMUM_MIB", "13660")
+    for leader in (True, False):
+        with pytest.raises(SystemExit) as error:
+            device.admit(leader)
+        assert error.value.code == 42
+
+
+@pytest.mark.parametrize("size", [0, 2**20 + 1])
+def test_frame_bounds(size):
+    first, other = socket.socketpair()
+    with first, other, pytest.raises(ValueError):
+        first.sendall(struct.pack("!I", size))
+        session.receive(other)
+
+
+def test_short_stream():
+    first, other = socket.socketpair()
+    with first, other, pytest.raises(EOFError):
+        first.sendall(struct.pack("!I", 2) + b"a")
+        first.shutdown(socket.SHUT_WR)
+        session.receive(other)
+
+
+@pytest.mark.parametrize("changed", ["reset_id", "step", "work_id", "digest", "binding", "horizon"])
+def test_old_actions_do_not_cross_reset(task, changed):
+    current = task.model_dump(mode="json")
+    payload = b"observation"
+    cursor = {"reset_id": "new", "step": 0, "work_id": "episode-1"}
+    response = {
+        "schema_version": "execution/1",
+        "kind": "actions",
+        "binding": current["binding"].copy(),
+        "cursor": cursor.copy(),
+        "observation_sha256": session.digest(payload),
+        "actions": [[0.0] * 7] * current["config"]["policy"]["horizon"],
+    }
+    if changed in cursor:
+        response["cursor"][changed] = "previous"
+    elif changed == "digest":
+        response["observation_sha256"] = "0" * 64
+    elif changed == "binding":
+        response["binding"]["pod_uid"] = "other"
+    else:
+        response["actions"].pop()
+    first, other = socket.socketpair()
+    with first, other, pytest.raises(ValueError, match="stale"):
+        session.send(first, json.dumps(response).encode())
+        session.exchange(other, current, cursor, payload)
+
+
+def test_fast_check_fails_closed_when_a_prepared_file_disappears(tmp_path, monkeypatch):
+    marker = tmp_path / "key"
+    marker.write_text("expected")
+    model = tmp_path / "weights"
+    model.write_bytes(b"read only")
+    monkeypatch.setenv("BUNDLE_KEY", "expected")
+    monkeypatch.setattr(session, "Path", lambda name: marker if name == "/bundle-key" else tmp_path)
+    data = {"bundle": "expected", "sizes": {"input/weights": 9, "libero/artifact": 17}}
+    session.check_inputs(data, "policy")
+    model.unlink()
+    with pytest.raises(ValueError, match="missing"):
+        session.check_inputs(data, "policy")
+    marker.write_text("other")
+    with pytest.raises(ValueError, match="wrong"):
+        session.check_inputs(data, "benchmark")
+
+
+def test_only_pinned_gpu_configurations(trial):
+    for patch in (
+        {"minimum_mib": 13659},
+        {"root": "/wrong/../root"},
+        {"control_url": "http://test"},
+    ):
+        with pytest.raises(ValueError):
+            Trial.model_validate({**trial.model_dump(), **patch})
+    data = trial.model_dump()
+    data["inputs"]["images"]["policy"] = "localhost/policy:latest"
+    with pytest.raises(ValueError):
+        Trial.model_validate(data)

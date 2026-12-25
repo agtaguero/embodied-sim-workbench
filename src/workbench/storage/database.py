@@ -24,15 +24,22 @@ class Database:
             yield db
 
     def initialize(self):
-        schema = Path(__file__).with_name("001.sql").read_bytes()
-        checksum = sha256(schema).hexdigest()
+        migrations = [
+            Path(__file__).with_name(name).read_bytes() for name in ("001.sql", "002.sql")
+        ]
+        expected = [
+            {"version": i, "checksum": sha256(sql).hexdigest()}
+            for i, sql in enumerate(migrations, 1)
+        ]
         with self.session() as db, db.transaction():
             db.execute("SELECT pg_advisory_xact_lock(581670)")
             db.execute("""CREATE TABLE IF NOT EXISTS schema_version (
                 version integer PRIMARY KEY, checksum text NOT NULL)""")
-            applied = db.execute("SELECT * FROM schema_version").fetchall()
-            if not applied:
-                db.execute(schema.decode())
-                db.execute("INSERT INTO schema_version VALUES (1,%s)", (checksum,))
-            elif applied != [{"version": 1, "checksum": checksum}]:
+            applied = db.execute("SELECT * FROM schema_version ORDER BY version").fetchall()
+            if applied != expected[: len(applied)]:
                 raise RuntimeError("incompatible database schema")
+            for i in range(len(applied), len(migrations)):
+                db.execute(migrations[i].decode())
+                db.execute(
+                    "INSERT INTO schema_version VALUES (%s,%s)", (i + 1, expected[i]["checksum"])
+                )
