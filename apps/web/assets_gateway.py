@@ -1,14 +1,14 @@
 """Project-pinned library gateway. Object grants stay within this process."""
 
+from contextlib import ExitStack
 from hashlib import sha256 as checksum
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
-from fastapi import HTTPException, Request
-from fastapi.responses import StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi import Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from apps.streaming import MemberResponse
 from contracts import Id, Sha256
 
 
@@ -17,6 +17,49 @@ def length(request):
     if not value.isdecimal() or len(value) > 16:
         raise HTTPException(411)
     return int(value)
+
+
+def lifetime():
+    # A request-scoped dependency closes on send errors and disconnection too.
+    with ExitStack() as stack:
+        yield stack
+
+
+Transfers = Annotated[ExitStack, Depends(lifetime)]
+
+
+def stream_member(client, path, digest, request, stack, *, media=None):
+    headers = {"Accept-Encoding": "identity"}
+    for name in ("range", "if-range"):
+        if name in request.headers:
+            headers[name] = ",".join(request.headers.getlist(name)).encode("latin-1")
+    # The API verifies the complete member before sending the first byte.
+    source = stack.enter_context(
+        client.stream(
+            "GET",
+            path,
+            params={"sha256": digest},
+            headers=headers,
+            timeout=httpx.Timeout(60, read=1800),
+        )
+    )
+    fields = {
+        name: source.headers[name]
+        for name in ("Accept-Ranges", "Content-Range", "ETag")
+        if name in source.headers
+    }
+    if source.status_code not in (200, 206):
+        raise HTTPException(source.status_code, headers=fields)
+    if "Content-Length" in source.headers:
+        fields["Content-Length"] = source.headers["Content-Length"]
+    if media is None:
+        fields["Content-Disposition"] = 'attachment; filename="member.bin"'
+    return MemberResponse(
+        source.iter_bytes(64 * 1024),
+        status_code=source.status_code,
+        headers=fields,
+        media_type=media or "application/octet-stream",
+    )
 
 
 def mount(app, client, project, proxy, limited_json):
@@ -104,19 +147,9 @@ def mount(app, client, project, proxy, limited_json):
         return proxy("POST", f"uploads/{version}/commit", timeout=1800)
 
     @app.get("/api/assets/{version}/members/{index}")
-    def download(version: Id, index: int, sha256: Sha256):
+    def download(version: Id, index: int, sha256: Sha256, request: Request, stack: Transfers):
         url = f"/v1/projects/{project}/versions/{version}"
         meta = client.get(url)
         if not meta.is_success or meta.json()["kind"] not in ("material", "weights"):
             raise HTTPException(404)
-        request = client.build_request("GET", url + f"/members/{index}", params={"sha256": sha256})
-        response = client.send(request, stream=True)
-        if not response.is_success:
-            response.close()
-            raise HTTPException(response.status_code)
-        return StreamingResponse(
-            response.iter_bytes(),
-            media_type="application/octet-stream",
-            headers={"Content-Disposition": 'attachment; filename="member.bin"'},
-            background=BackgroundTask(response.close),
-        )
+        return stream_member(client, url + f"/members/{index}", sha256, request, stack)

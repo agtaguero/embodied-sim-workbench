@@ -10,9 +10,8 @@ from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -248,33 +247,23 @@ def gateway(client, origin, preview, dist, peer):
         return inventory(version)
 
     @app.get("/api/versions/{version}/members/{index}")
-    def download(version: Id, index: int, sha256: Sha256):
+    def download(
+        version: Id, index: int, sha256: Sha256, request: Request, stack: assets_gateway.Transfers
+    ):
         data = inventory(version)
         members = data["manifest"]["members"]
         if not 0 <= index < len(members) or sha256 != data["version"]["sha256"]:
             raise HTTPException(404)
         path = members[index]["path"]
-        if path == "dataset.zip":
-            request = client.build_request(
-                "GET",
-                f"/v1/projects/{project}/versions/{version}/members/{index}",
-                params={"sha256": sha256},
-            )
-            response = client.send(request, stream=True)
-            if not response.is_success:
-                response.close()
-                raise HTTPException(response.status_code)
-            return StreamingResponse(
-                response.iter_bytes(1024**2),
-                media_type="application/zip",
-                background=BackgroundTask(response.close),
-                headers={"Content-Length": str(members[index]["size"])},
-            )
-        return proxy(
-            "GET",
-            f"versions/{version}/members/{index}",
-            "video/mp4" if path.endswith(".mp4") else "application/octet-stream",
-            params={"sha256": sha256},
+        return assets_gateway.stream_member(
+            client,
+            f"/v1/projects/{project}/versions/{version}/members/{index}",
+            sha256,
+            request,
+            stack,
+            media={".mp4": "video/mp4", ".zip": "application/zip"}.get(
+                Path(path).suffix, "application/octet-stream"
+            ),
         )
 
     assets_gateway.mount(app, client, project, proxy, limited_json)

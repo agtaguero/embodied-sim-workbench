@@ -297,7 +297,7 @@ class Registry:
             member(db, project, actor)
             return inventory(db, lookup(db, project, version_id))
 
-    def read(self, project, identify, ref: Version, index, output):
+    def read(self, project, identify, ref: Version, index, output, *, select=None):
         with self.database.session(project, ref.version_id) as db:
             actor = identify()
             with db.transaction():
@@ -306,14 +306,17 @@ class Registry:
             if info.state != "ready" or not info.available or info.version != ref:
                 raise Conflict("unavailable version or digest mismatch")
             item = find_member(info.manifest, index)
+            # A windowed download may discard unrequested bytes, but storage
+            # still checks the entire member before the second authorization.
+            writer = select(item, output) if select else output
             try:
                 if info.external:
                     entry = locate(self.catalog, project, info.external)
                     if entry.asset.manifest != info.manifest or info.kind != entry.asset.kind:
                         raise Mismatch
-                    entry.read(item, output)
+                    entry.read(item, writer)
                 elif not self.objects.read(
-                    object_key(project, ref.version_id, info.manifest.digest(), index), item, output
+                    object_key(project, ref.version_id, info.manifest.digest(), index), item, writer
                 ):
                     raise Mismatch
                 actor = identify()
