@@ -1,39 +1,100 @@
-"""Trusted, manually invoked tool. Paths and checks come from the private site configuration."""
+"""Trusted one-shot commands. Paths and checks come from the private site configuration."""
 
 import argparse
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tools.delivery.automatic import Delivery, pinned, select_tool
 from tools.delivery.build import Registry, build, export, verify_inputs
 from tools.delivery.records import Records
 from tools.delivery.release import Helm, qualify, release, run_check, settings
-from workbench.storage.capacity import Capacity
+from workbench.storage.capacity import Capacity, load, save
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("site", type=Path)
-    parser.add_argument("action", choices=("init", "build", "verify", "release"))
+    parser.add_argument(
+        "action",
+        choices=(
+            "init",
+            "build",
+            "verify",
+            "release",
+            "authorize",
+            "pause",
+            "auto",
+            "status",
+            "reconcile",
+            "switch-tool",
+            "takeover",
+        ),
+    )
     parser.add_argument("revision", nargs="?")
     parser.add_argument("--operation")
     parser.add_argument("--builds", type=Path)
     parser.add_argument("--qualification")
+    parser.add_argument("--tool")
+    parser.add_argument("--active")
+    parser.add_argument("--until", type=int, help="authorization deadline, UTC epoch seconds")
+    parser.add_argument("--decision", choices=("resume", "withdraw", "rollback", "retry-install"))
     args = parser.parse_args()
     config = json.loads(args.site.read_bytes())
     store = Records(config["records"])
     capacity = config["capacity"]
     ledger = Capacity(capacity["root"], capacity["volumes"])
     if args.action == "init":
+        if args.tool and pinned(args.tool) != os.environ.get("WB_TOOL_IMAGE"):
+            parser.error("expected the running bootstrap digest")
+        if store.root.exists():
+            parser.error("existing site records")
         ledger.initialize()
-        store.initialize()
+        store.initialize(tool=args.tool)
         return
-    if not args.revision or not args.operation:
-        parser.error("expected revision and --operation")
-    if args.action == "verify" and not args.builds:
-        parser.error("expected --builds")
-    if args.action == "release" and not args.qualification:
-        parser.error("expected --qualification")
+    if args.action == "status":
+        result = load(store.pointer)
+    elif args.action == "pause":
+        with store.exclusive(reconcile=True) as state:
+            state["automation"]["paused"] = True
+            save(store.pointer, state)
+            result = state["automation"]
+    elif args.action == "authorize":
+        result = Delivery(args.site).authorize(args.revision, args.active, args.until)
+    elif args.action == "auto":
+        result = Delivery(args.site).auto()
+    elif args.action == "reconcile":
+        if not args.operation or not args.decision:
+            parser.error("expected --operation and --decision")
+        result = Delivery(args.site).reconcile(args.operation, args.decision)
+    elif args.action in ("switch-tool", "takeover"):
+        result = select_tool(store, config, args.tool, takeover=args.action == "takeover")
+    else:
+        if not args.revision or not args.operation:
+            parser.error("expected revision and --operation")
+        if args.action == "verify" and not args.builds:
+            parser.error("expected --builds")
+        if args.action == "release" and not args.qualification:
+            parser.error("expected --qualification")
+        with store.invocation() as owned:
+            if not owned:
+                raise RuntimeError("delivery still active")
+            with store.exclusive() as state:
+                if state.get("delivery"):
+                    raise RuntimeError("reconcile interrupted delivery")
+                if state.get("tools") and state["tools"]["current"] != os.environ.get(
+                    "WB_TOOL_IMAGE"
+                ):
+                    raise ValueError("wrong tool")
+                if state.get("automation") and not state["automation"]["paused"]:
+                    raise ValueError("pause automatic delivery before intervening")
+            result = manual(args, config, store, ledger)
+    print(json.dumps(result, sort_keys=True))
+
+
+def manual(args, config, store, ledger):
+    capacity = config["capacity"]
     registry = Registry(config["registry"])
     operation = f"{args.action}-{args.operation}"
     ledger.reserve(operation, capacity[args.action], large=args.action == "build", exclusive=True)
@@ -73,9 +134,11 @@ def main():
                 target,
                 references,
                 maintenance=None if config.get("compatible") is True else gate,
+                source=args.revision,
+                operation=operation,
             )
     ledger.release(operation, confirmed=True)
-    print(json.dumps(result, sort_keys=True))
+    return result
 
 
 if __name__ == "__main__":

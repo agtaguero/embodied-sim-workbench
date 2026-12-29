@@ -1,11 +1,11 @@
-"""Manual, site-locked install, promotion and rollback of an entire verified combination."""
+"""Validate an entire release against current evidence before entering the site transaction."""
 
 import json
 import os
-import subprocess
 
-from tools.delivery.build import SHA, command, scope
-from workbench.storage.capacity import digest, load, save
+from tools.delivery.build import SHA, command, migrations, scope
+from tools.delivery.transaction import Rollout, require_live
+from workbench.storage.capacity import digest, load
 
 
 def chart_snapshot(directory):
@@ -23,6 +23,11 @@ def settings(config, tree):
         runtime=config["runtime"],
         services=config["services"],
         compatible=config.get("compatible") is True,
+        **(
+            {"schema": migrations(tree / "src/workbench/storage")}
+            if "control" in config.get("bases", {})
+            else {}
+        ),
     )
 
 
@@ -112,16 +117,24 @@ class Helm:
     def rollback(self, revision):
         command(*self.cmd, "rollback", self.name, str(revision), "--wait=legacy", "--timeout", "3m")
 
-    def live(self):
+    def observed(self):
         rows = json.loads(command(*self.cmd, "list", "--max", "0", "--output", "json"))
         row = next((r for r in rows if r["name"] == self.name), None)
         if not row:
-            return None, None
-        if row["status"] != "deployed":
-            raise RuntimeError("Helm state unknown")
-        return int(row["revision"]), json.loads(
-            command(*self.cmd, "get", "values", self.name, "-o", "json")
+            return None, None, None
+        revision = int(row["revision"])
+        values = json.loads(
+            command(
+                *self.cmd, "get", "values", self.name, "--revision", str(revision), "-o", "json"
+            )
         )
+        return revision, values, row["status"]
+
+    def live(self):
+        revision, values, status = self.observed()
+        if status not in (None, "deployed"):
+            raise RuntimeError("Helm state unknown")
+        return revision, values
 
     def verify(self, values):
         revision, actual = self.live()
@@ -133,40 +146,56 @@ class Helm:
         return revision, report
 
 
-def run_check(argv, images, target):
+def run_check(argv, images, target, *, context=None):
     # Site-owned argv only. No shell strings from a candidate or uploaded input.
-    if not isinstance(argv, list) or not argv:
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         raise ValueError("missing trusted check")
     return json.loads(
         command(
             *argv,
-            env={**os.environ, "WB_IMAGES": json.dumps(images), "WB_TARGET": json.dumps(target)},
+            env={
+                **os.environ,
+                "WB_IMAGES": json.dumps(images),
+                "WB_TARGET": json.dumps(target),
+                "WB_CONTEXT": json.dumps(context or {}),
+            },
         )
     )
 
 
-def release(store, registry, platform, qualification, target, bindings, *, maintenance=None):
+def release(
+    store,
+    registry,
+    platform,
+    qualification,
+    target,
+    bindings,
+    *,
+    maintenance=None,
+    operator=None,
+    guard=None,
+    operation=None,
+    source=None,
+    policy=None,
+):
+    """Promotion is the first site mutation. Qualification alone never authorizes it."""
     with store.exclusive() as state:
+        if guard:
+            guard(state)
         proof = store.read("Qualification", qualification)
         if proof["baseline"] != state["active"] or proof["target"] != digest(target):
             raise ValueError("stale baseline or different configuration")
         current = store.read("Release", state["active"]) if state["active"] else None
-        revision, live = platform.live()
-        if current:
-            if (revision, live) != (current["revision"], current["values"]):
-                raise ValueError("site drift")
-            # The rollback for this operation is the actual pre-upgrade release.
-            for role, image in live["images"].items():
-                row = store.read("BuildResult", current["builds"][role])
-                registry.inspect("site", image, row["config"])
-        elif revision is not None:
-            raise ValueError("installation already exists")
+        require_live(platform, current)
+        old = current["values"]["images"] if current else {}
+        for role, image in old.items():
+            row = store.read("BuildResult", current["builds"][role])
+            registry.inspect("site", image, row["config"])
         roles, fields = changes(current, proof["builds"], target)
         if not roles and not fields:
             return state["active"]
         if not set(required_checks(current, proof["builds"], target)).issubset(proof["checks"]):
             raise ValueError("incomplete qualification")
-        old = live["images"] if live else {}
         previous = (
             store.read("Release", state["rollback"])["values"]["images"]
             if state["rollback"]
@@ -174,78 +203,62 @@ def release(store, registry, platform, qualification, target, bindings, *, maint
         )
         check_retention(proof["images"], [old, previous, *bindings()])
         builds = {role: store.read("BuildResult", key) for role, key in proof["builds"].items()}
-        if any(
+        if builds.keys() != proof["images"].keys() or any(
             b["target"] != role or b["image"] != proof["images"][role] for role, b in builds.items()
         ):
             raise ValueError("different builds")
-
-        def step(name):
-            state["pending"] = dict(
-                phase=name, baseline=state["active"], qualification=qualification
-            )
-            save(store.pointer, state)
-
-        def finish():
-            if maintenance:
-                step("reopen")
-                maintenance("open")
-            state["pending"] = None
-            save(store.pointer, state)
-
-        step("copy")
+        if guard:
+            guard(state)
+        state["pending"] = dict(
+            kind="application/1",
+            baseline=state["active"],
+            qualification=qualification,
+            operation=operation,
+            source=source,
+            policy=policy,
+            target=target,
+            expected=1 if not current else current["revision"] + 1,
+            maintain=bool(maintenance)
+            or (operator is not None and (not current or not target.get("compatible"))),
+        )
+        rollout = Rollout(store, state, platform, operator, maintenance)
+        rollout.step("copy")
         images = {role: registry.promote(row, old.get(role)) for role, row in builds.items()}
-        values = dict(
+        state["pending"]["values"] = dict(
             images=images,
             qualification=qualification,
             runtime=target["runtime"],
             services=target["services"],
         )
-        if maintenance:
-            step("drain")
-            maintenance("closed")
-        step("apply")
-        try:
-            platform.apply(values)
-            new_revision, report = platform.verify(values)
-        except (RuntimeError, subprocess.CalledProcessError, ValueError):
-            if current is None:
-                raise
-            step("rollback")
-            platform.rollback(revision)
-            new_revision, report = platform.verify(live)
-            restored = store.record(
-                "Release",
-                dict(current, revision=new_revision, report=report, restored_from=state["active"]),
-            )
-            state["active"] = restored
-            finish()
-            raise
-        key = store.record(
-            "Release",
-            dict(
-                builds=proof["builds"],
-                target=target,
-                values=values,
-                revision=new_revision,
-                report=report,
-            ),
-        )
-        state.update(active=key, rollback=state["active"])
-        finish()
-        return key
+        if guard:
+            guard(state)
+        if state["pending"]["maintain"]:
+            rollout.step("drain")
+            rollout.transition("closed")
+        if (
+            operator
+            and "control" in builds
+            and (not current or current["target"].get("schema") != target.get("schema"))
+        ):
+            if not state["pending"]["maintain"]:
+                raise RuntimeError("schema changes require a maintenance window")
+            rollout.step("migrate")
+            rollout.transition("migrate")
+        if guard:
+            guard(state)
+        return rollout.apply()
 
 
 def reconcile_copy(store, platform):
-    """No migration or application change has started. Recheck live state before retry."""
+    """Compatibility entry for a manual copy that did not start an application change."""
     with store.exclusive(reconcile=True) as state:
         pending = state["pending"]
-        if not pending or pending["phase"] != "copy" or pending["baseline"] != state["active"]:
+        if (
+            not pending
+            or pending["phase"] != "copy"
+            or pending["baseline"] != state["active"]
+            or pending.get("kind") not in (None, "application/1")
+            or state.get("delivery")
+        ):
             raise RuntimeError("manual recovery required")
-        expected = (None, None)
-        if state["active"]:
-            old = store.read("Release", state["active"])
-            expected = (old["revision"], old["values"])
-        if platform.live() != expected:
-            raise RuntimeError("site drift during copy")
-        state["pending"] = None
-        save(store.pointer, state)
+        Rollout(store, state, platform).withdraw()

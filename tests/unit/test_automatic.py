@@ -1,0 +1,305 @@
+"""Failure injection at the boundaries of a single trusted delivery invocation."""
+
+import json
+import time
+
+import pytest
+
+from tools.delivery import automatic
+from workbench.storage.capacity import identity, load
+
+
+def tool(i):
+    return "registry/ops@sha256:" + str(i) * 64
+
+
+class Harness:
+    def __init__(self, tmp_path, monkeypatch):
+        self.history = []
+        self.status = None
+        self.events = []
+        self.actions = {}
+        self.rev = "1" * 40
+        self.ancestors = set()
+        self.v = 1
+        state = tmp_path / "state"
+        state.mkdir(mode=0o700)
+        self.config = dict(
+            site="example",
+            registry={},
+            records=str(tmp_path / "records"),
+            capacity=dict(
+                root=str(state),
+                volumes={
+                    "work": dict(
+                        path=str(tmp_path),
+                        identity=identity(tmp_path),
+                        reserve=0,
+                        runtime=0,
+                        eviction=0,
+                    )
+                },
+                build={"work": 1024},
+                verify={"work": 2048},
+                release={"work": 512},
+            ),
+            work=str(tmp_path),
+            bases={"web": "pinned"},
+            runtime={"generation": 1},
+            checks={name: [name] for name in ("software", "browser", "render")},
+            maintenance={
+                name: [name] for name in ("closed", "open", "rollback", "idle", "migrate")
+            },
+            references=["references"],
+            tool_check=["tool_check"],
+        )
+        self.path = tmp_path / "private.json"
+        self.write_config()
+        self.controller = automatic.Delivery(self.path)
+        self.controller.store.initialize(tool=tool(1))
+        self.controller.ledger.initialize()
+        self.store = self.controller.store
+        self.controller.registry = self
+        monkeypatch.setenv("WB_TOOL_IMAGE", tool(1))
+        for name, value in dict(
+            command=self.command,
+            export=lambda *args: None,
+            settings=lambda cfg, tree: dict(runtime=cfg["runtime"], services={}),
+            build=self.build,
+            verify_inputs=lambda *args: None,
+            Helm=lambda cfg, tree: self,
+            run_check=self.check,
+        ).items():
+            monkeypatch.setattr(automatic, name, value)
+
+    def write_config(self):
+        self.path.write_text(json.dumps(self.config))
+
+    @property
+    def state(self):
+        return load(self.store.pointer)
+
+    def authorize(self):
+        self.controller.authorize(self.rev, self.state["active"] or "none", int(time.time()) + 120)
+
+    def main(self, i):
+        self.ancestors.add(self.rev)
+        self.rev = str(i) * 40
+
+    def command(self, *args):
+        if args[1] == "rev-parse":
+            return self.rev.encode()
+        assert args[:3] == ("git", "merge-base", "--is-ancestor")
+        if args[3] not in self.ancestors:
+            raise RuntimeError("not a descendant")
+
+    def event(self, name):
+        self.events.append(name)
+        action = self.actions.pop(name, None)
+        if isinstance(action, Exception):
+            raise action
+        if action:
+            action()
+
+    def build(self, tree, rev, config, store, previous, registry):
+        self.event("build")
+        return {
+            "web": store.record(
+                "BuildResult",
+                dict(image="registry/web@sha256:" + str(self.v) * 64, target="web", config="id"),
+            )
+        }
+
+    def check(self, argv, images, target, *, context=None):
+        self.event(argv[0])
+        return dict(
+            passed=True,
+            evidence="isolated",
+            images=[],
+            tested=target,
+            delivery=True,
+            recovery=True,
+            interruption=True,
+            fallback=True,
+        )
+
+    def inspect(self, *args):
+        self.event("inspect")
+
+    def promote(self, row, previous):
+        self.event("copy")
+        return row["image"]
+
+    def observed(self):
+        return (*self.live(), self.status)
+
+    def live(self):
+        return (len(self.history), self.history[-1]) if self.history else (None, None)
+
+    def apply(self, values):
+        self.history.append(values)
+        self.status = "deployed"
+        self.event("apply")
+
+    def verify(self, values):
+        if self.status != "deployed" or self.history[-1] != values:
+            raise RuntimeError("site drift")
+        self.event("probe")
+        return len(self.history), dict(passed=True, evidence="isolated")
+
+    def rollback(self, version):
+        self.history.append(self.history[version - 1])
+        self.status = "deployed"
+        self.event("undo")
+
+    def reconcile(self, decision="resume"):
+        return self.controller.reconcile(self.state["delivery"]["operation"], decision)
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    return Harness(tmp_path, monkeypatch)
+
+
+def test_authorized_fast_forward_only_and_no_repeated_apply(lab, monkeypatch):
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+    with pytest.raises(ValueError, match="deadline"):
+        lab.controller.authorize(lab.rev, "none", 1)
+    lab.authorize()
+    with lab.store.invocation():
+        assert lab.controller.auto() == {"status": "busy"}
+    seed = lab.controller.auto()
+    assert seed["status"] == "released"
+    assert lab.state["rollback"] is None
+    assert lab.controller.auto()["status"] == "unchanged"
+    assert lab.events.count("build") == 1
+    lab.main(2)
+    assert lab.controller.auto()["status"] == "unchanged"
+    assert lab.events.count("copy") == 1
+    lab.rev = "3" * 40
+    with pytest.raises(RuntimeError, match="descendant"):
+        lab.controller.auto()
+    lab.rev = "2" * 40
+    monkeypatch.setenv("WB_TOOL_IMAGE", tool(2))
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+    assert lab.state["delivery"] is None
+
+
+@pytest.mark.parametrize("step", ["build", "software", "copy", "closed"])
+def test_stale_or_incomplete_operation_retains_budget_until_withdrawal(lab, step):
+    lab.authorize()
+    lab.actions[step] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    assert lab.state["active"] is None
+    with pytest.raises(RuntimeError):
+        lab.controller.auto()
+    with pytest.raises(RuntimeError, match="wrong"):
+        lab.controller.reconcile("different", "withdraw")
+    lab.actions["idle"] = RuntimeError("unknown GPU release")
+    with pytest.raises(RuntimeError, match="GPU"):
+        lab.reconcile("withdraw")
+    assert load(lab.controller.ledger.path)["operations"]
+    assert lab.reconcile("withdraw")["status"] == "withdrawn"
+    assert not load(lab.controller.ledger.path)["operations"]
+    assert lab.state["automation"]["paused"]
+    assert "apply" not in lab.events and "open" not in lab.events
+
+
+@pytest.mark.parametrize("step", ["software", "copy"])
+def test_head_advances_during_qualification_or_promotion(lab, step):
+    lab.authorize()
+    lab.actions[step] = lambda: lab.main(2)
+    with pytest.raises(ValueError, match="main"):
+        lab.controller.auto()
+    assert "apply" not in lab.events
+    lab.reconcile("withdraw")
+    lab.authorize()
+    lab.controller.auto()
+    assert lab.state["automation"]["head"] == lab.rev
+
+
+def test_configuration_is_checked_again_after_copy(lab):
+    lab.authorize()
+    lab.config["runtime"]["generation"] = 2
+    lab.actions["copy"] = lab.write_config
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+    assert "closed" not in lab.events
+
+
+@pytest.mark.parametrize("step", ["apply", "open"])
+def test_confirm_lost_helm_response_or_resume_confirmed_cleanup(lab, step):
+    lab.authorize()
+    lab.actions[step] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    assert bool(lab.state["active"]) == (step == "open")
+    assert lab.reconcile()["status"] == "released"
+    assert lab.controller.auto()["status"] == "unchanged"
+    assert lab.events.count("apply") == 1 and "undo" not in lab.events
+
+
+def test_recheck_failed_install_without_replaying_ambiguous_apply(lab):
+    lab.authorize()
+    lab.actions["apply"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    lab.status = "pending-install"
+    with pytest.raises(RuntimeError, match="inspect"):
+        lab.reconcile("retry-install")
+    assert lab.events.count("apply") == 1
+    lab.status = "failed"
+    lab.reconcile("retry-install")
+    assert lab.events.count("apply") == 2
+    assert lab.state["active"] and lab.state["rollback"] is None
+
+
+def test_interrupted_rollback_returns_to_preupgrade_version_and_pauses(lab):
+    lab.authorize()
+    first = lab.controller.auto()
+    lab.main(2)
+    lab.v = 2
+    lab.controller.auto()
+    lab.main(3)
+    lab.v = 3
+    lab.actions.update(probe=RuntimeError("failed smoke"), undo=InterruptedError())
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    assert lab.state["pending"]["phase"] == "rollback"
+    lab.reconcile()
+    assert lab.state["automation"]["paused"] is True
+    assert lab.state["rollback"] == first["active"]
+    assert lab.history[-1] == lab.history[1] and lab.events.count("undo") == 1
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+
+
+def test_switch_uses_confirmed_tool_and_can_restore_predecessor(lab, monkeypatch):
+    lab.authorize()
+    lab.controller.auto()
+    monkeypatch.setenv("WB_TOOL_IMAGE", tool(2))
+    with pytest.raises(ValueError, match="active tool"):
+        automatic.select_tool(lab.store, lab.config, tool(2))
+    monkeypatch.setenv("WB_TOOL_IMAGE", tool(1))
+    lab.actions["tool_check"] = RuntimeError("incompatible")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        automatic.select_tool(lab.store, lab.config, tool(2))
+    assert lab.state["tools"]["current"] == tool(1)
+    automatic.select_tool(lab.store, lab.config, tool(2))
+    assert lab.state["automation"]["paused"]
+    automatic.select_tool(lab.store, lab.config, tool(1), takeover=True)
+    assert lab.state["tools"]["current"] == tool(1)
+    assert lab.state["tools"]["previous"] is None
+
+
+def test_site_and_recovery_locks_do_not_confuse_snapshots_with_reclamation(lab):
+    with lab.store.exclusive(), pytest.raises(BlockingIOError), lab.store.exclusive():
+        pass
+    (lab.store.root / "recovery.json").touch()
+    with pytest.raises(RuntimeError, match="recovery"), lab.store.exclusive(reclaim=True):
+        pass
+    with lab.store.exclusive() as state:
+        assert state["pending"] is None

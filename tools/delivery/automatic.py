@@ -1,0 +1,323 @@
+"""One local, operator-authorized pass over a trusted main branch. No scheduler or fetches."""
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from tools.delivery.build import Registry, build, command, export, verify_inputs
+from tools.delivery.records import Records
+from tools.delivery.release import Helm, changes, qualify, release, run_check, settings
+from tools.delivery.transaction import Rollout, require_live
+from workbench.storage.capacity import Capacity, digest, load, save
+
+
+def pinned(tool):
+    if not tool or not re.fullmatch(r"[^\s@]+@sha256:[a-f0-9]{64}", tool):
+        raise ValueError("a pinned tool manifest is required")
+    return tool
+
+
+def head():
+    return command("git", "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
+
+
+def require_head(revision, previous):
+    if not revision or not re.fullmatch("[0-9a-f]{40}", revision) or head() != revision:
+        raise ValueError("trusted main has changed")
+    if previous and previous != revision:
+        command("git", "merge-base", "--is-ancestor", previous, revision)
+
+
+def accepted(result, name):
+    if result.get("passed") is not True or not result.get("evidence"):
+        raise RuntimeError("unconfirmed operator check: " + name)
+    return result["evidence"]
+
+
+def check_records(store, state):
+    for role in ("active", "rollback"):
+        if state[role]:
+            row = store.read("Release", state[role])
+            proof = store.read("Qualification", row["values"]["qualification"])
+            if proof["builds"] != row["builds"] or proof["target"] != digest(row["target"]):
+                raise ValueError("release evidence disagrees with the stored target")
+            for key in row["builds"].values():
+                store.read("BuildResult", key)
+
+
+def select_tool(store, config, candidate, *, takeover=False):
+    """Only the current tool can admit a candidate. Recovery only restores its predecessor."""
+    with store.exclusive() as state:
+        if state.get("delivery"):
+            raise RuntimeError("delivery not reconciled")
+        tools = state["tools"]
+        current = tools["current"]
+        candidate = pinned(candidate)
+        if candidate == current:
+            raise ValueError("already selected")
+        running = pinned(os.environ.get("WB_TOOL_IMAGE"))
+        if takeover:
+            if running != candidate or candidate != tools["previous"]:
+                raise ValueError("only the confirmed predecessor may take over")
+        elif running != current:
+            raise ValueError("only the active tool can approve a new tool")
+        check_records(store, state)
+        context = dict(
+            current=current,
+            candidate=candidate,
+            takeover=takeover,
+            active=state["active"],
+            rollback=state["rollback"],
+        )
+        result = run_check(config["tool_check"], {}, context)
+        evidence = accepted(result, "tool_check")
+        if result.get("tested") != context or not all(
+            result.get(name) is True
+            for name in ("delivery", "recovery", "interruption", "fallback")
+        ):
+            raise ValueError("missing tool compatibility evidence")
+        state["tools"] = dict(
+            current=candidate, previous=None if takeover else current, evidence=evidence
+        )
+        if state.get("automation"):
+            state["automation"]["paused"] = True
+        save(store.pointer, state)
+        return state["tools"]
+
+
+class Delivery:
+    def __init__(self, path):
+        self.path = path
+        self.config = json.loads(path.read_bytes())
+        self.store = Records(self.config["records"])
+        self.registry = Registry(self.config["registry"], readback=self.config["work"])
+        cap = self.config["capacity"]
+        self.ledger = Capacity(cap["root"], cap["volumes"])
+
+    def current(self, state):
+        if state["active"]:
+            return self.store.read("Release", state["active"])
+        return None
+
+    def authorize(self, revision, active, until):
+        with self.store.exclusive() as state:
+            if (
+                active != (state["active"] or "none")
+                or state.get("delivery")
+                or not until
+                or until <= time.time()
+            ):
+                raise ValueError("expected the active release and a future authorization deadline")
+            tool = pinned(os.environ.get("WB_TOOL_IMAGE"))
+            if tool != state["tools"]["current"]:
+                raise ValueError("wrong tool")
+            current = self.current(state)
+            require_head(revision, state.get("automation", {}).get("head"))
+            if current:
+                require_head(revision, current.get("source"))
+            require_live(Helm(self.config, Path(".")), current)
+            check_records(self.store, state)
+            for name in ("closed", "open", "rollback", "idle"):
+                if not self.config["maintenance"].get(name):
+                    raise ValueError("missing maintenance check " + name)
+            if "control" in self.config["bases"] and not self.config["maintenance"].get("migrate"):
+                raise ValueError("missing migration operator")
+            state["automation"] = dict(
+                head=revision,
+                active=state["active"],
+                tool=tool,
+                until=until,
+                policy=digest(self.config),
+                paused=False,
+                completed=None,
+            )
+            save(self.store.pointer, state)
+            return state["automation"]
+
+    def guard(self, state):
+        permit = state.get("automation")
+        if (
+            not permit
+            or permit["paused"]
+            or permit["until"] <= time.time()
+            or permit["active"] != state["active"]
+            or permit["tool"] != state["tools"]["current"]
+            or permit["tool"] != pinned(os.environ.get("WB_TOOL_IMAGE"))
+            or permit["policy"] != digest(self.config)
+            or permit["policy"] != digest(json.loads(self.path.read_bytes()))
+        ):
+            raise RuntimeError("automatic delivery is not authorized for this site baseline")
+        require_head(self.job["source"], permit["head"])
+        if state.get("delivery") and state["delivery"]["operation"] != self.job["operation"]:
+            raise RuntimeError("unexpected operation")
+
+    def operator(self, action, desired, previous):
+        context = dict(self.job, action=action, previous=previous and previous["values"])
+        result = run_check(
+            self.config["maintenance"][action],
+            desired["values"]["images"],
+            desired["target"],
+            context=context,
+        )
+        accepted(result, action)
+
+    def references(self):
+        result = run_check(self.config["references"], {}, self.target, context=self.job)
+        if result.get("passed") is not True or not isinstance(result.get("images"), list):
+            raise RuntimeError("incomplete reference inventory")
+        return result["images"]
+
+    def stage(self, phase):
+        self.job["phase"] = phase
+        with self.store.exclusive() as state:
+            self.guard(state)
+            state["delivery"] = self.job
+            save(self.store.pointer, state)
+        self.ledger.reserve(self.job["operation"], self.peaks, large=True)
+
+    def auto(self):
+        with self.store.invocation() as owned:
+            if not owned:
+                return {"status": "busy"}
+            with self.store.exclusive() as state:
+                if state.get("delivery"):
+                    raise RuntimeError("reconcile interrupted delivery")
+                self.job = dict(
+                    operation="auto-" + uuid4().hex,
+                    source=head(),
+                    baseline=state["active"],
+                    policy=digest(self.config),
+                )
+                self.guard(state)
+                current = self.current(state)
+                require_live(Helm(self.config, Path(".")), current)
+                if state["automation"]["completed"] == self.job["source"]:
+                    return dict(status="unchanged", active=state["active"])
+            peaks = [self.config["capacity"][name] for name in ("build", "verify", "release")]
+            # Each phase includes files retained from prior phases, including rollback pulls.
+            self.peaks = {name: max(p.get(name, 0) for p in peaks) for name in set().union(*peaks)}
+            self.stage("build")
+            with TemporaryDirectory(dir=self.config["work"]) as work:
+                tree = Path(work) / "source"
+                export(self.job["source"], tree)
+                self.target = settings(self.config, tree)
+                builds = build(
+                    tree,
+                    self.job["source"],
+                    self.config,
+                    self.store,
+                    current["builds"] if current else {},
+                    self.registry,
+                )
+                verify_inputs(tree, self.config["bases"], self.store, builds)
+                changed = any(changes(current, builds, self.target))
+                if changed:
+                    self.job["builds"] = builds
+                    self.stage("verify")
+
+                    def check(argv, images, target):
+                        return run_check(argv, images, target, context=self.job)
+
+                    proof = qualify(self.store, builds, self.target, self.config["checks"], check)
+                    self.job["qualification"] = proof
+                    self.stage("release")
+                    release(
+                        self.store,
+                        self.registry,
+                        Helm(self.config, tree),
+                        proof,
+                        self.target,
+                        self.references,
+                        operator=self.operator,
+                        guard=self.guard,
+                        operation=self.job["operation"],
+                        source=self.job["source"],
+                        policy=self.job["policy"],
+                    )
+            return self.complete("released" if changed else "unchanged")
+
+    def complete(self, status):
+        with self.store.exclusive() as state:
+            job = state["delivery"]
+            if job["operation"] != self.job["operation"]:
+                raise RuntimeError("another operation is pending")
+            current = self.current(state)
+            if (
+                current
+                and current.get("operation") == job["operation"]
+                and current.get("restored_from")
+            ):
+                status = "withdrawn"
+            if status == "withdrawn" or state["automation"]["paused"]:
+                state["automation"]["paused"] = True
+            else:
+                if status != "unchanged" and (
+                    not current or current.get("operation") != job["operation"]
+                ):
+                    raise RuntimeError("unconfirmed release")
+                state["automation"].update(
+                    head=job["source"], completed=job["source"], active=state["active"]
+                )
+            job.update(phase="cleanup", status=status)
+            save(self.store.pointer, state)
+            self.ledger.release(job["operation"], confirmed=True)
+            state["delivery"] = None
+            save(self.store.pointer, state)
+            return dict(status=status, active=state["active"], operation=job["operation"])
+
+    def reconcile(self, operation, decision):
+        with self.store.invocation() as owned:
+            if not owned:
+                raise RuntimeError("delivery still active")
+            state = load(self.store.pointer)
+            job = state.get("delivery")
+            if (
+                not job
+                or job["operation"] != operation
+                or job["policy"] != digest(self.config)
+                or pinned(os.environ.get("WB_TOOL_IMAGE"))
+                not in (state["tools"]["current"], state["tools"].get("previous"))
+            ):
+                raise RuntimeError("wrong operation, configuration or tool")
+            self.job = job
+            accepted(run_check(self.config["maintenance"]["idle"], {}, {}, context=job), "idle")
+            with self.store.exclusive(reconcile=True) as state:
+                if job != state["delivery"]:
+                    raise RuntimeError("delivery changed")
+                pending = state["pending"]
+                platform = Helm(self.config, Path("."))
+                status = "withdrawn" if decision in ("withdraw", "rollback") else "released"
+                if pending:
+                    if (
+                        pending.get("operation") != operation
+                        or pending.get("policy") != job["policy"]
+                        or pending.get("kind") != "application/1"
+                    ):
+                        raise RuntimeError("different pending site operation")
+                    if decision == "retry-install":
+                        self.guard(state)
+                        with TemporaryDirectory(dir=self.config["work"]) as work:
+                            tree = Path(work) / "source"
+                            export(job["source"], tree)
+                            if settings(self.config, tree) != pending["target"]:
+                                raise RuntimeError("installation target differs")
+                            Rollout(
+                                self.store, state, Helm(self.config, tree), self.operator
+                            ).reconcile(decision)
+                    else:
+                        Rollout(self.store, state, platform, self.operator).reconcile(decision)
+                else:
+                    current = self.current(state)
+                    require_live(platform, current)
+                    if job["phase"] == "cleanup":
+                        status = job["status"]
+                    elif current and current.get("operation") == operation:
+                        platform.verify(current["values"])
+                        status = "withdrawn" if current.get("restored_from") else "released"
+                    elif decision != "withdraw" or job["baseline"] != state["active"]:
+                        raise RuntimeError("only withdrawal of an unchanged site is possible")
+            return self.complete(status)

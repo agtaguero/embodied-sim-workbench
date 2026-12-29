@@ -18,6 +18,13 @@ BAKE = "deploy/images/roles.hcl"
 RECIPE = "deploy/images/Dockerfile.role"
 
 
+def migrations(directory):
+    return [
+        sha256(path.read_bytes()).hexdigest()
+        for path in sorted(directory.glob("[0-9][0-9][0-9].sql"))
+    ]
+
+
 def command(*args, **kwargs):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kwargs).stdout
 
@@ -96,6 +103,7 @@ def scope(changes, settings=()):
                 "worker-data": {"cpu", "prepare", "readback"},
                 "worker-sim-libero": {"gpu", "simulation", "browser", "readback"},
                 "worker-sim-robotwin": {"gpu", "simulation", "readback"},
+                "worker-sim-robodojo": {"gpu", "simulation", "readback"},
                 "worker-sim-robocasa": {"gpu", "simulation", "readback"},
                 "worker-policy-pi05": {"gpu", "policy", "readback"},
             }[role]
@@ -110,8 +118,9 @@ def scope(changes, settings=()):
 class Registry:
     """Skopeo only. The trusted caller supplies separate registry credentials and trust."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, readback=None):
         self.config = config
+        self.readback = readback
 
     def run(self, *args):
         return command(self.config["skopeo"], "--policy", self.config["policy"], *args)
@@ -133,6 +142,18 @@ class Registry:
             and ref.split("@")[1] != actual
         ):
             raise ValueError("registry manifest or configuration differs from build")
+        if self.readback and side == "site":
+            # Request every layer, including the fallback. Inspecting just a manifest
+            # cannot detect missing blobs. Skopeo verifies each descriptor in transit.
+            with TemporaryDirectory(dir=self.readback) as out:
+                self.run("copy", *self.flags(side, "src-"), "docker://" + ref, "dir:" + out)
+                for d in [data["config"], *data["layers"]]:
+                    name = d["digest"]
+                    if not SHA.fullmatch(name):
+                        raise ValueError("unexpected descriptor")
+                    path = Path(out) / name[7:]
+                    if path.stat().st_size != d["size"]:
+                        raise ValueError("incomplete layer readback")
         return actual
 
     def upload(self, role, key, archive, config):
@@ -210,7 +231,12 @@ def bake(tree, role, patterns, base, key, registry, work):
             "--set",
             "role.output=type=docker",
             "--set",
-            "role.tags=localhost/workbench/" + role + ":" + key,
+            "role.tags="
+            + registry.config.get("local_prefix", "localhost/workbench")
+            + "/"
+            + role
+            + ":"
+            + key,
             "--progress=plain",
             "--provenance=false",
             "--sbom=false",
