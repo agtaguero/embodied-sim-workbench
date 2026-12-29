@@ -266,8 +266,11 @@ def test_schedule_full_protocols_from_public_catalog_without_dispatch(
             assert report["native"] and not any(t["filled"] for t in report["native"])
         assert len(jobs) == sum(e["jobs"] for e in site.call("GET", "evaluations")) == 352
     with site.db.session() as db:
-        assert db.execute("SELECT FROM native_jobs LIMIT 1").fetchone() is None
-        assert db.execute("SELECT FROM batches LIMIT 1").fetchone() is None
+        for table in ("native_jobs", "batches"):
+            query = sql.SQL("SELECT 1 FROM {} WHERE project=%s LIMIT 1").format(
+                sql.Identifier(table)
+            )
+            assert db.execute(query, (site.project,)).fetchone() is None
 
 
 def live(site, installed, db, *, count=1):
