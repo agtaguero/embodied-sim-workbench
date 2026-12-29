@@ -16,11 +16,11 @@ from psycopg import sql
 
 from apps.api import create_app
 from apps.orchestrator.trial import bind
-from contracts.api import External, Manifest, Upload
+from contracts.api import External, Manifest, Run, Upload
 from contracts.artifacts import Member
 from contracts.execution import Binding
 from tools.delivery.records import Records
-from tools.recovery import backup, sources
+from tools.recovery import acceptance, backup, sources
 from tools.recovery.media import Vault
 from tools.recovery.reconcile import reconcile
 from tools.recovery.restore import Recovery
@@ -29,7 +29,7 @@ from workbench.execution import queue
 from workbench.execution.retention import collect
 from workbench.resources.protection import summary
 from workbench.resources.versions import Registry
-from workbench.storage.capacity import Capacity, Full, identity
+from workbench.storage.capacity import Capacity, Full, identity, save
 from workbench.storage.content import Entry, Mismatch
 from workbench.storage.database import Database
 from workbench.storage.objects import Objects, object_key
@@ -260,6 +260,9 @@ def test_two_disk_daily_supplement(site, pair, monkeypatch):
         survivor = {"archive": {label: pair.target["archive"][label]}}
         result = backup.verify(survivor, "later", now, survivor=label)
         assert result["database"] == (label == "hdd") and not result["write_authority"]
+        modes = {v["version"]: v["mode"] for v in result["versions"]}
+        assert modes["unselected"] == "not-copied"
+        assert modes["post"] == ("full" if label == "nvme" else "original-required")
     pair.target["archive"] = {"hdd": pair.target["archive"]["hdd"]}
     pair.target["surviving"] = {"s3": pair.source["s3"]}
     recovery = pair.recover("base", anchor, monkeypatch, survivor="hdd")
@@ -452,6 +455,38 @@ def test_paused_run_restore_resume(site, pair, enabled, monkeypatch):
         target = Site(app, registry, "lab", site.tokens)
         assert target.call("PUT", "requests/one", enabled.default) == result
 
+    # Pure validation fixtures. No Pod or device claim is attested by this test.
+    run = Run.model_validate_json(json.dumps(result))
+    images = {
+        p.role: "example@" + "sha256:" + p.image_sha256 for p in run.request.config.participants
+    }
+    index = dict(
+        groups=[dict(type="image", image=ref) for ref in images.values()],
+        business=dict(batches=[], runs=[]),
+    )
+    jobs = [
+        dict(
+            attempt=r.batch.binding.attempt_id,
+            phase="succeeded",
+            released=True,
+            device=True,
+            job_uid=str(i),
+            pod_uid=r.batch.binding.pod_uid,
+            images=images,
+            claim="fixture",
+            events={"benchmark": ["first-action", "episode"], "policy": ["forward"]},
+        )
+        for i, r in enumerate(run.results)
+    ]
+    acceptance.validate_run(index, run, "lab", jobs, True)
+    with pytest.raises(ValueError, match="execution and result"):
+        acceptance.validate_run(index, run, "lab", jobs[:-1], True)
+    with pytest.raises(ValueError, match="device"):
+        acceptance.validate_run(index, run, "lab", [dict(j, claim=None) for j in jobs], True)
+    index["business"]["runs"].append(dict(project="lab", id=run.run_id))
+    with pytest.raises(ValueError, match="no new"):
+        acceptance.validate_run(index, run, "lab", jobs, True)
+
 
 def test_trajectory_delivery_scope(site, pair, library, enabled, monkeypatch):
     pair.configure(site, enabled)
@@ -544,14 +579,46 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
     layout = pair.nvme / "candidate"
     shutil.copytree("/oci/uv", layout)
     pair.source["images"] = {uv: str(layout)}
-    old = pair.capture("old")
+    records = Records(pair.source["records"])
+    file = dict(root=str(repo), manifest=dict(members=[Member.measure(repo, "input").model_dump()]))
+    pair.source["files"] = {
+        key: file for key in ("installation", "cluster", "volumes", "network", "certificates")
+    }
+
+    def release(ref):
+        path = Path(pair.source["images"][ref])
+        body = json.loads((path / "blobs/sha256" / ref.split(":")[1]).read_bytes())
+        config = body["config"]["digest"]
+        build = records.record("BuildResult", dict(target="control", image=ref, config=config))
+        builds = {"control": build}
+        images = {"control": ref}
+        proof = records.record("Qualification", dict(builds=builds, images=images))
+        service = dict(
+            account="app",
+            secret="cert",
+            command=["run"],
+            revision="alpha",
+            volumes=[dict(name="inputs", hostPath=dict(type="Directory", path="/sample"))],
+            mounts=[dict(name="inputs", mountPath="/config", readOnly=True)],
+        )
+        values = dict(qualification=proof, images=images, services=dict(api=service))
+        current = records.record("Release", dict(values=values, builds=builds))
+        save(
+            records.pointer,
+            dict(active=current, pending=None, rollback=None, tools=dict(current=ref)),
+        )
+        return values, config
+
+    values, config = release(uv)
+    old = pair.capture("old", "site")
     blob = max((layout / "blobs" / "sha256").iterdir(), key=lambda p: p.stat().st_size)
     blob.unlink()
     with pytest.raises(ValueError, match="missing OCI layer"):
         backup.snapshot(pair.source, "failed", "data")
     backup.abandon(pair.source, "failed")
-    pair.source["images"] = {node: "/oci/node"}
-    expected = pair.capture("new")
+    pair.source["images"][node] = "/oci/node"
+    release(node)
+    expected = pair.capture("new", "site")
     for key, anchor, role in (("old", old, uv), ("new", expected, node)):
         snapshot = Vault(pair.source).index(key, anchor)
         assert [g["image"] for g in snapshot["groups"] if g["type"] == "image"] == [role]
@@ -561,6 +628,55 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
         ["git", "-C", restored, "rev-parse", "v1"], capture_output=True, check=True
     ).stdout == git("rev-parse", "HEAD")
     target.exercise()
+
+    root = folder(pair.nvme / "evidence")
+    service = values["services"]["api"]
+    service["volumes"][0]["hostPath"]["path"] = "/restored"
+    values["images"]["control"] = image = uv.replace("offline/", "isolated/")
+    pod = dict(
+        metadata=dict(
+            namespace="target",
+            uid="observed",
+            labels=dict(app="site-api"),
+            annotations={"workbench/config": service["revision"]},
+        ),
+        spec=dict(
+            automountServiceAccountToken=False,
+            serviceAccountName="app",
+            volumes=service["volumes"],
+            containers=[
+                dict(
+                    name="api",
+                    command=["run"],
+                    image=image,
+                    volumeMounts=service["mounts"],
+                    envFrom=[dict(secretRef=dict(name=service["secret"]))],
+                )
+            ],
+        ),
+        status=dict(
+            phase="Running", containerStatuses=[dict(name="api", ready=True, imageID=config)]
+        ),
+    )
+    acceptance.observe(root, "active", values, dict(items=[pod]))
+    retrieved = json.loads((root / "active.json").read_bytes())
+    index = Vault(pair.source).index("old", old)
+    assert acceptance.release(index, "active", retrieved, None) == {"api": "observed"}
+    acceptance.observe(root, "restarted", values, dict(items=[pod]))
+    with pytest.raises(ValueError, match="independent API"):
+        acceptance.evaluate(index, root, "lab", None)
+    retrieved["pods"][0]["image_id"] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="image ID"):
+        acceptance.release(index, "active", retrieved, None)
+    service["mounts"][0]["readOnly"] = False
+    acceptance.observe(root, "rollback", values, dict(items=[pod]))
+    drift = json.loads((root / "rollback.json").read_bytes())
+    with pytest.raises(ValueError, match="runtime or component"):
+        acceptance.release(index, "active", dict(drift, slot="active"), None)
+    (root / "witness.json").write_bytes(b'{"verified":true}')
+    monkeypatch.setenv("PG_DSN", pair.db.dsn)
+    with pytest.raises(ValueError, match="unapproved"):
+        acceptance.accept(pair.source, "old", old, root, "f" * 64, "alice")
 
 
 def test_storage_incident_pending_and_committed(pair, site, monkeypatch):
