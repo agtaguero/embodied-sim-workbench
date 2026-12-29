@@ -170,7 +170,9 @@ python -m workbench.benchmarks.schedule --profile /verified.json \
 
 后三种仿真材料只读挂到 `/materials`。RoboTwin 和 RoboCasa365 复用[生成环境](#生成角色的离线复验)。
 
-RoboDojo 按[接入前检查](architecture.md#robodojo-接入前检查)单独核验 Isaac Sim 5.1、扩展、[依赖锁](../deploy/images/robodojo.lock)和[源码包](../deploy/images/robodojo-sources.sha256)。用[准备脚本](../deploy/images/robodojo_sources.py)在构建工作区执行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。将生成的树放入仿真运行环境的 `/app/robodojo`，核对其中 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 可单独核对布局。仅在已确认许可的环境中由站点提供 `OMNI_KIT_ACCEPT_EULA=yes`，缺少许可或离线扩展时停用该入口。
+RoboDojo 按[接入前检查](architecture.md#robodojo-接入前检查)单独核验 Isaac Sim 5.1、扩展、[依赖锁](../deploy/images/robodojo.lock)和[源码包](../deploy/images/robodojo-sources.sha256)。用[准备脚本](../deploy/images/robodojo_sources.py)在构建工作区执行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。将生成的树放入仿真运行环境的 `/app/robodojo`，核对其中 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 可单独核对布局。缺少许可或离线扩展时停用该入口。
+
+确认适用的 [Isaac Sim 许可](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/install_python.html) 后，由站点负责人在执行命名空间维护独立 ConfigMap `workbench-isaac-sim-5-1`，为 `OMNI_KIT_ACCEPT_EULA` 提供确认值。工作台不创建该配置，也不从提交请求或镜像推断许可。只有 RoboDojo 仿真容器引用该键。缺少映射时容器无法启动，值不为 `yes` 时[适配器](../workers/benchmarks/robodojo.py)拒绝启动引擎。恢复到新站点时须重新核对。
 
 可选 `production.json` 为非空数组，提供时替换**全部生产绑定**，省略时沿用已有生产配置。每个启用的基准最多一项，填 `directory`、`recipe`、`layout`、`instruction`、`environment` 和 `simulation`。每份副本仅放 `<benchmark>/`，按[原生示范与生成](#原生示范与生成)准备。其中 `environment` 的清单路径**带基准目录前缀**，仍排除生成的索引。
 

@@ -90,6 +90,25 @@ def specification(
             **({"WORK_INDEX": str(start)} if start is not None else {}),
             **env,
         }
+        variables = [dict(name=k, value=v) for k, v in values.items()]
+        variables.append(
+            dict(name="POD_UID", valueFrom={"fieldRef": {"fieldPath": "metadata.uid"}})
+        )
+        if role == "benchmark" and evaluation and evaluation.program.benchmark == "robodojo":
+            # Only the site's operator may supply this. No fallback in an image or job.
+            key = "OMNI_KIT_ACCEPT_EULA"
+            variables.append(
+                dict(
+                    name=key,
+                    valueFrom={
+                        "configMapKeyRef": {
+                            "name": "workbench-isaac-sim-5-1",
+                            "key": key,
+                            "optional": False,
+                        }
+                    },
+                )
+            )
         limits = {"cpu": str(cpu), "memory": f"{ram}Gi"}
         resources = {"requests": limits, "limits": limits}
         if not preparation and not data and role != "data":
@@ -103,8 +122,7 @@ def specification(
                 securityContext=security,
                 volumeMounts=base + mounts,
                 resources=resources,
-                env=[dict(name=k, value=v) for k, v in values.items()]
-                + [dict(name="POD_UID", valueFrom={"fieldRef": {"fieldPath": "metadata.uid"}})],
+                env=variables,
             )
         )
 
