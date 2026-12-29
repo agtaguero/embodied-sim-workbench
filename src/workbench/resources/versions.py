@@ -9,7 +9,6 @@ from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, instance, member
 from workbench.datasets import service as datasets
 from workbench.execution.runs import check_sidecar, check_submission, commit_batch
-from workbench.resources.protection import selection
 from workbench.storage.content import Catalog, Mismatch, locate
 from workbench.storage.database import Database
 from workbench.storage.objects import GRANT_SECONDS, Objects, object_key
@@ -256,11 +255,10 @@ class Registry:
                 upload_access(db, project, actor)
                 row = lookup(db, project, upload_id)
                 authorize_upload(db, project, actor, row)
-                protected, evidence_only = selection(db, batch, version)
                 db.execute(
-                    """UPDATE versions SET state='ready',registered_at=now(),
-                       protected=%s,evidence_only=%s WHERE project=%s AND id=%s""",
-                    (protected, evidence_only, project, upload_id),
+                    """UPDATE versions SET state='ready',registered_at=now()
+                       WHERE project=%s AND id=%s""",
+                    (project, upload_id),
                 )
                 if batch:
                     datasets.register(db, batch, labels, payload)
@@ -322,8 +320,7 @@ class Registry:
                 )
             else:
                 db.execute(
-                    """UPDATE versions SET protected=%s,evidence_only=false,
-                       protection_epoch=protection_epoch+1
+                    """UPDATE versions SET protected=%s,evidence_only=false
                        WHERE project=%s AND id=%s AND (protected<>%s OR evidence_only)""",
                     (protect, project, version_id, protect),
                 )
