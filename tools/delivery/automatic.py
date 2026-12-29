@@ -54,7 +54,7 @@ def head():
     return git("rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
 
 
-def require_head(revision, previous):
+def require_head(revision, previous=None):
     if not revision or not re.fullmatch("[0-9a-f]{40}", revision) or head() != revision:
         raise ValueError("trusted main has changed")
     if previous and previous != revision:
@@ -192,6 +192,7 @@ class Delivery:
         if (
             not permit
             or permit["paused"]
+            or permit.get("head") != self.job["source"]
             or permit["until"] <= time.time()
             or permit["active"] != state["active"]
             or permit["tool"] != state["tools"]["current"]
@@ -201,7 +202,8 @@ class Delivery:
             or permit["policy"] != digest(json.loads(self.path.read_bytes()))
         ):
             raise RuntimeError("automatic delivery is not authorized for this site baseline")
-        require_head(self.job["source"], permit["head"])
+        # Ancestry is checked when issuing a permit. Never run a newer build recipe on it.
+        require_head(self.job["source"])
         if state.get("delivery") and state["delivery"]["operation"] != self.job["operation"]:
             raise RuntimeError("unexpected operation")
 
@@ -377,9 +379,7 @@ class Delivery:
             if status == "withdrawn":
                 state["automation"]["paused"] = True
             elif not state["automation"]["paused"]:
-                state["automation"].update(
-                    head=job["source"], completed=job["source"], active=state["active"]
-                )
+                state["automation"].update(completed=job["source"], active=state["active"])
             job.update(phase="cleanup", status=status)
             save(self.store.pointer, state)
             self.ledger.release(job["operation"], confirmed=True)
