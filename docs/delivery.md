@@ -122,6 +122,15 @@ python tests/e2e/robocasa_replay.py replay "$OUTPUT/demo-0.hdf5" "$NATIVE_RESULT
 
 最后一行在生成后执行，传入封存的 `success` 或 `native_failure`。回放逐步恢复动作前的状态，检查每步后的成功条件，末步另执行一次动作。当前版本的 [robosuite 步进](https://github.com/ARISE-Initiative/robosuite/blob/5ce6643f3092639d08f7b0f90ed1c6a84f50552c/robosuite/environments/base.py#L494-L504)在末次积分后保留积分前的位姿缓存。复核生成观测时直接比较夹爪关节值，首帧后只在临时仿真状态中按 Euler 步长回推一次位姿再比对，分量绝对容差为 `1e-5`。成功判定使用原始状态，转换使用文件原始观测。该检查不证明整段动作自由重放无漂移。划分、状态、索引或判定不符时保留证据并停止准入。
 
+### 数据集质检与交付
+
+在[后台调度](#单节点后台调度)的隔离项目运行。按[数据库迁移](#数据库迁移)先升级控制面结构。默认模板的 `data` 镜像需用已锁定的 `readback` 环境构建，能从 `/opt/lerobot` 加载依赖。仅能准备材料或统计字节的旧镜像不能承担该任务。用[离线构建](../tools/delivery/build.py)核对实际角色输入。无需重新下载权重或启动仿真。
+
+1. 复核[卷身份](architecture.md#工作站存储布局)及[各卷峰值](#容量与保留)。每个作业申请 2 核、8 GiB 内存，不申请 GPU。配置 `peaks.cpu.output` 作为固定预留，调度器另加[工作区估值](../contracts/api/datasets.py)，覆盖本地下载及交付时同时存在的编码临时帧、重写文件与 ZIP。对象存储的暂存、发布副本和下载缓冲另行核算。容量不足时缩小选择或等待释放。
+2. 在“数据集”检索留存回合并提交质检。任务完成后在报告筛选，按勾选顺序组合。导出前复查原生判定、划分和动作单位。对旧库先将相关同源记录纳入检查，跨报告还须核查项目登记。命中冲突时回查来源，禁止仅靠改标识重新交付。操作和重试见[数据集请求](../contracts/README.md#数据集请求)。
+3. 下载后按[质检与交付包](../contracts/trajectory/README.md#质检与交付包)在独立目录验证。按模型配置复查训练输入，特别是动作窗口与末步填充。只有通过相应验证的组合才可用于该读取路径。需保留时单独登记保护，恢复能力以[保护范围](recovery.md#适用范围)为准。
+4. 回退前停止接收新任务，核对排队、运行和未决发布，清空或保留给兼容执行器处理。不要把数据集作业交给只识别文件检查的旧调度器。保留新增表，旧应用只使用原有接口，不用旧迁移器覆盖新结构。
+
 ### 评测计时与排程
 
 在仓库根运行 `deploy/images/check.sh dev python -m workbench.benchmarks.schedule`，输出 `evaluation-plan/1` JSON。`required` 按[评测排程](architecture.md#评测排程)列必跑项，`openpi_example` 单列。`pending` 说明每组开跑前还需核验的条件。命令离线只读，不派发任务。`official_hours` 中的空值表示缺测。
