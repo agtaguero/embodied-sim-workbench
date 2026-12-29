@@ -104,8 +104,20 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         )
     with pytest.raises(ValueError):
         candidate.profile(plans[0].model_copy(update={"sources": (site.recipe,)}))
-    job = specification(candidate, "run", "attempt", False, start=0, evaluation=profiles[0])
+    vectorized = plans[0].config.evaluation.vectorized
+    job = specification(
+        candidate, "run", "attempt", False, start=0, evaluation=profiles[0], vectorized=vectorized
+    )
     pod = job["spec"]["template"]["spec"]
+    requested = sum(
+        int(c["resources"]["requests"]["memory"].removesuffix("Gi")) for c in pod["containers"]
+    )
+    assert requested == (80 if vectorized else 64)
+    assert plans[0].requirements.memory_bytes == requested * 1024**3
+    with pytest.raises(ValueError):
+        specification(
+            candidate, "run", "attempt", False, start=1, evaluation=profiles[0], vectorized=True
+        )
     assert len(pod["containers"]) == 2 and pod["resourceClaims"][0]["name"] == "gpu"
     for c in pod["containers"]:
         assert c["command"][-1].endswith(".evaluate") and c["resources"]["claims"] == [

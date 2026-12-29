@@ -344,3 +344,20 @@ def test_projected_token_is_read_again_after_rotation(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError):
         session.request("/boundary")
     assert values == ["Bearer initial", "Bearer replacement"]
+
+
+def test_long_jobs_reset_the_deadline_only_at_committed_boundaries():
+    clock = Startup(False, 90)
+    assert not clock.stalled(1000, "pending")
+    assert clock.observe(1001, True, True, True) == "running"
+    assert not clock.stalled(1001, "episode-0")
+    assert not clock.stalled(1511, "episode-1")
+    assert not clock.stalled(2091, "episode-2")
+    assert not clock.stalled(2691, "episode-2")
+    assert clock.stalled(2692, "episode-2")
+    assert clock.ready == 1001
+    assert not clock.stalled(2692, None)
+    assert clock.stalled(3293, None)
+    cpu = Startup(True, 90)
+    assert cpu.observe(500, True, False, True) == "running"
+    assert cpu.stalled(1101, None)

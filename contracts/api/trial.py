@@ -163,6 +163,11 @@ class Profile(Contract):
             raise ValueError("missing evaluation protocol or role")
         return self
 
+    def simulator_gib(self, vectorized):
+        if vectorized and self.program.benchmark != "libero":
+            raise ValueError("only LIBERO supports a vectorized run")
+        return 48 if vectorized else 32
+
     def request(self, choice: Choice) -> CreateRun:
         scenario = next((s for s in self.program.scenarios if choice.accepts(s)), None)
         if scenario is None:
@@ -202,7 +207,11 @@ class Profile(Contract):
         )
         return CreateRun(
             config=config,
-            requirements=Requirements(cpu_millis=14000, memory_bytes=64 * 1024**3, gpus=1),
+            requirements=Requirements(
+                cpu_millis=14000,
+                memory_bytes=(32 + self.simulator_gib(config.evaluation.vectorized)) * 1024**3,
+                gpus=1,
+            ),
         )
 
 

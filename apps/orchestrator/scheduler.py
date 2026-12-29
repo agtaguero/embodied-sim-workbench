@@ -122,6 +122,7 @@ class Scheduler:
                 start=start,
                 production=production,
                 evaluation=profile,
+                vectorized=bool(profile and request.config.evaluation.vectorized),
             )
             job = cluster.Job(self.kube, body)
             info = {
