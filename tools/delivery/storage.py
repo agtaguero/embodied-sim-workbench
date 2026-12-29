@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -30,6 +31,27 @@ class Resolution(Contract):
     manifest: Sha256
     state: Literal["pending", "discarding", "deleting"]
     review: Sha256
+
+    def resumes(self, log, checkpoint):
+        """Only a fresh review of the same interrupted, approved abort can retire its ID."""
+        if self.state != "discarding" or not checkpoint:
+            return False
+        for approval, entry in log.items():
+            if (
+                entry.get("aborting") != checkpoint
+                or "outcome" in entry
+                or not entry.get("evidence")
+            ):
+                continue
+            prior = Resolution.model_validate(entry["request"])
+            if (
+                approval == prior.digest()
+                and prior.state in ("pending", "discarding")
+                and prior.review != self.review
+                and prior.model_copy(update={"review": self.review, "state": self.state}) == self
+            ):
+                return True
+        return False
 
 
 def require(report, *conditions):
@@ -200,6 +222,8 @@ class Maintenance:
 
     def resolve(self, db, audit, decision):
         """Only an explicitly abandoned upload or already started collection can finish."""
+        from tools.recovery.inspection import checkpoint
+
         if self.job["phase"] != "draining" or not audit or not decision:
             raise Conflict("expected a reviewed interruption during drain")
         if (
@@ -235,6 +259,8 @@ class Maintenance:
         self.job["sample"] = sample(db, self.cfg["sample"], self.reader)
         live = review(db, self.reader)
         prior = json.loads(payload)
+        log = self.job.setdefault("resolutions", {})
+        pending = {item["key"]: item for item in live["pending"]}
         if (
             {k: v for k, v in live.items() if k != "checked_at"}
             != {k: v for k, v in prior.items() if k != "checked_at"}
@@ -251,17 +277,42 @@ class Maintenance:
                 )
             )
             or any(item["reason"] != "deletion-in-progress" for item in live["invalid"])
-            or any(item["state"] == "upload-unknown" for item in live["pending"])
+            or any(
+                item["state"] == "upload-unknown" and not request.resumes(log, item["checkpoint"])
+                for item in pending.values()
+            )
         ):
             raise Conflict("unresolved or changed storage review")
         with db.transaction():
             if self.assert_owner(db) != "draining":
                 raise Conflict("changed maintenance state")
         entry = dict(request=request.model_dump(mode="json"), evidence=digest(report))
-        self.job.setdefault("resolutions", {})[approval] = entry
+        log[approval] = entry
         self.step("draining")
+
+        def before_clear(connection, key, uploads):
+            # Called only after the owner, retention and grace checks, under the version lock.
+            item = pending.get(key, {})
+            if "checkpoint" in item:
+                row = connection.execute(
+                    "SELECT upload_id FROM transfers WHERE object_key=%s", (key,)
+                ).fetchone()
+                if (
+                    not row
+                    or checkpoint(connection, key, row["upload_id"])[0] != item["checkpoint"]
+                ):
+                    raise Conflict("changed multipart checkpoint")
+                if item["state"] == "incomplete-multipart":
+                    if uploads != [row["upload_id"]]:
+                        raise Conflict("changed multipart upload")
+                    entry["aborting"] = item["checkpoint"]
+                    self.step("draining")
+                    return
+            if uploads:
+                raise Conflict("unreviewed multipart upload")
+
         result = retention.collect(
-            Registry(self.database, {}, self.reader),
+            Registry(self.database, {}, replace(self.reader, before_clear=before_clear)),
             request.project,
             User(request.owner),
             request.version.version_id,
