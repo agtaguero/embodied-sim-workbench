@@ -1,14 +1,15 @@
 import {createContext, useContext, useEffect, useState, type ReactNode} from 'react'
 import {read, type Version} from './run.ts'
-import {backupAge, receipt, states, type Report, type Receipt} from './protection.ts'
+import {backupAge, counts, receipt, states, type Report, type Receipt} from './protection.ts'
 
-type State = {report?: Report; failed: boolean; refresh: () => void}
+type Summary = Report & {totals: ReturnType<typeof counts>}
+type State = {report?: Summary; failed: boolean; refresh: () => void}
 const Context = createContext<State>({failed:false, refresh:()=>{}})
 export const useProtection = () => useContext(Context)
 
 export function ProtectionProvider({children, active}: {children:ReactNode; active:boolean}) {
   const [revision, setRevision] = useState(0)
-  const [report, setReport] = useState<Report>()
+  const [report, setReport] = useState<Summary>()
   const [failed, fail] = useState(false)
   function refresh() {
     setReport(undefined)
@@ -23,7 +24,7 @@ export function ProtectionProvider({children, active}: {children:ReactNode; acti
     async function fetchReport() {
       try {
         const data = await read<Report>('/api/protection', {signal})
-        if (!signal.aborted) {setReport(data); fail(false)}
+        if (!signal.aborted) {setReport({...data, totals:counts(data)}); fail(false)}
       } catch {
         if (!signal.aborted) {setReport(undefined); fail(true)}
       }
@@ -62,7 +63,7 @@ export function Protection() {
   return <div className="library safeguards">
     <div className="overline">保护与恢复</div>
     <h1>跨盘保护</h1>
-    <p className="instruction">按版本核对最近一次读回记录。日常副本只覆盖所列内容。</p>
+    <p className="instruction">日常副本按版本读回核对。整站能否恢复，请查看最近已验恢复点。</p>
     <div className="controls"><button onClick={refresh}>刷新记录</button></div>
     {failed ? <p role="alert">无法读取保护记录，暂时不能确认副本和恢复点。</p> :
       !report ? <p role="status">读取中…</p> : <>
@@ -76,14 +77,16 @@ export function Protection() {
       </div>
       {report.issue && <p role="alert">{report.issue}</p>}
       <section><h2>项目版本 <small>{rows?.length} / {report.versions.length}</small></h2>
+        <div className="coverage" role="group" aria-label="按保护状态筛选">
+          {(Object.keys(states) as (keyof typeof states)[]).map(key=>
+            <button key={key} data-state={key} aria-pressed={filter===key}
+              onClick={()=>setFilter(filter===key ? '' : key)}>
+              {states[key]}<b>{report.totals[key]}</b>
+            </button>)}
+        </div>
         <div className="filters">
           <input type="search" aria-label="检索版本或摘要" placeholder="检索版本或 SHA-256" value={query} onChange={e=>search(e.target.value)}/>
-          <select aria-label="筛选保护状态" value={filter} onChange={e=>setFilter(e.target.value)}>
-            <option value="">全部状态</option>
-            {Object.entries(states).map(([key,title])=><option key={key} value={key}>
-              {title}（{report.versions.filter(r=>r.state===key).length}）
-            </option>)}
-          </select>
+          {(query || filter) && <button className="mode" onClick={()=>{setFilter('');search('')}}>清除筛选</button>}
         </div>
         {!rows?.length && <p className="note">没有匹配的版本。</p>}
         {rows?.map(row=><div key={row.version_id} className="receipt-row">
