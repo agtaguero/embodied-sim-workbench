@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
-import {control, read, type Frame, type Run} from './run.ts'
+import {control, read, releaseAxis, type Frame, type Run} from './run.ts'
 
 type Option = {
   id: string; name: string; operation: string; reason: string|null; digest: string|null
@@ -139,12 +139,13 @@ export function Recorder({runId,yielding}: {runId: string; yielding: boolean}) {
         <p className="note">按住调整末端位置或角度，松开停止移动。失联后最多等待 5 秒。</p>
         <div className="axes">{axes.flatMap((name,index)=>[-1,1].map(sign=>{
           const id=(index+1)*sign
+          const release=()=>{axis.current=releaseAxis(axis.current,id)}
           return <button key={id} disabled={!record} onPointerDown={e=>{
             e.currentTarget.setPointerCapture(e.pointerId)
             axis.current=id
-          }} onLostPointerCapture={()=>{if(axis.current===id) axis.current=0}}
+          }} onLostPointerCapture={release}
             onKeyDown={e=>{if(e.key===' ') axis.current=id}}
-            onKeyUp={()=>{axis.current=0}} onBlur={()=>{axis.current=0}}>{name} {sign>0 ? '+' : '−'}</button>
+            onKeyUp={e=>{if(e.key===' ') release()}} onBlur={release}>{name} {sign>0 ? '+' : '−'}</button>
         }))}</div>
         <div className="controls">
           {[-1,1].map(value=><button className="mode" key={value} disabled={!record} aria-pressed={value===grip}

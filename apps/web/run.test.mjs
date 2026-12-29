@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {memberUrl, outcome, resultFiles, submission} from './run.ts'
+import {control, releaseAxis, memberUrl, outcome, resultFiles, submission} from './run.ts'
 
 test('submission retries keep both the key and the original selection', () => {
   const pending = submission(true)
@@ -8,6 +8,18 @@ test('submission retries keep both the key and the original selection', () => {
   const next = submission(false)
   assert.equal(next.keep, false)
   assert.notEqual(next.key, pending.key)
+})
+
+test('late blur and capture loss leave the newly pressed control axis active',()=>{
+  let axis=1
+  const step=()=>control({sequence:4,attempt:'active'},'step',axis,-1).action
+  assert.deepEqual(step(),[0.35,0,0,0,0,0,-1])
+  axis=-2
+  axis=releaseAxis(axis,1)
+  axis=releaseAxis(axis,1)
+  assert.deepEqual(step(),[0,-0.35,0,0,0,0,-1])
+  axis=releaseAxis(axis,-2)
+  assert.deepEqual(step(),[0,0,0,0,0,0,-1])
 })
 
 test('use inventory order and the selected immutable version', () => {
@@ -77,7 +89,7 @@ test('pending work and maintenance do not hide explicit pause or cancellation', 
   assert.equal(phase('cancelled', {...info,paused:true}), '已取消')
 })
 
-import {control, taskName} from './run.ts'
+import {taskName} from './run.ts'
 
 test('one input is tied to the current attempt and next sequence', () => {
   const cursor = {attempt:'latest', sequence:10}

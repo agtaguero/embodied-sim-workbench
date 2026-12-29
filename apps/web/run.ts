@@ -123,6 +123,11 @@ export type Frame = {
   jpeg: string; phase: 'preview'|'recording'|'sealed'
 }
 
+// A new button receives pointerdown before the old button loses focus.
+export function releaseAxis(active:number, released:number) {
+  return active===released ? 0 : active
+}
+
 export function control(frame: Frame, kind: 'start'|'step'|'finish', axis: number, grip: number) {
   const action = Array.from({length: 6}, (_, i) => Math.abs(axis)===i+1 ? Math.sign(axis)*0.35 : 0)
   return {attempt: frame.attempt, sequence: frame.sequence+1, expires_ms: Date.now()+700, kind,
