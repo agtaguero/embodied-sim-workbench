@@ -1,11 +1,13 @@
 """Rebuild into an isolated target. No command here transfers production write authority."""
 
 import json
+import os
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from contracts.api import CreateRun
 from contracts.api.trial import Trial
 from tools.delivery.records import Records
 from tools.recovery import dependencies, postgres, sources
@@ -23,6 +25,7 @@ def trial(config, index):
             raise ValueError("unknown target template")
         return None
     old = Trial.model_validate_json(encode(source))
+    sources.check_profiles(old, index["business"])
     if not target:
         return old
 
@@ -48,6 +51,24 @@ def compatible(old, target):
     return target
 
 
+def relocated(pinned, target):
+    """Retain the exact prior installation when an active template added profiles."""
+    production = {p.recipe.benchmark: p for p in target.production}
+    profiles = {(p.protocol.sha256, p.policy.weights.sha256): p for p in target.evaluations}
+    try:
+        subset = target.model_copy(
+            update={
+                "production": tuple(production[p.recipe.benchmark] for p in pinned.production),
+                "evaluations": tuple(
+                    profiles[p.protocol.sha256, p.policy.weights.sha256] for p in pinned.evaluations
+                ),
+            }
+        )
+    except KeyError as exc:
+        raise ValueError("missing older pending installation") from exc
+    return compatible(pinned, subset)
+
+
 def check_site(config, index, output):
     if (
         config.get("isolated") is not True
@@ -68,11 +89,19 @@ def check_site(config, index, output):
     s3 = paths[config.get("object_volume", "hdd")]["identity"][0]
     remaining[db] -= index["database"]["bytes"]
     remaining[local] -= len(encode(index)) + 2 * index.get("git", {}).get("dump", {}).get("size", 0)
+    # Unpacked scene directories can contain hundreds of thousands of small
+    # files. Count whole filesystem blocks and check inodes before rebuilding.
+    filesystem = os.statvfs(output)
+    block = filesystem.f_frsize
+    local_files = 0
     for group, _, member in files(index):
         if group["type"] == "object":
             remaining[s3] -= member.size
         else:
-            remaining[local] -= member.size
+            local_files += 1
+            remaining[local] -= member.size + (-member.size % block)
+    if filesystem.f_files and local_files > filesystem.f_favail and not any(output.iterdir()):
+        raise Full("insufficient restoration inodes")
     if min(remaining.values()) < 0:
         raise Full("insufficient declared restoration peak")
 
@@ -214,6 +243,19 @@ class Recovery:
                 atomic(path, lambda out, m=item, s=stream: verify(s, m, out))
             read(path, item)
         compare_buckets(self.store, expected)
+        if self.index["scope"] != "daily":
+            templates = postgres.pending_trials(db)
+            if self.trial:
+                templates.append(self.trial)
+            inputs = sources.installation_inputs(output / "original", templates)
+            for group in self.index["groups"]:
+                if group["type"] == "inputs":
+                    for raw in group["members"]:
+                        member = inputs.pop(raw["path"], None)
+                        if not member or member.model_dump() != raw:
+                            raise ValueError("restored inputs differ from installation")
+            if inputs:
+                raise ValueError("incomplete restored installation")
         settings = {
             "catalog.json": BoundCatalog(
                 format="workbench-catalog/1",
@@ -355,17 +397,20 @@ class Recovery:
         ).rowcount:
             raise ValueError("active binding changed")
         for row in db.execute(
-            """SELECT d.run_id,d.site FROM dispatch d JOIN runs r
-            ON (d.project,d.run_id)=(r.project,r.id) WHERE d.project=%s AND r.state='preparing'""",
+            """SELECT d.site, array_agg(d.run_id) AS jobs,
+             array_agg(r.request) FILTER (WHERE d.gpu) AS tasks FROM dispatch d JOIN runs r
+             ON (d.project,d.run_id)=(r.project,r.id) WHERE d.project=%s AND r.state='preparing'
+             GROUP BY d.site""",
             (project,),
         ):
             pinned = Trial.model_validate_json(row["site"])
-            if pinned != previous and self.trial != previous:
-                raise ValueError("provide a compatible mapping for older pending jobs")
-            if pinned == previous:
+            target = pinned if self.trial == previous else relocated(pinned, self.trial)
+            for request in row["tasks"] or ():
+                target.retained(CreateRun.model_validate_json(request))
+            if pinned != target:
                 db.execute(
-                    "UPDATE dispatch SET site=%s WHERE project=%s AND run_id=%s",
-                    (self.trial.model_dump_json(), project, row["run_id"]),
+                    "UPDATE dispatch SET site=%s WHERE project=%s AND run_id=ANY(%s)",
+                    (target.model_dump_json(), project, row["jobs"]),
                 )
         # Prepared replicas are excluded from the recovery point. Recheck on this node;
         # preserve the user's pause, cursor, results, attempts and immutable run request.
