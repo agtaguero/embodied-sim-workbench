@@ -115,6 +115,15 @@ python -m tools.recovery verify --config /site/media.json --point "$point" --sha
 
 使用 `python -m tools.recovery inspect --config /site/source.json` 导出审计记录。只有业务关闭、授权已退、前后边界一致且无错误、未决、未知对象及残余分段时才报告一致。该命令不补登、不自动开放。旧发布器遗留已消耗的分段记录时，在进入维护前可对已登记的单一版本使用 `settle --project "$project" --version "$version" --sha256 "$version_digest"`，沿用源配置。只有正式内容和上传 ID 状态均核实后才清理对应数据库检查点。未决合并或日志异常仍按上述步骤人工核清。
 
+### 排空中断后的逐项处理
+
+旧实例已停止且新实例需要处置遗留写入时，保持同一次[存储维护](delivery.md#对象存储维护)的 `draining`。先核对原卷和启动日志，确认所有执行实例已退出、授权和请求已停。保全差异与原始记录，再用上述 `inspect` 检查全部已提交引用。未知对象、未认领分段、内容差异或边界变化均须先调查。暂存桶和正式桶须分别检查分段，即使同名完整对象已存在。
+
+1. 对已过期且确认放弃的未登记上传，或已进入回收但未完成的单个版本，单独核对所有者授权。准备[处置决定](../tools/delivery/storage.py)的私有 JSON。填写 `site`、维护 ID `operation`、新实例 UID `instance`、项目 `project` 和项目所有者 `owner`，`version` 含业务 `version_id` 与 `sha256`。另填完整清单摘要 `manifest`、当前 `state` 和审计文件 SHA-256 `review`。`pending` 和 `discarding` 表示明确放弃上传，仍需满足预约、授权及宽限期限制。`deleting` 只允许完成已经开始的回收。不能从就绪或隐藏状态发起删除。
+2. 观测方独立核对操作、实例、决定、项目权限、引用和日志。核准后才在观测结果中返回 `approval`，值为这份 `Resolution` 的规范摘要。请求中的 `context.resolution` 供比对，禁止直接以收到的内容自证批准。为这次操作通过 `WB_STORAGE_RESOLVER` 提供专用凭据文件，结构同只读凭据。在盘点读取权限外，仅允许对批准的对象删除和中止遗留分段。保持业务身份隔离。
+3. 使用 `python -m tools.delivery.storage "$SITE" resolve --operation "$OP" --attended --audit "$AUDIT" --decision "$DECISION"`。工具复核站点、受保护样本、审计边界、所有者、引用和未决状态，记录决定后才执行。中断须重查对象和数据库的实际状态，重新审计，状态变化后另取对应授权。无法确认时停止并保留差异。
+4. 处理后撤销专用权限，再次检查。仍有未决项时逐项核实。全部核清后先执行 `close`，重新生成关闭状态的独立审计文件，再按异常恢复流程核对 `recover`。处置命令不登记原上传、不重开业务，也不替代恢复验收。
+
 ## 恢复顺序
 
 1. **隔离目标。** 取得目标站点独占锁，使用独立数据库、桶、卷、镜像仓库、命名空间和访问入口。关闭自动交付、任务派发及对外回调，核对恢复介质及权限，按[容量规则](delivery.md#容量与保留)预留目标空间。

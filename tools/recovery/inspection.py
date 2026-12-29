@@ -84,7 +84,7 @@ def comparison(db, store):
                         dict(key=key, reason="stale-transfer" if uploaded else "missing")
                     )
                 continue
-            if row["state"] != "pending":
+            if row["state"] not in ("pending", "discarding"):
                 invalid.append(dict(key=key, reason="deletion-in-progress"))
                 continue
             if found:
@@ -113,6 +113,12 @@ def comparison(db, store):
                 state = "upload-unknown"
             else:
                 state = "staged" if present else "reserved"
+            if (
+                present
+                and state != "incomplete-multipart"
+                and not staged(client, store, key, item, [])
+            ):
+                invalid.append(dict(key=key, reason="staging-digest"))
             pending.append(dict(key=key, state=state))
     return dict(
         committed=committed,

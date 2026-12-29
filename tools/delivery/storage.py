@@ -6,15 +6,30 @@ import os
 import re
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
+from contracts import Contract, Id, Sha256, Text, Version
 from contracts.api import Manifest
 from tools.delivery.records import Records
 from tools.delivery.release import run_check
-from workbench.access import Conflict
-from workbench.execution import gates
+from workbench.access import Conflict, User
+from workbench.execution import gates, retention
+from workbench.resources.versions import Registry
 from workbench.storage.capacity import digest, identity, load, save
 from workbench.storage.content import ObjectLocation
 from workbench.storage.objects import Objects, object_key
+
+
+class Resolution(Contract):
+    site: Id
+    operation: Id
+    instance: Text
+    owner: Text
+    project: Id
+    version: Version
+    manifest: Sha256
+    state: Literal["pending", "discarding", "deleting"]
+    review: Sha256
 
 
 def require(report, *conditions):
@@ -121,7 +136,7 @@ class Maintenance:
             db.execute("UPDATE recovery_state SET hold=%s", (self.hold,))
         self.step("draining")
 
-    def observe(self, action, audit):
+    def observe(self, action, audit, resolution=None):
         volume = self.cfg["volume"]
         if identity(volume["path"]) != volume["identity"]:
             raise Conflict("wrong storage volume")
@@ -132,6 +147,8 @@ class Maintenance:
             action=action,
             audit=audit,
         )
+        if resolution:
+            context["resolution"] = resolution.model_dump(mode="json")
         report = self.check(self.cfg["observe"], {}, target, context=context)
         require(report, "passed", "single_instance", "ready", "writable_volume")
         if (
@@ -181,10 +198,84 @@ class Maintenance:
         self.state["pending"] = None
         save(self.store.pointer, self.state)
 
-    def execute(self, action, operation, *, attended=False, audit=None):
+    def resolve(self, db, audit, decision):
+        """Only an explicitly abandoned upload or already started collection can finish."""
+        if self.job["phase"] != "draining" or not audit or not decision:
+            raise Conflict("expected a reviewed interruption during drain")
+        if (
+            audit.is_symlink()
+            or not audit.is_file()
+            or decision.is_symlink()
+            or not decision.is_file()
+        ):
+            raise Conflict("expected regular resolution and audit files")
+        request = Resolution.model_validate_json(decision.read_bytes())
+        payload = audit.read_bytes()
+        if (
+            request.site != self.site
+            or request.operation != self.job["operation"]
+            or request.instance == self.job["instance"]
+            or request.review != sha256(payload).hexdigest()
+        ):
+            raise Conflict("different service, operation or review")
+        report = self.observe("resolve", request.review, request)
+        approval = request.digest()
+        if report["instance"] != request.instance or report.get("approval") != approval:
+            raise Conflict("independent decision required for the exact version")
+        require(
+            report,
+            "old_stopped",
+            "requests_idle",
+            "bindings_valid",
+            "denial",
+            "logs_reconciled",
+            "authority_reconciled",
+            "references_reconciled",
+        )
+        self.job["sample"] = sample(db, self.cfg["sample"], self.reader)
+        live = review(db, self.reader)
+        prior = json.loads(payload)
+        if (
+            {k: v for k, v in live.items() if k != "checked_at"}
+            != {k: v for k, v in prior.items() if k != "checked_at"}
+            or live["gate"] != "draining"
+            or live["active"]
+            or any(
+                live[k]
+                for k in (
+                    "unregistered",
+                    "unknown_staging",
+                    "unknown_multipart",
+                    "staging_multipart",
+                    "unmatched_transfers",
+                )
+            )
+            or any(item["reason"] != "deletion-in-progress" for item in live["invalid"])
+            or any(item["state"] == "upload-unknown" for item in live["pending"])
+        ):
+            raise Conflict("unresolved or changed storage review")
+        with db.transaction():
+            if self.assert_owner(db) != "draining":
+                raise Conflict("changed maintenance state")
+        entry = dict(request=request.model_dump(mode="json"), evidence=digest(report))
+        self.job.setdefault("resolutions", {})[approval] = entry
+        self.step("draining")
+        result = retention.collect(
+            Registry(self.database, {}, self.reader),
+            request.project,
+            User(request.owner),
+            request.version.version_id,
+            discard=request.state != "deleting",
+            interrupted=request,
+        )
+        entry["outcome"] = result
+        self.step("draining")
+        return result
+
+    def execute(self, action, operation, *, attended=False, audit=None, decision=None):
         if not operation or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", operation):
             raise ValueError("expected a storage operation ID")
-        if action in ("handoff", "reopen", "recover") and attended is not True:
+        if action in ("handoff", "reopen", "recover", "resolve") and attended is not True:
             raise ValueError("attended review required")
         self.hold = "storage:" + operation
         self.receipt = self.store.root / ("storage-" + digest(operation) + ".json")
@@ -224,10 +315,17 @@ class Maintenance:
                         db.execute("UPDATE recovery_state SET hold=%s", (self.hold,))
                 elif action == "close" and phase in ("draining", "closed"):
                     gates.maintenance(db, "closed")
-                elif action == "defer" and phase in ("draining", "closed", "opening"):
+                elif (
+                    action == "resolve"
+                    and mode == "draining"
+                    or action == "defer"
+                    and phase in ("draining", "closed", "opening")
+                ):
                     pass
                 elif mode != "closed" and not (phase == "opening" and mode == "open"):
                     raise Conflict("close admission before storage maintenance")
+            if action == "resolve":
+                return self.resolve(db, audit, decision)
             if action in ("drain", "close"):
                 if (action, phase) not in (
                     ("drain", "enter"),
@@ -306,11 +404,13 @@ class Maintenance:
             return "open"
 
 
-def client(config):
+def client(config, *, resolving=False):
     import boto3
     from botocore.config import Config
 
-    key = json.loads(Path(os.environ["WB_STORAGE_READER"]).read_bytes())
+    key = json.loads(
+        Path(os.environ["WB_STORAGE_RESOLVER" if resolving else "WB_STORAGE_READER"]).read_bytes()
+    )
     reader = boto3.client(
         "s3",
         endpoint_url=config["endpoint"],
@@ -326,7 +426,7 @@ def client(config):
         ),
     )
     location = ObjectLocation.from_site(dict(config, final=config["bucket"]))
-    return Objects(None, reader, **location.model_dump())
+    return Objects(reader if resolving else None, reader, **location.model_dump())
 
 
 def main():
@@ -335,16 +435,29 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("site", type=Path)
     parser.add_argument(
-        "action", choices=("drain", "close", "defer", "handoff", "reopen", "recover")
+        "action", choices=("drain", "close", "defer", "handoff", "reopen", "recover", "resolve")
     )
     parser.add_argument("--operation", required=True)
     parser.add_argument("--attended", action="store_true")
     parser.add_argument("--audit", type=Path)
+    parser.add_argument("--decision", type=Path)
     args = parser.parse_args()
     config = json.loads(args.site.read_bytes())
-    reader = client(config["storage"]) if args.action in ("reopen", "recover") else None
+    if (args.action == "resolve") != bool(args.decision):
+        parser.error("only resolve requires --decision")
+    reader = (
+        client(config["storage"], resolving=args.action == "resolve")
+        if args.action in ("reopen", "recover", "resolve")
+        else None
+    )
     control = Maintenance(config, Database(os.environ["PG_DSN"]), reader)
-    result = control.execute(args.action, args.operation, attended=args.attended, audit=args.audit)
+    result = control.execute(
+        args.action,
+        args.operation,
+        attended=args.attended,
+        audit=args.audit,
+        decision=args.decision,
+    )
     print(json.dumps(dict(operation=args.operation, status=result)))
 
 

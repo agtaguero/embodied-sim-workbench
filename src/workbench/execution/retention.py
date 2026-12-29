@@ -7,18 +7,35 @@ from workbench.resources.versions import dependents, lookup, references
 from workbench.storage.objects import object_key
 
 
-def collect(registry, project, actor, version_id, *, discard=False):
+def collect(registry, project, actor, version_id, *, discard=False, interrupted=None):
     """Discard is a separate operator decision after ruling out recovery and active writers."""
     with registry.database.session(project, version_id) as db:
         # The exclusive snapshot fence waits for in-flight deletions, including
         # S3 cleanup outside the transaction. The durable pin survives a crash.
         db.execute("SELECT pg_advisory_lock_shared(581672)")
         with db.transaction():
-            member(db, project, actor, "manage")
+            member(db, project, actor, "manage", finishing=interrupted is not None)
             if not db.execute("SELECT 1 FROM recovery_state WHERE operation IS NULL").fetchone():
                 raise Conflict("collection suspended for recovery")
             row = lookup(db, project, version_id)
             state = row["state"]
+            # A drain allows only a previously reviewed, interrupted transfer.
+            if interrupted is not None and (
+                interrupted.project != project
+                or interrupted.version.version_id != version_id
+                or actor.subject != interrupted.owner
+                or state not in (("pending", "discarding") if discard else ("deleting",))
+                or state != interrupted.state
+                or row["sha256"] != interrupted.version.sha256
+                or row["external_entry"]
+                or Manifest.model_validate_json(row["manifest"]).digest() != interrupted.manifest
+                or not db.execute(
+                    """SELECT 1 FROM recovery_state CROSS JOIN admission
+                           WHERE mode='draining' AND hold=%s AND operation IS NULL FOR SHARE""",
+                    ("storage:" + interrupted.operation,),
+                ).fetchone()
+            ):
+                raise Conflict("different interrupted transfer or maintenance owner")
             if state in ("released", "discarded"):
                 return state
             if (
