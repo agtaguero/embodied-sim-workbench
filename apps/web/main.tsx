@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
-import {ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {attemptFailure, ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
 import {BatchProtection, Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import {Assets} from './assets.tsx'
@@ -207,8 +207,7 @@ function DetailPanel({run, info}: {run: Run; info: Detail}) {
     {run.state==='running' && run.request.config.action_source==='operator' && !info.failure && active &&
       <Recorder key={run.run_id} runId={run.run_id} yielding={!!(info.yielding || info.paused || info.window || info.mode!=='open')}/>}
     {run.request.sources.map(v => <p key={v.version_id}>输入版本 <code>{v.version_id}</code></p>)}
-    {info.failure && <p role="alert">{info.failure} · {info.uploads.length ?
-      '请先核对暂存和提交记录。' : '检查下方日志和运行环境，恢复后可从已提交位置重试。'}</p>}
+    {info.failure && <p role="alert">{attemptFailure(run.state,info)}</p>}
     {info.uploads.map(name => <p key={name}>待核对 <code>{name}</code></p>)}
     {['running','preparing'].includes(run.state) && <div className="controls">
       {info.failure ? <button disabled={busy || active || !!info.uploads.length} onClick={() => act('retry')}>重试</button> :

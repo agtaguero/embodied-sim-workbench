@@ -62,7 +62,7 @@ def listing(db, project, actor, before, limit):
         e.selection::jsonb->>'benchmark' AS benchmark,
         count(*) jobs,count(*) FILTER(WHERE r.state='completed') AS completed,
         count(*) FILTER(WHERE r.state='cancelled') AS cancelled,
-        count(*) FILTER(WHERE d.failure IS NOT NULL) AS failed
+        count(*) FILTER(WHERE r.state IN ('preparing','running') AND d.failure IS NOT NULL) AS failed
         FROM evaluation_sets e JOIN evaluation_runs j USING(project,request_key)
         JOIN runs r ON (r.project,r.id)=(j.project,j.run_id)
         JOIN dispatch d ON (d.project,d.run_id)=(j.project,j.run_id)
