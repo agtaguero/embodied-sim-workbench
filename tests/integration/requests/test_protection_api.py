@@ -31,7 +31,7 @@ def test_project_protection_receipts_and_permissions(site):
             "UPDATE protection_checks SET reason='missing object' WHERE project=%s", (site.project,)
         )
     latest = site.call("GET", "protection")["versions"][0]
-    assert latest["state"] == "incomplete" and latest["reason"] == "missing object"
+    assert latest["state"] == "incomplete" and latest["reason"] == "保护未完成，请核对运维记录"
     for enabled, state in (("false", "unprotected"), ("true", "pending")):
         site.call(
             "PUT", "versions/asset/protection?sha256=" + ref["sha256"] + "&enabled=" + enabled

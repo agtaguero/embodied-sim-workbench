@@ -2,6 +2,7 @@
 
 import os
 import ssl
+import time
 from hashlib import sha256 as checksum
 from pathlib import Path
 from typing import Literal
@@ -22,8 +23,18 @@ class Choice(Contract):
     interactive: bool = False
 
 
+def startup_template(client):
+    """The API and gateway can be installed together. Never replay a write."""
+    for delay in (0.5, 1, 2, 4, 8):
+        try:
+            return client.get("/trial").raise_for_status().json()
+        except httpx.ConnectError:
+            time.sleep(delay)
+    return client.get("/trial").raise_for_status().json()
+
+
 def gateway(client, origin, preview, dist, peer):
-    template = client.get("/trial").raise_for_status().json()
+    template = startup_template(client)
     project = template["project"]
     config = template["default"]["config"]
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
