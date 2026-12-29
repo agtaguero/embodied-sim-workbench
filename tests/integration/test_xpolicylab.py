@@ -12,9 +12,7 @@ from workers.policies.inputs import checkpoint, tokenizer
 from workers.policies.xpolicylab import checked_output, policy_input
 
 
-@pytest.mark.parametrize(
-    "module,seed", [(robodojo, 3), (robodojo, False), (robotwin, 1)]
-)
+@pytest.mark.parametrize("module,seed", [(robodojo, 3), (robodojo, False), (robotwin, 1)])
 def test_seed_must_select_a_released_checkpoint(module, seed):
     with pytest.raises(ValueError, match="seed"):
         module.load({"seed": seed})
@@ -33,9 +31,7 @@ def test_seed_must_select_a_released_checkpoint(module, seed):
         (robodojo, 2, "seed-2/59999", "arx_x5_sim", (480, 640, 3)),
     ],
 )
-def test_profile_selects_robot_specific_assets(
-    monkeypatch, module, seed, step, asset, shape
-):
+def test_profile_selects_robot_specific_assets(monkeypatch, module, seed, step, asset, shape):
     monkeypatch.setattr(module, "load_joint", lambda *args: args)
     case, _, path, _, asset_id, image_shape = module.load({"seed": seed})
     assert (case["seed"], path, asset_id, image_shape) == (seed, step, asset, shape)

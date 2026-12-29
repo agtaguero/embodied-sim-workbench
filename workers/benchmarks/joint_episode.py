@@ -35,11 +35,7 @@ def handle(stream, infer, image_shape):
         for camera in CAMERAS:
             obs[camera] = np.frombuffer(receive(stream), np.uint8).reshape(image_shape)
         chunk = infer(obs)
-        if (
-            chunk.shape != (50, 14)
-            or chunk.dtype.kind != "f"
-            or not np.isfinite(chunk).all()
-        ):
+        if chunk.shape != (50, 14) or chunk.dtype.kind != "f" or not np.isfinite(chunk).all():
             raise ValueError("invalid dual-arm joint actions")
         send(stream, chunk.astype("<f8", copy=False).tobytes())
 

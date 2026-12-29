@@ -37,9 +37,7 @@ def dojo_frames(root):
         for i in indices
     ]
     for camera in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
-        video = next(
-            (root / "videos").glob(f"*/observation.images.{camera}/episode_003012.mp4")
-        )
+        video = next((root / "videos").glob(f"*/observation.images.{camera}/episode_003012.mp4"))
         with av.open(str(video)) as decoder:
             for i, frame in enumerate(decoder.decode(video=0)):
                 if i in indices:
@@ -59,14 +57,10 @@ def twin_frames(path):
         )
     frames = []
     for i in (0, 38, 76):
-        obs = dict(
-            prompt=prompt, state=np.asarray(table["state"][i].as_py(), dtype=np.float32)
-        )
+        obs = dict(prompt=prompt, state=np.asarray(table["state"][i].as_py(), dtype=np.float32))
         for key in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
             with Image.open(io.BytesIO(table[key][i].as_py()["bytes"])) as image:
-                obs["cam_high" if key == "cam_head" else key] = np.asarray(
-                    image.convert("RGB")
-                )
+                obs["cam_high" if key == "cam_head" else key] = np.asarray(image.convert("RGB"))
         frames.append(obs)
     return frames
 
@@ -117,9 +111,7 @@ def reference(benchmark, seed):
             if k.startswith("cam_")
         }
         state = dict(zip(fields, np.split(obs["state"], [6, 7, 13]), strict=True))
-        policy.update_obs(
-            {"vision": vision, "state": state, "instruction": obs["prompt"]}
-        )
+        policy.update_obs({"vision": vision, "state": state, "instruction": obs["prompt"]})
         actions = policy.get_action(noise=noise)
         return np.stack([np.concatenate([a[k] for k in fields]) for a in actions])
 
@@ -148,9 +140,7 @@ def main():
         with np.load(args.archive, allow_pickle=False) as archive:
             outputs = dict(archive)
     for i, frame in enumerate(frames):
-        noise = np.random.default_rng(123 + i).standard_normal(
-            (50, 32), dtype=np.float32
-        )
+        noise = np.random.default_rng(123 + i).standard_normal((50, 32), dtype=np.float32)
         for repeat in range(3):
             result = infer(frame, noise=noise)
             assert result.shape == (50, 14) and np.isfinite(result).all()

@@ -50,9 +50,7 @@ def _observation(obs):
     values = np.concatenate(arrays)
     if not np.isfinite(values).all():
         raise ValueError("non-finite RoboTwin joint state")
-    images = {
-        k: obs["vision"]["cam_head" if k == "cam_high" else k]["color"] for k in CAMERAS
-    }
+    images = {k: obs["vision"]["cam_head" if k == "cam_high" else k]["color"] for k in CAMERAS}
     if any(x.dtype != np.uint8 or x.shape != IMAGE_SHAPE for x in images.values()):
         raise ValueError("invalid RoboTwin RGB frame")
     return dict(images, state=values, prompt=obs["instruction"])
@@ -249,11 +247,7 @@ def _simulate(case, infer, raw, directory, report):
         )
     )
     instruction = native.resolve_eval_instruction({}, args)
-    if (
-        instruction != INSTRUCTIONS[group]
-        or robot != "aloha-agilex"
-        or not args["eval_video_log"]
-    ):
+    if instruction != INSTRUCTIONS[group] or robot != "aloha-agilex" or not args["eval_video_log"]:
         raise ValueError("unexpected RoboTwin evaluation profile")
     args.update(eval_mode=True, eval_video_save_dir=str(directory))
     env = native.class_decorator(task)

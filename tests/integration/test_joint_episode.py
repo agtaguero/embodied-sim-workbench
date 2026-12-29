@@ -12,9 +12,7 @@ from workers.common.session import canonical, send
 
 @pytest.mark.parametrize("shape", [(240, 320, 3), (480, 640, 3)])
 def test_three_rgb_views_cross_the_private_channel(shape):
-    source = {
-        k: np.full(shape, i, dtype=np.uint8) for i, k in enumerate(channel.CAMERAS, 1)
-    }
+    source = {k: np.full(shape, i, dtype=np.uint8) for i, k in enumerate(channel.CAMERAS, 1)}
     source.update(state=np.arange(14, dtype=np.float32), prompt="Pick up the hammer.")
     expected = np.linspace(-1, 2, 700).reshape(50, 14)
 
