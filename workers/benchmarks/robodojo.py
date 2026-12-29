@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 
 from workers.benchmarks.joint_episode import CAMERAS, run_child, serve
-from workers.common.session import canonical, digest
+from workers.common.session import canonical, digest, event
 
 DIMENSIONS = {"arm_dim": [6, 6], "ee_dim": [1, 1]}
 SOURCE = "90cdf710580e4fa6585961dbec0fdb881050fd2b"
@@ -295,6 +295,8 @@ def _episode(env, case, episode, directory, expected):
             grippers.extend(_check_targets(env.robot_manager, action))
         before = perf_counter()
         episode.observe(env.sim._sim_step_counter, frame)
+        if len(episode.ticks) == 2:
+            event("first-action", index=index)
         stream(env_idx, frame)
         recording += perf_counter() - before
 

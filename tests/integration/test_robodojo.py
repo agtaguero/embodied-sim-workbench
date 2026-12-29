@@ -234,3 +234,55 @@ def test_tree_rejects_indirect_seed_unsupported_name_or_oversize_layout(tmp_path
     (seed / "other_0.json").write_bytes(b"0" * 65537)
     with pytest.raises(ValueError, match="oversize"):
         dojo.verify_layouts(tmp_path)
+
+
+@pytest.mark.parametrize("clock", [310, 311])
+def test_first_action_event_requires_a_verified_post_action_frame(
+    client, tmp_path, monkeypatch, clock
+):
+    layout = tmp_path / "scene.json"
+    case = dict(index=3, seed=0, task="align", group="fixture", max_steps=50)
+    monkeypatch.setattr(dojo, "_checked_layout", lambda *a, **kw: (layout, "fixture"))
+    events = []
+    monkeypatch.setattr(dojo, "event", lambda name, index: events.append((name, index)))
+    targets = []
+
+    def check(_, action):
+        targets.append(action.copy())
+        return [0, 0]
+
+    monkeypatch.setattr(dojo, "_check_targets", check)
+
+    def run():
+        env._stream_vision(0, frame())
+        client.call("get_action_batch", [0])
+        assert not events
+        for tick in (clock, clock + 10):
+            env.sim._sim_step_counter = tick
+            env._stream_vision(0, frame())
+        raise StopIteration
+
+    env = SimpleNamespace(
+        config_name="arx_x5",
+        task_name="align",
+        eval_seed=0,
+        eval_batch=True,
+        num_envs=1,
+        eval_num=50,
+        robot_action_dim_info=dojo.DIMENSIONS,
+        step_lim=50,
+        obs_manager=SimpleNamespace(collect_freq=25, collect_interval=10),
+        seed_manager=SimpleNamespace(
+            seed_info={3: dict(scene_layout=layout)}, get_seeds=lambda max_count: [3]
+        ),
+        reset=lambda seed: None,
+        sim=SimpleNamespace(physics_dt=0.004, _sim_step_counter=301),
+        _stream_vision=lambda *_: None,
+        save_video=None,
+        run_eval=run,
+        robot_manager=None,
+    )
+    with pytest.raises(StopIteration) if clock == 311 else pytest.raises(ValueError, match="clock"):
+        dojo._episode(env, case, client, tmp_path, "fixture")
+    assert events == ([("first-action", 3)] if clock == 311 else [])
+    np.testing.assert_array_equal(targets, client.actions[: len(targets)])
