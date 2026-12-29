@@ -583,3 +583,33 @@ def test_staging_checks_the_last_libero_scene_before_sealing(site, staged_evalua
     with pytest.raises(ValueError, match="incomplete LIBERO scenes"):
         install(site, omit=f"{last.task}.{suffix}")
     assert not catalog and not (folder / "candidate/libero/wb-inventory.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "seed", "omit"),
+    [
+        ("robodojo", 0, "2/align_blocks_0.json"),
+        ("robotwin", 0, "assets/embodiments/aloha-agilex/config.yml"),
+        ("robotwin", 0, "assets/objects/scene.glb"),
+        ("robocasa", 7, "objects/kitchen/model.xml"),
+    ],
+)
+def test_staging_rejects_incomplete_native_inputs_before_sealing(
+    site, staged_evaluation, key, seed, omit
+):
+    install, catalog, folder = staged_evaluation
+    # A freshly computed manifest can agree with an incomplete copy.
+    with pytest.raises(ValueError, match="incomplete"):
+        install(site, key, seed, omit=omit)
+    assert not catalog and not (folder / "candidate" / key / "wb-inventory.json").exists()
+
+
+def test_matching_paths_cannot_substitute_changed_dojo_layouts(site, staged_evaluation):
+    from tools.evaluation import inventory
+
+    install, _, original = staged_evaluation
+    profile = install(site, "robodojo", 1)
+    provider = original / "candidate/robodojo"
+    (provider / evaluation.ROBODOJO_LAYOUT_ROOT / "1/align_blocks_0.json").write_text('{"new":1}')
+    with pytest.raises(ValueError, match="wrong revision"):
+        evaluation.validate_scenes(profile.program, inventory(provider))

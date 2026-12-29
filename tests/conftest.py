@@ -17,6 +17,7 @@ def staged_evaluation(tmp_path, monkeypatch):
     """Synthetic files exercise installation without staging a real scene or model."""
     from hashlib import sha256
 
+    from contracts.api import Manifest
     from tools.evaluation import Installation, inventory, stage
     from workbench.benchmarks import evaluation
 
@@ -43,6 +44,31 @@ def staged_evaluation(tmp_path, monkeypatch):
                     )
                     if path.name == omit:
                         continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"fixture")
+        elif key == "robodojo":
+            prefix = "Assets/Eval_Layout/RoboDojo/arx_x5"
+            for i in range(3):
+                path = provider / prefix / str(i) / "align_blocks_0.json"
+                path.parent.mkdir(parents=True)
+                path.write_text("{}")
+            tree = Manifest(
+                members=tuple(
+                    m for m in inventory(provider).members if m.path.startswith(prefix + "/")
+                )
+            )
+            monkeypatch.setattr(evaluation, "ROBODOJO_LAYOUT_TREE", tree.digest())
+            if omit:
+                (provider / prefix / omit).unlink()
+        elif key in ("robotwin", "robocasa"):
+            names = (
+                ("assets/embodiments/aloha-agilex/config.yml", "assets/objects/scene.glb")
+                if key == "robotwin"
+                else ("objects/kitchen/model.xml",)
+            )
+            for name_in_scene in names:
+                if name_in_scene != omit:
+                    path = provider / name_in_scene
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"fixture")
         weights = base / "input" / key
