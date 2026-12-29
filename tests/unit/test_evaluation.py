@@ -112,6 +112,15 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
     requested = sum(
         int(c["resources"]["requests"]["memory"].removesuffix("Gi")) for c in pod["containers"]
     )
+    required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 22500}[key]
+    assert profiles[0].required_mib(vectorized) == required
+    stricter = profiles[0].model_copy(update={"minimum_mib": 30000})
+    assert stricter.required_mib(vectorized) == 30000
+    if not vectorized:
+        with pytest.raises(ValueError, match="only LIBERO"):
+            profiles[0].required_mib(True)
+    for container in pod["containers"]:
+        assert {v["name"]: v.get("value") for v in container["env"]}["MINIMUM_MIB"] == str(required)
     assert requested == (80 if vectorized else 64)
     assert plans[0].requirements.memory_bytes == requested * 1024**3
     with pytest.raises(ValueError):

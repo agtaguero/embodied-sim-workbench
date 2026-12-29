@@ -246,7 +246,8 @@ def catalog(site):
                     digest=profile.digest(),
                     weights=profile.policy.weights,
                     reference=profile.policy.weights.sha256 == p.reference_weights,
-                    minimum_mib=profile.minimum_mib,
+                    minimum_mib=profile.required_mib(),
+                    vectorized_mib=profile.required_mib(True) if key == "libero" else None,
                     environment=profile.environment,
                 )
                 for profile in installed

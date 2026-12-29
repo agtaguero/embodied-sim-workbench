@@ -71,7 +71,8 @@ function Materials({bench}:{bench:Benchmark}) {
       {profiles.map(profile=><dl key={profile.digest}>
         <dt>场景版本</dt><dd>{profile.environment.version_id}<code>{profile.environment.sha256}</code></dd>
         <dt>权重版本</dt><dd>{profile.weights.version_id}<code>{profile.weights.sha256}</code></dd>
-        <dt>最低显存</dt><dd>{number(profile.minimum_mib)} MiB</dd>
+        <dt>串行所需空闲显存</dt><dd>{number(profile.minimum_mib)} MiB</dd>
+        {profile.vectorized_mib && <><dt>20 并行所需空闲显存</dt><dd>{number(profile.vectorized_mib)} MiB</dd></>}
       </dl>)}
     </div>)}
   </details>
@@ -220,7 +221,7 @@ function Settings({bench,draft,change,result,open}:Configure & {open:OpenReport}
         <input type="checkbox" checked={draft.profiles.includes(row.digest)}
           onChange={e=>change({profiles:e.target.checked?[...draft.profiles,row.digest]:draft.profiles.filter(d=>d!==row.digest),interactive:false})}/>
         <span>{row.weights.version_id} {row.reference && <em>参考权重</em>}
-          <small><code title={row.weights.sha256}>{row.weights.sha256.slice(0,12)}</code> · {number(row.minimum_mib)} MiB</small>
+          <small><code title={row.weights.sha256}>{row.weights.sha256.slice(0,12)}</code> · 空闲显存 ≥ {number(result.vectorized ? row.vectorized_mib ?? row.minimum_mib : row.minimum_mib)} MiB</small>
         </span>
       </label>)}
     </div>)}
