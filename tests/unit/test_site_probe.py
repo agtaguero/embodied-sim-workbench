@@ -131,3 +131,37 @@ def test_probe_rejects_stale_or_unhealthy_releases(fault):
         state["pods", "-l", "app=site-web"]["items"].append(deepcopy(pod))
     with pytest.raises(ValueError):
         check()
+
+
+def test_same_node_restore_accepts_cri_alias_only_for_the_approved_manifest():
+    state, pod, check = sample()
+    expected = pod["spec"]["containers"][0]["image"]
+    previous = expected.replace("site/", "127.0.0.1:19542/")
+    pod["status"]["containerStatuses"][0]["imageID"] = previous
+    assert check()["web"]["image"] == expected
+    for owner in (pod, state["deployment", "site-web"]["spec"]["template"]):
+        owner["spec"]["containers"][0]["image"] = previous
+        with pytest.raises(ValueError, match="live deployment"):
+            check()
+        owner["spec"]["containers"][0]["image"] = expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        "",
+        "old/web:latest",
+        "old/web@sha256:" + "0" * 64,
+        "old/wrong@sha256:" + "1" * 64,
+        "old/web@sha256:" + "1" * 63,
+        "old/web@sha256:" + "1" * 64 + " ",
+        "sha256:" + "1" * 64,
+        "old@host/web@sha256:" + "1" * 64,
+    ],
+)
+def test_restore_does_not_accept_unbound_image_ids(invalid):
+    _, pod, check = sample()
+    pod["status"]["containerStatuses"][0]["imageID"] = invalid
+    with pytest.raises(ValueError, match="image identity"):
+        check()
