@@ -95,11 +95,30 @@ deploy/images/requests.sh
 
 1. **核对材料。** 在私有 `site.json` 增加可选数组 `production`，每个基准最多一项。每项提供 [recipe](../contracts/api/production.py)、`images` 和 `expected`。镜像仅含 `benchmark` 与 `data` 两个按摘要固定的引用。后者使用带 LeRobot v2.1、PyAV、NumPy 和 Pillow 的离线读回环境，LeRobot 源码在 `/opt/lerobot`。目录 `/original/<benchmark>/` 的所有文件按相对 `/original` 的路径排序，按[文件清单](../contracts/api/__init__.py)计算摘要，与独立清单的 `expected` 比较。预算计入输入副本、逐帧中间文件、原生输出、转换及上传期间的并存峰值。缺一项就停用对应入口。
 2. **在线采集。** LIBERO 目录另需保留同一修订下的 `scripts/collect_demonstration.py` 和 `scripts/init_path.py`。[绑定检查](../src/workbench/benchmarks/production.py)核对源码摘要、固定任务和通道。配方填 `schema_version` 为 `production/1`、`benchmark` 为 `libero`，按固定版本填 `revision` 和任务名 `task`。示例使用种子 `seed=7`、`split=train`、`limit=80`、`recording_seconds=120`。不填父示范和生成模板。
-3. **离线生成。** 额外提供 `layout` 和 `instruction`，使 `task.json` 的四个字段 `task`、`revision`、`instruction` 和 `layout_sha256` 与配方、指令和布局摘要一致。布局通道按[原生顺序](../workers/benchmarks/generate.py)指定。RoboTwin 还需同版 [demo_clean.yml](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/env_cfg/task_config/demo_clean.yml)，种子从 0 开始。RoboCasa365 需在 `source.hdf5` 仅保留来源已核实的一条 `data/demo_0`，原生状态和环境元数据须可供预处理。配方 `parent` 对应该示范 ID，`template` 为 `PnPCounterToSink`。从已登记的训练来源提供 `parent.json`，内容为规范编码的 [TrainingParent](../contracts/api/production.py)，包含原件 SHA-256。缺失原生源时不能用录像或转换包替代。两种生成均不填录制时限。
+3. **离线生成。** 额外提供 `layout` 和 `instruction`，使 `task.json` 的四个字段 `task`、`revision`、`instruction` 和 `layout_sha256` 与配方、指令和布局摘要一致。布局通道按[原生顺序](../workers/benchmarks/generate.py)指定。RoboTwin 还需同版 [demo_clean.yml](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/env_cfg/task_config/demo_clean.yml)，种子从 0 开始。RoboCasa365 需在 `source.hdf5` 仅保留来源已核实的一条 `data/demo_0`，原生状态和环境元数据须可供预处理。配方 `parent` 对应该示范 ID，`template` 为 `PnPCounterToSink`。从已登记的训练来源提供 `parent.json`，内容为规范编码的 [TrainingParent](../contracts/api/production.py)，包含该单条 HDF5 的 SHA-256。另留原始归档摘要与条目号。缺少原生状态、模型或动作时停用，不能从观测或视频猜测。两种生成均不填录制时限。
 4. **角色环境。** [镜像选择](../deploy/images/roles.json)区分三个仿真目标。只构建已备齐且需要启用的目标，遵守[版本保留](#镜像版本与退役)。仿真解释器为 `/opt/python/bin/python3`。离线生成使用 Python 3.11 兼容环境，材料只读挂载至 `/materials`。RoboTwin 需要 `/app/robotwin`、与清单相符的资产链接、SAPIEN、Vulkan 和规划环境。RoboCasa365 需要对应引擎、`/app/mimicgen` 下的 [MimicGen](https://github.com/robocasa-benchmark/mimicgen/tree/b89c3b5e02927ceb8599401cc01551a8da21fbf8) 及配套 [robomimic](https://github.com/ARISE-Initiative/robomimic/tree/271a76c2d55c8b0f94d3d589f26fcae0d47f64a1)。先独立核对固定版本、资产及可运行性，再配置站点。
 5. **交互和恢复。** 单 API 进程运行[交互会话](architecture.md#交互会话)。浏览器从“数据生产”选择可用任务。进入预览后手动开始，按住控制键调整方向，松开停止移动。失联先核对画面和确认序号。执行中断须查看尝试并核对未决上传，再决定是否重试。用提交版本里的 HDF5、轨迹索引和文件清单核对原生记录。用[独立读回程序](../tests/e2e/production.py)在空白可写的 `/snapshot` 副本中检查封存前后的对应关系，需保留仿真输出、原始帧、分配消息 `task.json` 和配方 `plan.json`。读回完成后再按隔离规则清退。
 
 用[预览探针](../tests/e2e/preview.py)和[配套页面](../tests/e2e/preview.html)比较传输路径。仅在专用断网 Pod 内挂载已核验的 LIBERO、探针、设备检查代码及临时 `/shared`。按单卡准入设置 `MINIMUM_MIB`，用临时回环端口转发到 Pod 的 8878。独立 Chrome 打开根路径，核对两份 `REPORT` 及退出状态。探针没有站点令牌，不能对外开放。
+
+#### 生成角色的离线复验
+
+以下是 Linux amd64、CPython 3.11 和 RTX 4090 的抽样组合。按[材料要求](#离线材料与仓库)复核后，分别向空目录离线安装 wheel，启用 `--no-index --find-links <wheel目录> --only-binary=:all: --require-hashes`，将各自目录放在对应解释器的包搜索路径。锁文件只覆盖 Python 包。另锁定基础系统、原生扩展、上游源码及资产，保留最终镜像摘要。两种环境都要检查宿主驱动注入和实际渲染设备。
+
+- **RoboTwin** 使用[独立依赖](../deploy/images/robotwin.lock)和[固定采集器](https://github.com/RoboTwin-Platform/RoboTwin/tree/11702113eb0ef07d57222e2de88770d020b925c5)。按[上游安装步骤](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/scripts/_install.sh)处理 SAPIEN 和 mplib。[cuRobo 0.7.8](https://github.com/NVlabs/curobo/tree/d64c4b005459db10c5dd867d8b30a87d5bda9bdb)用 CUDA 12.8、`TORCH_CUDA_ARCH_LIST=8.9` 和锁定的 PyTorch 2.7.0+cu128 在隔离构建目录编译，与上游推荐的 PyTorch 2.4.1 有差异。核对 Vulkan ICD、FFmpeg 和三路相机。按[机器人归档](https://huggingface.co/datasets/TianxingChen/RoboTwin2.0/tree/3dc3b798668feb99ac61cc9086d84cbcc3d79186)的 LFS 摘要核验 `embodiments.zip`，在副本中按[路径脚本](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/scripts/update_embodiment_config_path.py)展开 ALOHA AgileX 的左右臂模板。令 `/app/robotwin/assets` 指向 `/materials/assets`，包含机器人、物体和背景。采集和原生校验都在项目根目录的子进程内运行。
+- **RoboCasa365** 使用[仿真依赖](../deploy/images/robocasa.lock)、[RoboCasa 1.0.1](https://github.com/robocasa/robocasa/tree/8471065f52d088a0070d310c0d6ed599d099089e)、[robosuite 1.5.2](https://github.com/ARISE-Initiative/robosuite/tree/5ce6643f3092639d08f7b0f90ed1c6a84f50552c)及上述两个生成项目。安装场景、贴图和机器人模型，使用 EGL。上游对象加载器在 XML 旁短暂写入新文件。为每个容器在可写层镜像物体目录结构，文件逐个链接到只读的 `/materials/objects`。不要把源目录改成可写或让并发任务共用临时 XML。只读挂载前预建子挂载点。
+
+[原生父示范工具](../tests/e2e/robocasa_replay.py)仅接收[官方训练归档](https://github.com/robocasa/robocasa/blob/8471065f52d088a0070d310c0d6ed599d099089e/robocasa/models/assets/box_links/box_links_ds.json#L39)中 20250819 人工示范的固定摘要。在生成环境外单独安装[读取依赖](../deploy/images/robocasa-reader.lock)，使用相同的离线选项并加 `--no-deps --target <读取目录>`，仅准备时将该目录置于搜索路径首位。仓库根目录和上游包须可导入。以下示例取第 0 条，输出目录必须尚不存在。
+
+```bash
+python tests/e2e/robocasa_replay.py prepare "$ARCHIVE" "$PARENT" 0
+python tests/e2e/robocasa_replay.py replay "$PARENT/source.hdf5" success
+python tests/e2e/robocasa_replay.py replay "$OUTPUT/demo-0.hdf5" "$NATIVE_RESULT"
+```
+
+工具用[官方回放读取器](https://github.com/robocasa/robocasa/blob/8471065f52d088a0070d310c0d6ed599d099089e/robocasa/utils/lerobot_utils.py)取出环境、完整仿真状态、模型、场景元数据和按原生顺序还原的动作，检查动作反向转换与原数据逐项一致，再生成单条 `source.hdf5` 和 `parent.json`。选定条目以 `demo_0` 供预处理，父 ID 保留原序号。训练来源登记和输入清单仍须独立核实。平台划分为 `train`，原生物体划分必须为 `pretrain`。预处理显式指定 `MG_PnPCounterToSink`，避免旧模板推断错误。
+
+最后一行在生成后执行，传入封存的 `success` 或 `native_failure`。回放逐步恢复动作前的状态，检查每步后的成功条件，末步另执行一次动作。当前版本的 [robosuite 步进](https://github.com/ARISE-Initiative/robosuite/blob/5ce6643f3092639d08f7b0f90ed1c6a84f50552c/robosuite/environments/base.py#L494-L504)在末次积分后保留积分前的位姿缓存。复核生成观测时直接比较夹爪关节值，首帧后只在临时仿真状态中按 Euler 步长回推一次位姿再比对，分量绝对容差为 `1e-5`。成功判定使用原始状态，转换使用文件原始观测。该检查不证明整段动作自由重放无漂移。划分、状态、索引或判定不符时保留证据并停止准入。
 
 ### 评测计时与排程
 
