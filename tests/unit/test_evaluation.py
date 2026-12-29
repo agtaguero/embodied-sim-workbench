@@ -6,9 +6,10 @@ from contracts import Version
 from contracts.api import Manifest
 from contracts.api.evaluation import Choice, Selection
 from contracts.api.trial import Inputs, Trial
-from contracts.artifacts import Member
+from contracts.artifacts import Measurement, Member
+from workbench.access import Conflict
 from workbench.benchmarks import evaluation, libero
-from workbench.execution.evaluations import comparison_key
+from workbench.execution.evaluations import comparison_key, summarize
 from workbench.execution.jobs import specification
 from workers.data.prepare import prepare
 
@@ -172,3 +173,126 @@ def test_reject_duplicate_or_ambiguous_plans(site, staged_evaluation):
         Trial.model_validate_json(
             activated.model_copy(update={"evaluations": (p, p)}).canonical_bytes()
         )
+
+
+def test_single_interactive_episode_cannot_multiply_across_weights(staged_evaluation, site):
+    p = staged_evaluation[0](site)
+    _, request = matrix(site, (p,))
+    with pytest.raises(ValueError, match="single episode"):
+        Selection(
+            benchmark="libero",
+            binding=request.binding,
+            profiles=(p.digest(), "a" * 64),
+            cases=(request.cases[0].model_copy(update={"count": 1}),),
+            interactive=True,
+        )
+    without_model = tuple(m for m in p.inputs.files.members if not m.path.endswith("/params"))
+    with pytest.raises(ValueError, match="complete model"):
+        evaluation.checkpoint("libero", without_model)
+
+
+def simulated_rows(key):
+    """Synthetic arithmetic fixtures. No benchmark execution or qualification."""
+    for program in evaluation.programs(key):
+        protocol = program.digest()
+        for c in program.scenarios:
+            yield dict(
+                benchmark=key,
+                group=c.group,
+                seed=c.seed,
+                task=c.task,
+                maximum=c.repetitions,
+                valid=c.repetitions,
+                successes=0,
+                score_sum=0.0,
+                protocol=protocol,
+                weights=Version(version_id="fixture", sha256=program.reference_weights),
+            )
+
+
+@pytest.mark.parametrize(
+    ("key", "counts"),
+    [
+        ("libero", [10, 10, 10, 10]),
+        ("robotwin", [50, 50]),
+        ("robocasa", [18, 16, 16]),
+        ("robodojo", [36, 24, 24, 18, 24]),
+    ],
+)
+def test_fixed_protocol_coverage_and_blank_missing_cells(key, counts):
+    rows = list(simulated_rows(key))
+    [full] = evaluation.native(rows)
+    assert full["complete"] and full["reference"]
+    assert [g["filled"] for g in full["groups"]] == counts
+    assert full["filled"] == full["required"] == sum(counts)
+    assert all(g["success_rate"] == g["mean_score"] == 0 for g in full["groups"])
+    rows[0]["valid"] -= 1
+    [partial] = evaluation.native(rows)
+    assert not partial["complete"] and partial["filled"] == sum(counts) - 1
+    cell = partial["cells"][0]
+    assert cell["valid"] == cell["required"] - 1
+    assert cell["success_rate"] is None and cell["mean_score"] is None
+    assert evaluation.native([dict(rows[0], protocol="a" * 64)]) == []
+
+
+def test_dojo_pairs_variants_and_weights_seeds_equally_after_averaging_complete_tasks():
+    rows = [r for r in simulated_rows("robodojo") if r["group"] == "Generalization"]
+    one, two = evaluation.programs("robodojo")[0].scenarios[::2][:2]
+    sample = []
+    for r in rows:
+        task = r["task"].removesuffix("_random")
+        if task == one.task:
+            sample.append(dict(r, successes=25, score_sum=25.0))
+        elif task == two.task and r["seed"] == 0:
+            sample.append(dict(r, score_sum=12.5))
+    [native] = evaluation.native(sample)
+    assert native["filled"] == 4 and native["required"] == 126
+    assert len(native["weights"]) == 3
+    dimension = native["groups"][0]
+    # Seed 0 has two complete tasks, seeds 1 and 2 have only one each.
+    assert dimension["success_rate"] == pytest.approx((0.5 + 1 + 1) / 3)
+    assert dimension["mean_score"] == pytest.approx((0.75 + 1 + 1) / 3)
+    assert dimension["success_std"] == pytest.approx(2**0.5 / 6)
+    assert dimension["score_std"] == pytest.approx(2**0.5 / 12)
+    assert all(g["success_rate"] is None for g in native["groups"][1:])
+    [partial] = evaluation.native(sample[:1])
+    assert partial["filled"] == 0 and partial["cells"][0]["valid"] == 25
+    assert partial["groups"][0]["mean_score"] is None
+    alternative = Version(version_id="other", sha256="e" * 64)
+    reference, other = evaluation.native([sample[0], dict(sample[1], weights=alternative)])
+    assert reference["reference"] and not other["reference"]
+    assert reference["filled"] == other["filled"] == 0
+
+
+def test_comparison_respects_native_seed_screening_and_prefixes(staged_evaluation, site):
+    install = staged_evaluation[0]
+    first = install(site, "robotwin", 0, "one")
+    second = install(site, "robotwin", 0, "two")
+    _, body = matrix(site, (first,))
+    case = body.cases[0]
+    cfg = first.request(case).config
+    other = second.request(case.model_copy(update={"retain": 3})).config
+    failed = Measurement(
+        success=False,
+        score=0.0,
+        instruction="demo",
+        frame_count=250,
+        observation_count=251,
+        requests=5,
+        seconds=2.5,
+        native_seed=100002,
+        screened=2,
+        next_seed=100003,
+    )
+    assert comparison_key(cfg, [failed]) == comparison_key(other, [failed])
+    changed = failed.model_copy(update={"native_seed": 100003, "screened": 3, "next_seed": 100004})
+    assert comparison_key(cfg, [failed]) != comparison_key(other, [changed])
+    output = summarize([({"benchmark": "robotwin", "failure": "interrupted"}, cfg, [failed])])
+    [row] = output["runs"]
+    assert row["missing"] == 99 and row["native_failures"] == 1 and row["screened"] == 2
+    assert output["native"][0]["filled"] == 0
+    profile = install(site, "libero", 7, "parallel")
+    _, request = matrix(site, (profile,))
+    vector = profile.request(request.cases[0]).config
+    with pytest.raises(Conflict, match="measurement"):
+        summarize([({"benchmark": "libero"}, vector, [failed])])
