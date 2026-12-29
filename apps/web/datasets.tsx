@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
+import {ReceiptLine, useProtection} from './safeguards.tsx'
 import {blocked, memberUrl, outcome, read, type Check, type RecordCard, type Run, type Version} from './run.ts'
 
 type Open = {open: (id:string) => void}
@@ -43,7 +44,8 @@ function References({version}: {version:Version}) {
   return <details onToggle={e=>{if (e.currentTarget.open) inspect()}}>
     <summary>查看引用与保护 · <code>{version.version_id}</code></summary>
     {error ? <p role="alert">{error}</p> : data ? <>
-      <p>{data.protected ? '已登记保护' : '未选择保护'} · 引用本版本的任务　{data.referenced_by.join('、') || '无'}</p>
+      <ReceiptLine version={version} selected={data.protected}/>
+      <p>引用本版本的任务　{data.referenced_by.join('、') || '无'}</p>
       <code>SHA-256　{version.sha256}</code>
     </> : '读取中…'}
   </details>
@@ -158,7 +160,7 @@ export function Library({open}: Open) {
         {!catalog.jobs.length && <p className="note">质检完成后，在报告中筛选并组合轨迹。排队中的任务可在任务列表查看。</p>}
         {catalog.jobs.map(j=><button className="row" key={j.run_id} onClick={()=>open(j.run_id)}>
           <b>{j.name || '轨迹质检'} · {j.count} 条</b>
-          <small>{j.name ? (j.protected?'已登记保护':'未选保护') : '查看报告'}</small>
+          {j.name ? <ReceiptLine version={j.version} selected={j.protected}/> : <small>查看报告</small>}
           <code>{j.version.version_id}</code>
         </button>)}
       </section>
@@ -166,6 +168,7 @@ export function Library({open}: Open) {
 }
 
 export function DatasetResult({version, paths, open}:Open & {version:Version; paths:string[]}) {
+  const {refresh} = useProtection()
   const [review, setReview] = useState<Review>()
   const [inventory, setInventory] = useState<Inventory>()
   const [error, fail] = useState('')
@@ -181,7 +184,7 @@ export function DatasetResult({version, paths, open}:Open & {version:Version; pa
     fail('')
     try {
       setInventory(await read<Inventory>(path+'/protection/selection'+digest+'&enabled='+!inventory?.protected,{method:'PUT'}))
-    } catch(e) {fail(String(e))} finally {setBusy(false)}
+    } catch(e) {fail(String(e))} finally {refresh(); setBusy(false)}
   }
   const delivery=review?.export
   const archive=review?.report.archive
@@ -199,8 +202,9 @@ export function DatasetResult({version, paths, open}:Open & {version:Version; pa
         </details>
         {inventory && <div className="protection">
           <b>{inventory.protected?'已登记保护':'未选择保护'}</b>
+          <ReceiptLine version={version} selected={inventory.protected}/>
           <p>引用本版本的任务　{inventory.referenced_by.join('、') || '无'}</p>
-          <p>保护选择仅绑定当前版本。跨盘备份尚未执行。</p>
+          <p>选择只绑定当前版本。跨盘复制并读回核对后，状态才会变为已保护。</p>
           <button disabled={busy} onClick={protect}>{inventory.protected?'撤销保护选择':'登记保护选择'}</button>
         </div>}
       </> : <Select rows={review.episodes} review={review} version={version} open={open}/>}

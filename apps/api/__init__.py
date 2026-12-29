@@ -16,6 +16,7 @@ from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.api.datasets import Export, Inspect
 from contracts.api.production import Control, Preview
+from contracts.api.protection import Protection
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
 from workbench.benchmarks.production import catalog
@@ -23,6 +24,7 @@ from workbench.datasets import service as datasets
 from workbench.execution import queue, retention, runs
 from workbench.execution.inspection import dataset_request, inspection
 from workbench.execution.interaction import Sessions
+from workbench.resources import protection
 from workbench.resources.versions import Registry
 from workbench.storage.content import Mismatch
 
@@ -98,6 +100,12 @@ def create_app(
     @router.get("/versions/{version_id}")
     def inventory(project: Id, version_id: Id, auth: Auth) -> Inventory:
         return registry.inspect(project, auth(), version_id)
+
+    @router.get("/protection")
+    def protection_report(project: Id, auth: Auth) -> Protection:
+        with registry.database.session() as db, db.transaction():
+            member(db, project, auth())
+            return Protection.model_validate(protection.summary(db, project))
 
     @router.get("/versions/{version_id}/members/{index}", response_class=StreamingResponse)
     def read(
