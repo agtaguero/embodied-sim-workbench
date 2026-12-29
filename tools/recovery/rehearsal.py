@@ -21,6 +21,7 @@ CASES = {
     "test_multipart_readback_and_elapsed",
     "test_daily_restore_preserves_consumed_source_checkpoint",
     "test_maintenance_reads_restored_prefix",
+    "test_recover_registered_training_dependency",
 }
 
 
@@ -43,7 +44,15 @@ def software():
     ]
     paths += [
         "src/workbench/storage/" + name
-        for name in ("capacity.py", "content.py", "database.py", "objects.py", "006.sql", "007.sql")
+        for name in (
+            "capacity.py",
+            "content.py",
+            "database.py",
+            "objects.py",
+            "006.sql",
+            "007.sql",
+            "008.sql",
+        )
     ]
     paths.append("tools/delivery/storage.py")
     return {path: sha256((root / path).read_bytes()).hexdigest() for path in paths}

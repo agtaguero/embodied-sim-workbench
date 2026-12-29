@@ -34,6 +34,7 @@ class Database:
                 "005.sql",
                 "006.sql",
                 "007.sql",
+                "008.sql",
             )
         ]
         expected = [

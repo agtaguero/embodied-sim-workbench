@@ -3,7 +3,7 @@
 from contracts.api import Manifest
 from contracts.artifacts import Batch
 from workbench.access import Conflict, member
-from workbench.resources.versions import lookup, references
+from workbench.resources.versions import dependents, lookup, references
 from workbench.storage.objects import object_key
 
 
@@ -65,7 +65,11 @@ def collect(registry, project, actor, version_id, *, discard=False):
                         ).fetchone()
                     ):
                         raise Conflict("run still active")
-                if row["protected"] or references(db, project, version_id):
+                if (
+                    row["protected"]
+                    or references(db, project, version_id)
+                    or dependents(db, project, version_id)
+                ):
                     raise Conflict("version retained")
                 db.execute(
                     "UPDATE versions SET state=%s WHERE project=%s AND id=%s",

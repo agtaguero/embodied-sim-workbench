@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from apps.web import assets_gateway
 from contracts import Contract, Id, Sha256, Version
 
 
@@ -258,6 +259,7 @@ def gateway(client, origin, preview, dist, peer):
             params={"sha256": sha256},
         )
 
+    assets_gateway.mount(app, client, project, proxy, limited_json)
     app.mount("/", StaticFiles(directory=dist, html=True))
     return app
 

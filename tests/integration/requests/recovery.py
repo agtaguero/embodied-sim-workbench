@@ -1181,3 +1181,57 @@ def test_maintenance_reads_restored_prefix(pair, site, monkeypatch):
         assert not storage.review(db, unprefixed)["consistent"]
     with pytest.raises(ValueError):
         storage.client(dict(config, prefix="../bad"))
+
+
+def test_recover_registered_training_dependency(site, pair, monkeypatch):
+    original = send(site, "training", b"curated")
+    anchor = pair.capture("before", "daily")
+    site.call("PUT", "versions/training/protection?enabled=false")
+    data = b"weights"
+    candidate = site.call(
+        "PUT", "uploads/model", upload(data).model_copy(update={"kind": "weights"})
+    )
+    site.stage("model", data)
+    site.call("POST", "uploads/model/commit")
+    declaration = dict(
+        version=candidate,
+        label="candidate",
+        family="pi05",
+        source="operator",
+        training="selected demonstrations",
+        dependencies=[original],
+    )
+    site.call("PUT", "assets/source", declaration)
+    check = site.call("POST", "assets/model/check?sha256=" + candidate["sha256"])
+    assert check["valid"]
+    backup.snapshot(pair.source, "captured", "daily")
+    site.call("PUT", "assets/source", dict(version=original, label="parent", source="sample"))
+    captured = backup.copy(pair.source, "captured")["sha256"]
+    # The pinned version did not yet include the new provenance of its unselected parent.
+    assert states(site)["model"] == "pending"
+    later = pair.capture("after", "daily")
+    index = Vault(pair.source).index("after", later)
+    assert {g["id"] for g in index["business"]["coverage"]} == {"training", "model"}
+    assert states(site)["training"] == "unprotected"
+    pair.recover("before", anchor, monkeypatch)
+    with pytest.raises(ValueError, match="provenance conflict"):
+        reconcile(pair.target, "after", later, "lab", "model")
+    target = store(pair.target)
+    parent = target.destination(
+        object_key("lab", "training", upload(b"curated").manifest.digest(), 0)
+    )
+    target.publisher.put_object(Bucket=target.final, Key=parent, Body=b"changed")
+    with pytest.raises(Mismatch):
+        reconcile(pair.target, "captured", captured, "lab", "model")
+    target.publisher.put_object(Bucket=target.final, Key=parent, Body=b"curated")
+    assert not reconcile(pair.target, "captured", captured, "lab", "model")["existing"]
+    assert reconcile(pair.target, "captured", captured, "lab", "model")["existing"]
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get)) as app:
+        restored = Site(app, registry, "lab", site.tokens)
+        row = restored.call("GET", "assets/model/detail?sha256=" + candidate["sha256"])
+        assert row["checked"]["valid"] and row["note"]["training"] == declaration["training"]
+        assert row["dependencies"][0]["sha256"] == original["sha256"] and not row["actions"]
+        assert (
+            restored.call("GET", "versions/model/members/0?sha256=" + candidate["sha256"]) == data
+        )

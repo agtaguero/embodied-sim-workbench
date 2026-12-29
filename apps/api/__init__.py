@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BeforeValidator
 
+from apps.api import assets
 from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.api.datasets import Export, Inspect
@@ -298,5 +299,6 @@ def create_app(
         with registry.database.session() as db, db.transaction():
             return runs.cancel(db, project, actor, run_id)
 
+    assets.mount(router, registry, site, Auth, wire)
     app.include_router(router)
     return app

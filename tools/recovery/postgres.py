@@ -114,6 +114,41 @@ def compare_set(db):
     return dict(tables=result, sequences=sequences, acl=acl)
 
 
+def closure(business, selected):
+    """Expand immutable sources, including retained trajectory prefixes, without changing user intent."""
+    required = {}
+    for link in business.get("asset_dependencies", ()):
+        required.setdefault((link["project"], link["version_id"]), set()).add(link["dependency"])
+    inputs = {}
+    for item in business["run_inputs"]:
+        inputs.setdefault((item["project"], item["run_id"]), set()).add(item["version_id"])
+    retained = {
+        (v["project"], v["id"]) for v in business["versions"] if v["state"] in ("ready", "hidden")
+    }
+    previous = {}
+    for batch in sorted(business["batches"], key=lambda b: b["batch_index"]):
+        project = batch["project"]
+        key = project, batch["version_id"]
+        if key not in retained:
+            continue
+        job = project, batch["run_id"]
+        links = required.setdefault(key, set())
+        links.update(inputs.get(job, ()))
+        if job in previous:
+            links.add(previous[job])
+        previous[job] = key[1]
+    result = dict(selected)
+    stack = [k for k, value in result.items() if value == "full"]
+    while stack:
+        key = stack.pop()
+        for name in required.get(key, ()):
+            parent = (key[0], name)
+            if result.get(parent) != "full":
+                result[parent] = "full"
+                stack.append(parent)
+    return result
+
+
 def inventory(db, scope):
     """Keep enough ownership, lineage and deletion state to audit a surviving copy."""
 
@@ -128,16 +163,26 @@ def inventory(db, scope):
         ]
 
     versions = rows("versions")
+    available_tables = set(tables(db))
+    provenance = {
+        table: rows(table)
+        for table in ("asset_notes", "asset_dependencies", "asset_checks")
+        if table in available_tables
+    }
     runs = rows("runs")
     results = rows("batches")
     inputs = rows("run_inputs")
     roles = rows("project_members")
     versions_by_id = {(v["project"], v["id"]): v for v in versions}
+    for table in ("asset_notes", "asset_checks"):
+        for record in provenance.get(table, ()):
+            if (
+                versions_by_id[record["project"], record["version_id"]]["sha256"]
+                != record["sha256"]
+            ):
+                raise ValueError("inconsistent asset provenance")
     indexed = {(b["project"], b["version_id"]): b for b in results}
     jobs = {(r["project"], r["id"]): r for r in runs}
-    dependencies = {}
-    for item in inputs:
-        dependencies.setdefault((item["project"], item["run_id"]), set()).add(item["version_id"])
     for row in jobs.values():
         request = CreateRun.model_validate_json(row["request"])
         if request.config.digest() != row["config_sha256"]:
@@ -165,27 +210,8 @@ def inventory(db, scope):
         if scope != "daily" or v["protected"]:
             selected[key] = "evidence" if scope == "daily" and v["evidence_only"] else "full"
 
-    # A selected export also needs the reviewed and source versions. A trajectory's
-    # metadata includes its previous prefix. Do not inherit their future selection.
-    stack = [k for k, value in selected.items() if value == "full" and k in indexed]
-    while stack:
-        key = stack.pop()
-        b = indexed[key]
-        project, run_id = key[0], b["run_id"]
-        prior = {
-            other["version_id"]
-            for other in results
-            if other["project"] == project
-            and other["run_id"] == run_id
-            and other["batch_index"] < b["batch_index"]
-            and versions_by_id[project, other["version_id"]]["state"] in ("ready", "hidden")
-        }
-        for name in prior | dependencies.get((project, run_id), set()):
-            parent = (project, name)
-            if selected.get(parent) != "full":
-                selected[parent] = "full"
-                if parent in indexed:
-                    stack.append(parent)
+    business = dict(versions=versions, batches=results, run_inputs=inputs, **provenance)
+    selected = closure(business, selected)
     for key in selected:
         item = versions_by_id[key]
         if not item["available"] or item["state"] not in ("ready", "hidden"):
@@ -193,10 +219,8 @@ def inventory(db, scope):
         if not any(r["project"] == key[0] and r["access"] == "owner" for r in roles):
             raise ValueError("missing project authority")
     return dict(
-        versions=versions,
+        **business,
         runs=runs,
-        batches=results,
-        run_inputs=inputs,
         project_members=roles,
         dataset_jobs=rows("dataset_jobs"),
         trajectory_labels=rows("trajectory_labels"),

@@ -5,10 +5,11 @@ from datetime import datetime
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from tools.recovery import sources
 from tools.recovery.backup import reserve
-from tools.recovery.media import exclusive, files
-from tools.recovery.postgres import connect
-from tools.recovery.restore import Recovery
+from tools.recovery.media import directory, exclusive, files
+from tools.recovery.postgres import closure, connect
+from tools.recovery.restore import Recovery, asset
 from workbench.storage.capacity import save
 
 
@@ -32,7 +33,14 @@ def addition(business, version):
     """Only complete, independent new runs can accompany a result. Never recreate a lease."""
     project, key = version["project"], version["id"]
     if not version["batch"]:
-        return version["owner_id"], [("versions", version)]
+        rows = [("versions", version)]
+        for table in ("asset_notes", "asset_dependencies", "asset_checks"):
+            rows.extend(
+                (table, r)
+                for r in business.get(table, [])
+                if (r["project"], r["version_id"]) == (project, key)
+            )
+        return version["owner_id"], rows
     batch = next(
         b for b in business["batches"] if (b["project"], b["version_id"]) == (project, key)
     )
@@ -103,6 +111,27 @@ def reconcile(config, point, expected, project, key, *, survivor=None):
         actor, rows = addition(business, version)
         owner = config["approver"]
 
+        dependencies = {ref for _, ref in closure(business, {(project, key): "full"}) if ref != key}
+
+        def provenance(version_id, *, existing=False):
+            tables = ("asset_notes", "asset_dependencies") + (("asset_checks",) if existing else ())
+            for table in tables:
+                if table not in business:
+                    continue
+                current = db.execute(
+                    sql.SQL("""SELECT to_jsonb(t) AS payload FROM {} t
+                         WHERE project=%s AND version_id=%s ORDER BY to_jsonb(t)::text FOR SHARE""").format(
+                        sql.Identifier(table)
+                    ),
+                    (project, version_id),
+                ).fetchall()
+                if [r["payload"] for r in current] != [
+                    r
+                    for r in business[table]
+                    if (r["project"], r["version_id"]) == (project, version_id)
+                ]:
+                    raise ValueError("registered provenance conflict")
+
         def validate():
             if not db.execute(
                 """SELECT 1 FROM recovery_state CROSS JOIN admission
@@ -112,18 +141,21 @@ def reconcile(config, point, expected, project, key, *, survivor=None):
                 raise ValueError("target gate changed")
             authorization(db, business, project, actor, owner)
             for table, row in rows:
-                if table == "run_inputs":
-                    source = next(
-                        v
-                        for v in business["versions"]
-                        if (v["project"], v["id"]) == (project, row["version_id"])
-                    )
-                    if not db.execute(
-                        """SELECT 1 FROM versions WHERE project=%s AND id=%s AND sha256=%s
-                        AND state=%s AND available FOR SHARE""",
-                        (project, row["version_id"], source["sha256"], source["state"]),
-                    ).fetchone():
-                        raise ValueError("verify the missing or different dependency first")
+                if table == "asset_notes":
+                    authorization(db, business, project, row["author"], owner)
+            for dependency in sorted(dependencies):
+                source = next(
+                    v
+                    for v in business["versions"]
+                    if (v["project"], v["id"]) == (project, dependency)
+                )
+                if not db.execute(
+                    """SELECT 1 FROM versions WHERE project=%s AND id=%s AND sha256=%s
+                    AND state=%s AND available FOR SHARE""",
+                    (project, dependency, source["sha256"], source["state"]),
+                ).fetchone():
+                    raise ValueError("verify the missing or different dependency first")
+                provenance(dependency)
             prior_version = db.execute(
                 """SELECT to_jsonb(v) AS payload FROM versions v
                 WHERE project=%s AND id=%s FOR UPDATE""",
@@ -131,11 +163,28 @@ def reconcile(config, point, expected, project, key, *, survivor=None):
             ).fetchone()
             if prior_version and prior_version["payload"] != version:
                 raise ValueError("registration conflict")
+            if prior_version:
+                provenance(key, existing=True)
             return prior_version is not None
 
         db.execute("SET TIME ZONE 'UTC'")
         with db.transaction():
             validate()
+        checked = set()
+        for group, number, member in files(index):
+            parent = group.get("version")
+            if group.get("project") != project or parent not in dependencies:
+                continue
+            if group["mode"] != "full":
+                raise ValueError("missing full dependency evidence")
+            if group["type"] == "object":
+                if not recovery.store.read(sources.logical(group, number), member):
+                    raise ValueError("missing restored dependency")
+            else:
+                member.verify(directory(asset(recovery.output, group, config, {})))
+            checked.add(parent)
+        if checked != dependencies:
+            raise ValueError("missing dependency from archive")
         operation = "reconcile-" + expected
         ledger = reserve(config, operation, "restore")
         items = [
