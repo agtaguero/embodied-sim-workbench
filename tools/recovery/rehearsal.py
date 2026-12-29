@@ -7,6 +7,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 CASES = {
+    "test_target_interrupted_reservation_release",
+    "test_recovery_authority_and_interrupted_release",
+    "test_recovery_origin_and_media_isolation",
     "test_two_disk_daily_supplement",
     "test_snapshot_pin_cas_and_incremental",
     "test_damage_capacity_and_missing_object",
@@ -24,6 +27,8 @@ def software():
     paths = [
         f"tools/recovery/{name}.py"
         for name in (
+            "acceptance",
+            "authority",
             "backup",
             "dependencies",
             "inspection",

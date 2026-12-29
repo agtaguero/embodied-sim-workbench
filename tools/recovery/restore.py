@@ -11,7 +11,7 @@ from tools.delivery.records import Records
 from tools.recovery import dependencies, postgres, sources
 from tools.recovery.backup import report, reserve
 from tools.recovery.media import Vault, atomic, directory, exclusive, files, name, read
-from workbench.storage.capacity import Full, encode, identity, save
+from workbench.storage.capacity import Full, digest, encode, identity, save
 
 
 def trial(config, index):
@@ -47,12 +47,15 @@ def compatible(old, target):
 def check_site(config, index, output):
     if (
         config.get("isolated") is not True
+        or not index["database"]["boundary"].get("origin")
         or name(config["site"]) == index["site"]
         or config["s3"]["stage"] == config["s3"]["final"]
     ):
         raise ValueError("an independent, isolated target is required")
     cap = config["capacity"]
     paths = cap["volumes"]
+    if any(identity(v["path"]) != v["identity"] for v in paths.values()):
+        raise ValueError("changed target volume")
     remaining = Counter()
     for key, amount in cap["restore"].items():
         remaining[paths[key]["identity"][0]] += amount
@@ -118,10 +121,7 @@ class Recovery:
         self.expected = expected
         self.output = directory(config["output"], private=True)
         self.vault = Vault(config, survivor=survivor)
-        self.index = self.vault.index(point, expected)
-        for side in self.vault.sides:
-            if (self.vault.folder(side, point) / "retired.json").exists():
-                raise ValueError("retired point")
+        self.index = self.vault.active(point, expected)
         if survivor and (survivor != "hdd" or self.index["scope"] != "daily"):
             raise ValueError("single-medium database restore requires the surviving daily dump")
         check_site(config, self.index, self.output)
@@ -133,10 +133,31 @@ class Recovery:
             point=point,
             sha256=expected,
             output=identity(self.output),
+            media=self.vault.identities,
+            records=identity(self.records.root),
+            ledger=identity(config["capacity"]["root"]),
+            volumes=digest(config["capacity"]["volumes"]),
             binding=sources.binding(config),
             survivor=survivor,
         )
         self.original = sources.reader(config["surviving"], None) if survivor else None
+
+    @contextmanager
+    def lease(self):
+        with self.vault.lease():
+            self.vault.active(self.point, self.expected)
+            yield
+
+    def target_origin(self, db, point):
+        origin = self.index["database"]["boundary"].get("origin")
+        row = db.execute(
+            """SELECT origin::text FROM recovery_state WHERE hold=%s
+            AND operation IS NULL FOR UPDATE""",
+            (point,),
+        ).fetchone()
+        if not row or not origin or row["origin"] == origin:
+            raise ValueError("unexpected target database or hold")
+        return row["origin"]
 
     @contextmanager
     def stream(self, group, number, item):
@@ -219,7 +240,12 @@ class Recovery:
         return expected
 
     def restore(self):
-        with exclusive(self.records), self.records.exclusive() as state, postgres.connect() as db:
+        with (
+            self.lease(),
+            exclusive(self.records),
+            self.records.exclusive(reclaim=True) as state,
+            postgres.connect() as db,
+        ):
             if (
                 state["active"]
                 or state["rollback"]
@@ -255,9 +281,11 @@ class Recovery:
                             if (v["project"], v["id"]) not in covered
                         ],
                     )
-            state["pending"] = dict(self.pending, phase="restored")
-            save(self.records.pointer, state)
+            state["pending"] = dict(
+                self.pending, phase="restored", origin=self.target_origin(db, self.point)
+            )
             ledger.release(operation, confirmed=True)
+            save(self.records.pointer, state)
             return dict(
                 report(self.index, self.expected),
                 objects=len(installed),
@@ -270,11 +298,13 @@ class Recovery:
         if self.index["scope"] == "daily":
             raise ValueError("daily copies cannot authorize a site")
         with (
+            self.lease(),
             exclusive(self.records),
-            self.records.exclusive(reconcile=True) as state,
+            self.records.exclusive(reconcile=True, reclaim=True) as state,
             postgres.connect() as db,
         ):
-            if state["pending"] != dict(self.pending, phase="restored"):
+            origin = self.target_origin(db, self.point)
+            if state["pending"] != dict(self.pending, phase="restored", origin=origin):
                 raise ValueError("target restoration not verified")
             self.vault.check(self.index)
             self.materialize(db, check=True)
@@ -283,9 +313,7 @@ class Recovery:
                     not db.execute(
                         "SELECT 1 FROM admission WHERE mode='closed' FOR UPDATE"
                     ).fetchone()
-                    or not db.execute(
-                        "SELECT 1 FROM recovery_state WHERE hold=%s FOR UPDATE", (self.point,)
-                    ).fetchone()
+                    or self.target_origin(db, self.point) != origin
                     or postgres.compare_set(db) != self.index["database"]["check"]
                     or postgres.grants(db) != self.index["database"]["grants"]
                     or db.execute("SELECT FROM instances").fetchone() is not None
@@ -296,9 +324,11 @@ class Recovery:
                     self.relocate(db, previous)
                 db.execute("UPDATE recovery_state SET hold=NULL,issue='unverified'")
                 db.execute("UPDATE admission SET mode='open'")
-            state["pending"] = None
-            state["exercise"] = dict(point=self.point, sha256=self.expected)
-            save(self.records.pointer, state)
+                # Persist the evidence before committing the gate change. A failed
+                # file write must leave this database closed, even on a full disk.
+                state["pending"] = None
+                state["exercise"] = dict(point=self.point, sha256=self.expected, origin=origin)
+                save(self.records.pointer, state)
             return dict(
                 point=self.point,
                 target="isolated",

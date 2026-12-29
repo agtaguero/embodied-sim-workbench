@@ -3,7 +3,7 @@
 import fcntl
 import os
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -136,6 +136,27 @@ class Vault:
         if identity(path) != self.identities[label]:
             raise ValueError("volume changed during recovery")
         return path
+
+    @contextmanager
+    def lease(self, *, retire=False):
+        """Targets use independent site locks. Serialize GC with readers of shared blobs."""
+        with ExitStack() as stack:
+            for side in self.sides:
+                fd = os.open(self.root(side), os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                mode = fcntl.LOCK_EX if retire else fcntl.LOCK_SH
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                if [os.fstat(fd).st_dev, os.fstat(fd).st_ino] != self.identities[side]:
+                    raise ValueError("volume changed during recovery")
+            yield self
+
+    def active(self, point, expected):
+        index = self.index(point, expected)
+        for side in self.sides:
+            tombstone = self.folder(side, point) / "retired.json"
+            if tombstone.exists() or tombstone.is_symlink():
+                raise ValueError("retired recovery point")
+        return index
 
     def folder(self, label, point, *, create=False):
         parent = directory(self.root(label) / "points", create=create)
