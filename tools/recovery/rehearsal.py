@@ -1,0 +1,106 @@
+"""Bind the original JUnit report, detached readback and tested recovery implementation."""
+
+import json
+import sys
+from hashlib import sha256
+from pathlib import Path
+from xml.etree import ElementTree
+
+CASES = {
+    "test_two_disk_daily_supplement",
+    "test_snapshot_pin_cas_and_incremental",
+    "test_damage_capacity_and_missing_object",
+    "test_paused_run_restore_resume",
+    "test_trajectory_delivery_scope",
+    "test_git_and_oci_closure",
+    "test_storage_incident_pending_and_committed",
+    "test_default_scope_for_native_batches",
+    "test_multipart_readback_and_elapsed",
+}
+
+
+def software():
+    root = Path(__file__).resolve().parents[2]
+    paths = [
+        f"tools/recovery/{name}.py"
+        for name in (
+            "backup",
+            "dependencies",
+            "inspection",
+            "media",
+            "postgres",
+            "reconcile",
+            "restore",
+            "sources",
+        )
+    ]
+    paths += [
+        "src/workbench/storage/" + name
+        for name in ("capacity.py", "content.py", "database.py", "objects.py", "006.sql", "007.sql")
+    ]
+    return {path: sha256((root / path).read_bytes()).hexdigest() for path in paths}
+
+
+def validate(data):
+    if data["schema"] != "recovery-rehearsal/1" or data["software"] != software():
+        raise ValueError("rehearsal covers a different implementation")
+    suites = ElementTree.fromstring(data["junit"]).findall("testsuite")
+    if len(suites) != 1:
+        raise ValueError("expected the isolated recovery suite")
+    suite = suites[0]
+    seen = {
+        c.attrib["name"]
+        for c in suite.findall("testcase")
+        if not any(c.find(key) is not None for key in ("error", "failure", "skipped"))
+    }
+    if not seen >= CASES or any(int(suite.attrib[k]) for k in ("errors", "failures", "skipped")):
+        raise ValueError("missing recovery fault or scope evidence")
+    # Require the original test output too. A list of successful case names
+    # cannot establish whether the real storage fixtures and reader were used.
+    observations = {
+        c.attrib["name"]: [
+            json.loads(line)
+            for line in c.findtext("system-out", "").splitlines()
+            if line.startswith("{")
+        ]
+        for c in suite.findall("testcase")
+    }
+    for case, scope in (
+        ("test_two_disk_daily_supplement", "daily"),
+        ("test_trajectory_delivery_scope", "data"),
+        ("test_paused_run_restore_resume", "data"),
+        ("test_git_and_oci_closure", "site"),
+    ):
+        if not any(
+            row.get("scope") == scope and row.get("transfer") and row.get("tx")
+            for row in observations[case]
+        ):
+            raise ValueError("missing rehearsal restore receipt")
+    if not any(
+        row.get("bytes", 0) > 8 * 1024**2
+        and row.get("boundary")
+        and row.get("fault")
+        and len(row["seconds"]["read"]) == 2
+        for row in observations["test_multipart_readback_and_elapsed"]
+    ):
+        raise ValueError("missing rehearsal timing or multipart evidence")
+    if any(data["usage_bytes"][side] <= 0 for side in ("nvme", "hdd")):
+        raise ValueError("missing media accounting")
+    if "restored LeRobot and OpenPI 2 batches 17 steps" not in data["readback"].splitlines():
+        raise ValueError("missing detached readback")
+    return sorted(seen)
+
+
+if __name__ == "__main__":
+    xml, reader, target = map(Path, sys.argv[1:4])
+    data = dict(
+        schema="recovery-rehearsal/1",
+        software=software(),
+        junit=xml.read_text(),
+        readback=reader.read_text(),
+        usage_bytes=dict(nvme=int(sys.argv[4]), hdd=int(sys.argv[5])),
+    )
+    validate(data)
+    with target.open("x") as out:
+        json.dump(data, out, sort_keys=True)
+    print("rehearsal", sha256(target.read_bytes()).hexdigest())

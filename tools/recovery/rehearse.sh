@@ -77,11 +77,16 @@ docker run "${services[@]}" --cpus=2 --memory=4g --name "$run-test" --workdir /w
     --mount "type=bind,src=$nvme/fixtures,dst=/fixtures,readonly" \
     --mount "type=bind,src=$OCI_UV,dst=/oci/uv,readonly" --mount "type=bind,src=$OCI_NODE,dst=/oci/node,readonly" \
     -e PYTHONPATH=/workspace:/workspace/src -e WB_RECOVERY_LAB=1 "$OPS_IMAGE" \
-    python -m pytest -p no:cacheprovider -q -s tests/integration/requests/recovery.py
+    python -m pytest -p no:cacheprovider -q -rP -o junit_logging=system-out \
+    --junitxml=/nvme/results.xml tests/integration/requests/recovery.py
 du -sh "$nvme" "$hdd"
 stop_services
 sets=("$nvme"/run/*/readback)
 test "${#sets[@]}" = 1
 docker run "${common[@]}" --network none --cpus=4 --memory=8g --name "$run-read" \
     "${mounts[@]}" --mount "type=bind,src=${sets[0]},dst=/readback,readonly" \
-    workbench-contracts:readback sh -ec 'cd tests && python -m integration.recovery_readback'
+    workbench-contracts:readback sh -ec 'cd tests && python -m integration.recovery_readback' | tee "$nvme/readback.log"
+if [[ -n "${RECOVERY_REPORT:-}" ]]; then
+    python3 tools/recovery/rehearsal.py "$nvme/run/results.xml" "$nvme/readback.log" \
+        "$RECOVERY_REPORT" "$(du -s -B1 "$nvme" | cut -f1)" "$(du -s -B1 "$hdd" | cut -f1)"
+fi

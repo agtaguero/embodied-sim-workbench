@@ -220,8 +220,27 @@ def verify(config, point, expected, *, survivor=None):
     for side in vault.sides:
         if (vault.folder(side, point) / "retired.json").exists():
             raise ValueError("retired recovery point")
+    versions = {
+        (g["project"], g["version"]): g
+        for g in index["groups"]
+        if g["type"] in ("object", "catalog")
+    }
+    coverage = []
+    for version in index["business"]["versions"]:
+        project, ref = version["project"], version["id"]
+        if version["state"] not in ("ready", "hidden"):
+            continue
+        group = versions.get((project, ref))
+        if not group:
+            mode = "not-copied"
+        elif group["backup"] not in vault.sides:
+            mode = "original-required"
+        else:
+            mode = group["mode"]
+        coverage.append(dict(project=project, version=ref, sha256=version["sha256"], mode=mode))
     return dict(
         report(index, expected),
+        versions=coverage,
         read=vault.check(index),
         survivor=survivor,
         database="hdd" in vault.sides,

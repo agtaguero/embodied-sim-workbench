@@ -25,6 +25,10 @@ def trial(config, index):
     if not target:
         return old
 
+    return compatible(old, target)
+
+
+def compatible(old, target):
     def immutable(template):
         row = template.model_dump(mode="json")
         for key in ("root", "control_url"):

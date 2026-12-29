@@ -54,6 +54,45 @@
 
 不能保证不可变、同步快照或回收互斥时，进入维护，排空写入和未决授权后冷备。需要停启对象服务时遵循[存储维护](delivery.md#对象存储维护)约束。备份与源数据隔离。完整性核对通过仅表示归档完成，通过[恢复验收](#恢复验收)后才能标为已验恢复点。
 
+## 运维入口
+
+运维员在固定摘要的运维镜像中运行 `python -m tools.recovery`。先在宿主核对 UUID 和真实挂载，容器使用同一非特权 UID、只读根、私有临时卷、只读原件和独立的服务凭据。不要挂载容器引擎套接字。按动作开放所需的站点目录、介质及网络，`verify` 和 `observe` 可完全断网。运维记录、卷目录、目标输出与验收证据用独立绝对路径，权限 `0700`，禁止软链接。仅信任经过来源审查的归档，尤其是数据库转储、镜像和 Git 历史。
+
+### 站点配置
+
+`--config` 指向私有 JSON。按[双盘样例](../tests/integration/requests/recovery.py)中的 `side`、`Pair.configure` 和 `test_git_and_oci_closure` 准备。样例使用小型合成材料和测试发布记录，正式使用时应逐项替换为当前站点声明并复核覆盖范围。
+
+| 键 | 来源与用途 |
+| --- | --- |
+| `site`、`records` | 独立站点标识及[交付记录](delivery.md#交付记录)目录。与交付共用 `active.json`、站点锁和容量账本，已有站点不重新初始化 |
+| `capacity` | `root` 为账本目录。`volumes` 按卷名列出 `path`、`identity`（设备号、目录 inode）、`reserve`、`eviction` 和 `runtime`。两个归档卷默认为 `nvme` 和 `hdd`，可在顶层映射为账本中的卷名。`snapshot`、`restore` 分别列出各卷获准的新增峰值字节数 |
+| `database_volume`、`object_volume` | 账本中的真实数据卷名，默认分别为 `nvme`、`hdd`。运维员须先从 PG 和 S3 服务的实际挂载确认，远程 API 无法证明底层物理盘。当前工具支持 Linux 可经 sysfs 区分的两块本地物理盘，数据库与源码在 NVMe |
+| `s3` | `endpoint`、独立的 `stage` 与 `final` 桶、可选 `prefix` 及 `credentials` 文件路径。文件仅保存 `accessKey`、`secretKey`。归档读正式桶，异常检查还需列举两桶、分段与暂存，恢复需写入全新目标桶 |
+| `max_age_seconds`、`repository` | 站点批准的数据库最大备份间隔和可读的完整 Git 仓库。省略间隔时不作逾期判定。省略仓库时日常点不含源码，须单独证明远端覆盖。整站点要求完整仓库 |
+| `catalog`、`inputs`、`trial` | 与 API 一致的材料目录 JSON、只读输入根及已激活的 Trial 文件。按登记摘要读取原件，含等待续跑的固定输入。外部登记默认按可重新取得的材料处理，私有原件须显式选中 |
+| `images`、`infrastructure_images` | 前者由完整的 `仓库@sha256:摘要` 映射至独立 OCI layout 目录，保留原始清单、配置及所有层。后者由基础服务角色映射至同样格式的镜像引用。按现役、回退、运维工具、任务绑定和基础服务引用取并集 |
+| `files` | 整站点至少分别列出 `installation`、`cluster`、`volumes`、`network`、`certificates`。每项含 `root` 及按路径排序的 `manifest.members`，成员含 `path`、`size`、`sha256`。保存无密钥的安装件、重建声明和证书补发办法，敏感凭据另行保管 |
+
+数据库操作从受控环境读取 `PG_DSN`，显式指定 `host`、`dbname`、`user`，可用 `passfile` 和 TLS。使用同版本的专用 PostgreSQL 16 集群与匹配的 `pg_dump`、`pg_restore` 客户端，样例为 16.16。源库已迁移至 007，业务对象限于 `public`，归档账号能锁表、读取全部表与序列并更新保护记录。隔离目标按清单预建相同的角色、成员关系、数据库所有者、权限与表空间，密码另行配置。恢复账号需能恢复对象所有权和授权。拒绝版本或声明不符、目标非空、清单与内容不符。不要在运维命令行或仓库保存 DSN、服务私钥及原始验收文件。
+
+### 建立与复核
+
+每个点使用未用过的标识。以下示例中的 `$point`、`$digest` 和卷身份由运维员独立保管，`--sha256` 使用 `copy` 或 `daily` 输出的清单摘要，不能用计划摘要或从待验介质重新计算的值替代。
+
+```sh
+python -m tools.recovery daily --config /site/source.json --point "$daily"
+python -m tools.recovery status --config /site/source.json --project "$project"
+python -m tools.recovery snapshot --config /site/source.json --point "$point" --scope site
+python -m tools.recovery copy --config /site/source.json --point "$point"
+python -m tools.recovery verify --config /site/media.json --point "$point" --sha256 "$digest"
+```
+
+- 按批准间隔调度 `daily`，按日常选择及引用闭包归档。上传资源与人工示范默认选中，原生评测默认仅保护证据，普通 MP4 需另选整版。脚本生成与数据集产物须按版选择。重新选择或从证据改为整版会使旧回执失效。日常归档可保留未决记录，但不授予可用版本或续跑权。定期在源站点用 `audit` 复核，失败时撤销对应有效回执。
+- `snapshot` 默认 `site`。先让未决上传、删除、发布和在途任务结束或在批次边界暂停。使用数据库快照固定表、序列、授权与业务清单，保存计划后释放站点锁。`--scope data` 用于业务数据演练，可缺少应用或基础设施，不能登记为已验整站点。
+- `copy` 逐项复用或写入并读回。期间允许新写入，站点的 `recovery.json` 和数据库保护记录暂停回收。重试使用同一配置与标识，容量扩大后可续传，不能替换归档盘。计划阶段失败或未核验复制明确废弃时，核实操作归属后执行 `abandon`，保留诊断文件。已完成读回的操作用 `copy` 收尾。锁、账本或挂载不明时停止，不要删除标记或直接改表。
+- 离线配置 `media.json` 只需 `archive`，其中 `nvme`、`hdd` 分别包含当前只读挂载的 `path` 与 `identity`。`verify --survivor nvme` 或 `--survivor hdd` 只检查一侧，报告数据库可用性、已核字节和各版本的 `full`、`evidence`、`original-required` 或 `not-copied`。另核依赖和另一侧缺口，单项完整不能推定整站可用。
+- 经单独退役授权，在源站点用 `retire` 指定点与摘要。先检查当前回执、最近数据库边界、已验点、发布和其他所有保留点，再删除此次独占的归档内容。中断时用相同参数续办。不要直接清理摘要目录或以退役代替源站点回收。
+
 ## 对象存储异常恢复
 
 [存储维护](delivery.md#对象存储维护)中断、服务异常退出或关闭不完整时，取得或沿用站点锁，保留维护记录、数据库、节点暂存、分段清单、日志和原卷。暂停自动交付、相关回收和业务写入。核对唯一实例及卷身份，必要时按原配置隔离启动，允许服务内部恢复。
@@ -62,12 +101,29 @@
 - 对照数据库已提交引用与独立清单，逐项核对受影响对象的长度及摘要，按[对象发布规则](architecture.md#业务版本与对象发布)处理确认丢失。范围无法界定时扩大至全部相关引用。未合并分段、未登记对象和失效实例的提交均不能直接发布。
 - 必须补写时，仅在确认已提交数据一致后，为明确的未决操作重新授权。逐项核清并获人工确认后，按[重启与开放要求](delivery.md#对象存储维护)恢复业务。不能确认一致时保持维护，保全差异，在隔离目标上评估恢复点与其后的有效写入。不得直接覆盖原卷或仅靠应用回退解除维护。
 
+使用 `python -m tools.recovery inspect --config /site/source.json` 导出审计记录。只有业务关闭、授权已退、前后边界一致且无错误、未决、未知对象及残余分段时才报告一致。该命令不补登、不自动开放。旧发布器遗留已消耗的分段记录时，在进入维护前可对已登记的单一版本使用 `settle --project "$project" --version "$version" --sha256 "$version_digest"`，沿用源配置。只有正式内容和上传 ID 状态均核实后才清理对应数据库检查点。未决合并或日志异常仍按上述步骤人工核清。
+
 ## 恢复顺序
 
 1. **隔离目标。** 取得目标站点独占锁，使用独立数据库、桶、卷、镜像仓库、命名空间和访问入口。关闭自动交付、任务派发及对外回调，核对恢复介质及权限，按[容量规则](delivery.md#容量与保留)预留目标空间。
 2. **重建依赖。** 恢复基础设施、仓库及数据服务。先恢复必要角色，再恢复数据库、授权与清单内容。遵循[业务版本与对象发布](architecture.md#业务版本与对象发布)，按摘要重新绑定材料与对象位置。[对象复制](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)产生新后端版本号时保留原业务版本。复核卷及保护状态。旧实例授权不得继承。
 3. **只读核验。** 校验独立对照清单的摘要，双向比对恢复点边界、项目归属、记录数、版本映射、引用关系和对象摘要。逐项处理未决上传、任务和发布日志。存在无法解释的差异时停止。
 4. **隔离试运行。** 隔断对源站点的访问，在测试副本上启用独立写入。完成[恢复验收](#恢复验收)。演练产生的数据不得进入正式切换目标。
+
+### 隔离复建命令
+
+目标 JSON 沿用[站点配置](#站点配置)，使用新的 `site`、站点锁和账本、目标数据库与桶，另设 `isolated: true`、只读 `archive` 和空的 `output`。先断开源服务并清空目标可再生缓存。需要 API 更换挂载路径时指定 `catalog_root`，默认使用输出目录。可提供目标 `trial`，只允许调整根目录、控制地址、节点、命名空间、账号及镜像仓库地址，镜像摘要、任务、资源和设备适用条件必须不变。
+
+```sh
+python -m tools.recovery restore --config /site/target.json --point "$point" --sha256 "$digest"
+python -m tools.recovery exercise --config /site/target.json --point "$point" --sha256 "$digest"
+```
+
+`restore` 在业务关闭状态恢复 PG、物化材料和 OCI layout、重新发布并读回对象，按表校对数量和内容摘要。输出含 `catalog.json`，按覆盖范围另含 `materials/`、`original/`、`trial.json`、`source.git`、`images/<摘要>/`、`files/` 和 `state.json`。发布记录按原摘要导入，源站点指针留作比对。恢复中断保持封闭并保留现场核查，复建需另用空目标。切勿先在目标运行应用迁移或复用源凭据。
+
+`exercise` 仅供隔离数据或整站演练。重新核对受保护内容、授权和空闲门禁后，重绑相容任务、重新准备缓存，保留已提交进度与暂停选择。随后独立启用测试写入，仍无正式写入权。对不能证明相容的旧任务保持关闭。按清单从目标目录恢复独立仓库和部署，核对实际镜像摘要、卷、入口与凭据轮换。
+
+仅机械盘幸存时，`restore --survivor hdd` 只允许日常点，额外提供 `surviving` 内的幸存原件只读 `s3`、`catalog` 等配置。逐项按原摘要核对，无法恢复的版本不能标为完整。需补登记时，在目标配置中预填已复核的项目所有者 `approver`，对同一来源的更新清单执行 `reconcile --point "$later" --sha256 "$later_digest" --project "$project" --version "$version"`，沿用目标配置与幸存盘参数。支持独立上传和输入齐备的完整单批结果。外部登记、多批历史、来源授权或删除状态不明、内容冲突时单列人工复核，保持目标封闭。
 
 ## 恢复验收
 
@@ -80,9 +136,26 @@
 - 用暂停任务核对[续跑条件](architecture.md#分批执行与续跑)，在隔离副本恢复执行，检查进度与计分。另验增量备份只传输缺失或损坏的内容，退役旧恢复点不影响保留副本。连续建立两个恢复点，确认仅旧点需要的镜像未被新点继承，退出在线仓库后仍可从对应归档启动。
 - 按已有数据或注明规模的代表性样本测量冷读、重复读取、分段上传及整站恢复。记录故障时刻、可恢复的最后提交、吞吐、恢复耗时、空间峰值和未覆盖范围。按站点事先批准的数据丢失上限与恢复时限评定，未设目标时只报告实测值。
 
+### 见证与登记
+
+先在专用隔离环境运行 [`rehearse.sh`](../tools/recovery/rehearse.sh)，提供 `RECOVERY_NVME`、`RECOVERY_HDD`、`NVME_UUID`、`HDD_UUID`、`WEED`、`OPS_IMAGE`（本地运维镜像配置摘要）、`OCI_UV`、`OCI_NODE` 和新的 `RECOVERY_REPORT` 路径。预置脚本指定的 PostgreSQL、Python 和读回镜像。脚本使用两个临时 PG、两个 SeaweedFS 和独立内网，成功后关闭服务并清理本次临时目录，失败保留现场。报告绑定受测实现摘要、原始 JUnit、两盘占用样本和断网官方读取器输出。合成任务及故障注入只验证软件路径。关停后的目录大小不能代替峰值，缓存驱逐提示不能保证物理冷读。
+
+对完整 `site` 点另做现场验收。站点负责人保管原始记录，用新建的 `/proof` 收集以下文件。
+
+1. 从归档恢复现役和回退应用，分别确认就绪。每次在同一目标命名空间保存 `helm get values <release> -o json`、`kubectl get pods -o json` 的原始输出。用下例按次提取 `active` 和 `rollback`，无回退版本时省略后者。确认镜像摘要、配置修订、卷绑定及证书补发范围，Helm 值中只使用密钥引用。
+2. 用现役版本在目标新建一个 CPU 作业。确认已完成并释放，将完整运行查询响应保存为 `cpu-before.json`。重启 API 和调度器后再次查询保存为 `cpu-after.json`，重新采集 `restarted`。站点启用试验模板时，另保存目标新建并完成的 GPU 闭环运行响应 `gpu.json`。不要使用旧任务或暂停续跑结果替代新作业。
+3. 保存真实历史读回、资源释放、重启及差异审查记录为 `readback.log`。复核故障证据仍适用，将上述 `RECOVERY_REPORT` 原件作为 `rehearsal.json`。目标 `witness` 比对实机观测、版本清单、数据库任务和已释放的 Job、Pod、设备申请、观测动作事件及所有结果字节，输出 `witness.json` 和回执摘要。
+4. 由项目所有者复核上述[恢复验收](#恢复验收)各项与人工判断，独立确认回执。把证据目录只读交给源站点，使用源库和独立确认的回执执行 `accept`。登记动作校验来源、证据和所有者权限，不替代人员身份核验或操作授权。不得仅凭归档或自填通过标记登记，存在缺项时保留未验状态。
+
+```sh
+python -m tools.recovery observe --evidence /proof --slot "$slot" --values /input/values.json --pods /input/pods.json
+python -m tools.recovery witness --config /site/target.json --point "$point" --sha256 "$digest" --project "$project" --evidence /proof
+python -m tools.recovery accept --config /site/source.json --point "$point" --sha256 "$digest" --evidence /proof --receipt "$receipt" --approver "$owner"
+```
+
 ## 写入权切换
 
-写入权指受理业务变更、派发任务和提交结果的权限，同一业务范围最多由一个站点持有。仅在更换站点时切换，要求已确认写入零丢失。切换前完成隔离演练，在维护窗口取得两端独占锁，冻结源站点并同步最后差异，重新执行只读核验。确认源站点写入权已撤销后才可授予目标站点写入权，再开放业务入口。
+上述命令均不执行正式切换。写入权指受理业务变更、派发任务和提交结果的权限，同一业务范围最多由一个站点持有。仅在更换站点时切换，要求已确认写入零丢失。切换前完成隔离演练，在维护窗口取得两端独占锁，冻结源站点并同步最后差异，重新执行只读核验。确认源站点写入权已撤销后才可授予目标站点写入权，再开放业务入口。
 
 | 中断位置 | 恢复决策 |
 | --- | --- |
