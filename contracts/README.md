@@ -30,7 +30,10 @@
 - 项目、运行、尝试、Pod UID 和配置摘要共同定位实例。[身份核验](../docs/architecture.md#实例身份与双容器退出)由调用方负责。进度序号在实例和角色内递增，进度不计作已提交结果。取消后的提交按[生命周期](../docs/architecture.md#任务生命周期)裁决。
 - `Observation` 关联原生载荷摘要，载荷沿用选定的原生接口。`ActionChunk.check_response` 对照当前请求检查实例、工作项、重置标识、步序、观测摘要和动作矩阵形状。重置后换标识、丢弃未执行动作。训练轨迹只记录实际执行量。
 
-[固定闭环试验](api/trial.py)从 `GET /trial` 取得两种协议模板，准备 Pod 从 `GET /preparation` 取得输入摘要，执行 Pod 从 `GET /instance` 取得绑定、留存项和本地核对信息。后两项均由[服务端](../apps/api/trial.py)复查投射令牌，等待绑定时返回 425。容器间使用[本机连接](../workers/common/session.py)，每段以四字节大端长度开头，上限 1 MiB。观测消息后跟 OpenPI 客户端编码的原生载荷。动作响应沿用同一游标。最后一次返回后由仿真端发送 `finish`，收到批次确认 `committed` 后发送 `stop`。任何一方提前断开均结束会话。
+[固定闭环试验](api/trial.py)从 `GET /trial` 取得两种协议模板。准备和执行 Pod 均由[服务端](../apps/api/trial.py)复查投射令牌，等待绑定时返回 425。
+
+- 准备 Pod 用 `GET /preparation?include_inputs=true` 取得 Pod UID（`pod`）、输入摘要（`key`）和 [Inputs](api/trial.py) 快照（`inputs`）。后台任务使用入队时保存的模板，前台单次试验使用该次站点模板。访问原件或缓存前，须核对 Pod UID，且快照摘要、`key` 与 Job 固定的 `BUNDLE_KEY` 三者一致。省略参数时仅返回 `pod` 和 `key`，兼容已派发的旧准备进程。
+- 执行 Pod 从 `GET /instance` 取得绑定、留存项和本地核对信息。容器间使用[本机连接](../workers/common/session.py)，每段以四字节大端长度开头，上限 1 MiB。观测消息后跟 OpenPI 客户端编码的原生载荷。动作响应沿用同一游标。最后一次返回后由仿真端发送 `finish`，收到批次确认 `committed` 后发送 `stop`。任何一方提前断开均结束会话。
 
 ## 批次读回
 

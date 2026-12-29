@@ -11,6 +11,7 @@ from contracts.artifacts import Member
 from workbench.benchmarks.libero import plan
 from workbench.execution.jobs import Startup, specification
 from workers.common import device, session
+from workers.data import prepare as preparation
 from workers.data.prepare import prepare
 
 
@@ -74,6 +75,11 @@ def test_job_permissions_and_images(trial, cpu):
         assert pod["serviceAccountName"] == "prepare"
         assert "resourceClaims" not in pod and "claims" not in str(pod)
         assert mounts["data"]["original"]["readOnly"]
+        assert "config" not in mounts["data"]
+        assert not any(
+            v.get("hostPath", {}).get("path") == trial.root + "/config" for v in pod["volumes"]
+        )
+        assert {"name": "BUNDLE_KEY", "value": trial.inputs.digest()} in pod["containers"][0]["env"]
         assert {c["image"] for c in pod["initContainers"]} == {
             trial.inputs.images[k] for k in ("benchmark", "policy")
         }
@@ -105,6 +111,29 @@ def test_cpu_start_and_role_readiness():
     assert cpu.observe(10, True, False, True) == "running"
     assert cpu.observe(500, True, False, True) == "running"
     assert cpu.start == 7 and cpu.ready == 10
+
+
+@pytest.mark.parametrize("fault", ["pod", "key", "inputs", "missing"])
+def test_preparation_rejects_wrong_binding_before_cache_access(trial, tmp_path, monkeypatch, fault):
+    response = {
+        "pod": "worker",
+        "key": trial.inputs.digest(),
+        "inputs": trial.inputs.model_dump(mode="json"),
+    }
+    if fault == "missing":
+        del response["inputs"]
+    elif fault == "inputs":
+        response["inputs"]["code"] = "f" * 64
+    else:
+        response[fault] = "other"
+    monkeypatch.setenv("POD_UID", "worker")
+    monkeypatch.setenv("BUNDLE_KEY", trial.inputs.digest())
+    monkeypatch.setattr(preparation, "Path", lambda name: tmp_path / name.lstrip("/"))
+    monkeypatch.setattr(preparation, "authorized", lambda path: response)
+    (tmp_path / "cache").mkdir()
+    with pytest.raises(PermissionError if fault in ("pod", "key") else ValueError):
+        preparation.main()
+    assert not list((tmp_path / "cache").iterdir())
 
 
 def test_prepare_reuse_and_quarantine(trial, tmp_path):

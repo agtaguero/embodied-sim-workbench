@@ -90,7 +90,6 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
 
     if preparation:
         volume("original", "original")
-        volume("config", "config")
         volume("cache", "ready")
         pod["initContainers"] = [
             dict(
@@ -110,8 +109,8 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
         container(
             "data",
             ["python", "-u", "-m", "workers.data.prepare"],
-            {"PYTHONPATH": "/code"},
-            [mount("original"), mount("config"), mount("cache", write=True)],
+            {"PYTHONPATH": "/code", "BUNDLE_KEY": inputs.digest()},
+            [mount("original"), mount("cache", write=True)],
             2,
             4,
         )
