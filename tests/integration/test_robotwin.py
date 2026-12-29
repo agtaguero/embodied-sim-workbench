@@ -35,10 +35,7 @@ def observation():
 
 def test_seed_cursor_continues_after_native_screening():
     assert twin._start(CASE) == 100000
-    assert (
-        twin._start(dict(CASE, index=1, start_seed=100003, group="demo_randomized"))
-        == 100003
-    )
+    assert twin._start(dict(CASE, index=1, start_seed=100003, group="demo_randomized")) == 100003
     for override in (
         dict(index=1),
         dict(start_seed=100004),
@@ -68,9 +65,7 @@ def test_native_observation_joint_order_and_exact_cameras():
 
 
 @pytest.mark.parametrize("success", [True, False])
-def test_terminal_observation_actual_ticks_and_native_video(
-    monkeypatch, tmp_path, success
-):
+def test_terminal_observation_actual_ticks_and_native_video(monkeypatch, tmp_path, success):
     class PolicyError(Exception):
         pass
 
@@ -121,9 +116,7 @@ def test_terminal_observation_actual_ticks_and_native_video(
 
     frames = 1 + int(success)
     reader = SimpleNamespace(get={1: frames, 2: 10}.get, release=lambda: None)
-    video = SimpleNamespace(
-        VideoCapture=lambda _: reader, CAP_PROP_FRAME_COUNT=1, CAP_PROP_FPS=2
-    )
+    video = SimpleNamespace(VideoCapture=lambda _: reader, CAP_PROP_FRAME_COUNT=1, CAP_PROP_FPS=2)
     monkeypatch.setitem(sys.modules, "cv2", video)
     env._del_eval_video_ffmpeg()
     (tmp_path / "episode0.mp4").touch()

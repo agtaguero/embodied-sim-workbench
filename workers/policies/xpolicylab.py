@@ -17,11 +17,7 @@ def policy_input(obs, image_shape):
             raise ValueError("invalid dual-arm RGB frame")
         images[key] = image.transpose(2, 0, 1)
     state = obs["state"]
-    if (
-        state.shape != (14,)
-        or state.dtype != np.float32
-        or not np.isfinite(state).all()
-    ):
+    if state.shape != (14,) or state.dtype != np.float32 or not np.isfinite(state).all():
         raise ValueError("invalid dual-arm joint state")
     prompt = obs["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():
@@ -34,10 +30,7 @@ def checked_output(transform, stats):
 
     def bounds(key):
         lo, hi = (np.asarray(getattr(stats[key], q)) for q in ("q01", "q99"))
-        if (
-            any(x.shape != (14,) or not np.isfinite(x).all() for x in (lo, hi))
-            or (lo > hi).any()
-        ):
+        if any(x.shape != (14,) or not np.isfinite(x).all() for x in (lo, hi)) or (lo > hi).any():
             raise ValueError("invalid dual-arm quantile statistics")
         return lo, hi - lo + 1e-6
 
@@ -105,9 +98,7 @@ def load_joint(case, root, relative, dataset, asset, image_shape):
     stats = normalize.load(model_root / "assets" / assets.asset_id)
     policy = policy_config.create_trained_policy(cfg, str(model_root), norm_stats=stats)
     policy._output_transform = checked_output(policy._output_transform, stats)
-    event(
-        "loaded", jax=jax.__version__, precision=str(cfg.model.dtype), seed=case["seed"]
-    )
+    event("loaded", jax=jax.__version__, precision=str(cfg.model.dtype), seed=case["seed"])
 
     def infer(obs, *, noise=None):
         return policy.infer(policy_input(obs, image_shape), noise=noise)["actions"]
