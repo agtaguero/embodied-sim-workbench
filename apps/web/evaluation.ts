@@ -99,6 +99,19 @@ export function prepare(selection:Selection, pending?:{key:string;body:string}) 
   return pending?.body===body ? pending : {key:crypto.randomUUID(),body}
 }
 
+export async function submitEvaluation({key,body}:ReturnType<typeof prepare>, send=fetch) {
+  try {
+    const response=await send('/api/evaluations/'+encodeURIComponent(key),{
+      method:'PUT',headers:{'Content-Type':'application/json'},body,
+    })
+    if (response.ok && (await response.json()).key===key) return {key,accepted:true,blocked:false}
+    // A retry refused during maintenance says nothing about a lost first response.
+    return {key,accepted:false,blocked:[400,403,404,409,412,413,422].includes(response.status)}
+  } catch {
+    return {key,accepted:false,blocked:false}
+  }
+}
+
 export type Listing = {
   seq:number; key:string; submitted_at:string; benchmark:Provider
   jobs:number; completed:number; cancelled:number; failed:number
