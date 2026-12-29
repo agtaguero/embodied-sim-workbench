@@ -1,9 +1,10 @@
 {
-  "web": ["apps/web/gateway.py", "contracts/__init__.py"],
+  "web": ["apps/web/gateway.py", "contracts/__init__.py", "apps/web/assets_gateway.py"],
   "control": ["apps/api", "apps/orchestrator", "contracts", "src/workbench"],
   "worker-data": ["contracts", "workers/common", "workers/data"],
-  "worker-sim-libero": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/libero.py", "workers/benchmarks/capture.py", "workers/benchmarks/produce.py"],
-  "worker-sim-robotwin": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py"],
-  "worker-sim-robocasa": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py"],
-  "worker-policy-pi05": ["contracts", "workers/common", "workers/policies/pi05.py", "workers/data/libero.py", "workers/data/trajectory.py"]
+  "worker-sim-libero": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/libero.py", "workers/benchmarks/capture.py", "workers/benchmarks/produce.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/libero_eval.py"],
+  "worker-sim-robotwin": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robotwin.py", "workers/benchmarks/joint_episode.py", "workers/benchmarks/nvidia_icd.json", "workers/benchmarks/10_nvidia.json"],
+  "worker-sim-robocasa": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robocasa.py"],
+  "worker-policy-pi05": ["contracts", "workers/common", "workers/policies", "workers/data/libero.py", "workers/data/trajectory.py", "workers/data/evaluation.py"],
+  "worker-sim-robodojo": ["workers/common/device.py", "workers/common/session.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robodojo.py", "workers/benchmarks/joint_episode.py"]
 }

@@ -77,9 +77,11 @@ def close(db, *, first, seconds, operation=None):
 
 
 def roles(trial):
-    entries = [("libero", trial.inputs)] + [
-        (p.recipe.benchmark, p.inputs) for p in trial.production
-    ]
+    entries = (
+        [("libero", trial.inputs)]
+        + [(p.recipe.benchmark, p.inputs) for p in trial.production]
+        + [(p.program.benchmark, p.inputs) for p in trial.evaluations]
+    )
     refs = {}
     for benchmark, bundle in entries:
         for role, image in bundle.images.items():

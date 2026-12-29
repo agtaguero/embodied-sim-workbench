@@ -9,6 +9,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveInt,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -76,6 +77,21 @@ class TrajectoryRef(Contract):
     sidecar: Member
 
 
+class Measurement(Contract):
+    """Native outcome of a completed evaluation episode, including normal failures."""
+
+    success: bool
+    score: float = Field(ge=0, le=1)
+    instruction: Text
+    frame_count: PositiveInt
+    observation_count: PositiveInt
+    requests: PositiveInt
+    seconds: float = Field(gt=0)
+    native_seed: NonNegativeInt | None = None
+    next_seed: NonNegativeInt | None = None
+    screened: NonNegativeInt | None = None
+
+
 class Result(Contract):
     work_id: Id
     steps: PositiveInt
@@ -83,6 +99,14 @@ class Result(Contract):
     native_result: Text
     source: Source
     trajectory: TrajectoryRef | None
+    measurement: Measurement | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        values = handler(self)
+        if self.measurement is None:
+            values.pop("measurement", None)
+        return values
 
 
 class Checkpoint(Contract):

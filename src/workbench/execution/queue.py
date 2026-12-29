@@ -176,7 +176,12 @@ def listing(db, project, actor, before, limit):
     member(db, project, actor)
     return db.execute(
         """SELECT d.seq,d.run_id,d.gpu,d.paused,d.failure,d.yielding,r.state,r.request::jsonb->'config'->>'action_source' AS action_source,
+        r.request::jsonb#>>'{config,evaluation,benchmark}' AS benchmark,
+        r.request::jsonb#>>'{config,evaluation,scenario,task}' AS scenario_task,
+        r.request::jsonb#>>'{config,evaluation,scenario,group}' AS scenario_group,
+        e.request_key AS evaluation_key,
         j.phase,d.ready_at,r.request::jsonb->'config'->'work'->0->>'work_id' AS work_id FROM dispatch d JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
+        LEFT JOIN evaluation_runs e ON (e.project,e.run_id)=(d.project,d.run_id)
         LEFT JOIN native_jobs j ON (j.project,j.run_id)=(d.project,d.run_id) AND j.released IS NULL
         WHERE d.project=%s AND d.seq<%s ORDER BY d.seq DESC LIMIT %s""",
         (project, before, limit),

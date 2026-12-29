@@ -164,7 +164,7 @@ class DispatchBudget:
         amounts = self.peaks[lane].copy()
         if extra_output:
             amounts["output"] += natural(extra_output)
-        if lane == "prepare" and amounts["cache"] < sum(f.size for f in site.inputs.files.members):
+        if lane == "prepare" and amounts["cache"] < site.inputs.required_bytes():
             raise Full("input exceeds prepared peak")
         self.store.reserve("job-" + attempt, amounts)
 

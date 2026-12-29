@@ -34,7 +34,10 @@ def compatible(old, target):
         row = template.model_dump(mode="json")
         for key in ("root", "control_url"):
             del row[key]
-        for bundle in [row["inputs"], *(p["inputs"] for p in row.get("production", []))]:
+        for bundle in [
+            row["inputs"],
+            *(p["inputs"] for key in ("production", "evaluations") for p in row.get(key, [])),
+        ]:
             for key in ("node", "namespace", "account"):
                 del bundle[key]
             bundle["images"] = {k: v.split("@")[1] for k, v in bundle["images"].items()}

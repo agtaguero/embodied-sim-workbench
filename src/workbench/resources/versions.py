@@ -8,7 +8,12 @@ from contracts.api import External, Inventory, Manifest, Upload
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, instance, member
 from workbench.datasets import service as datasets
-from workbench.execution.runs import check_sidecar, check_submission, commit_batch
+from workbench.execution.runs import (
+    check_native_document,
+    check_sidecar,
+    check_submission,
+    commit_batch,
+)
 from workbench.storage.content import Catalog, Mismatch, locate
 from workbench.storage.database import Database
 from workbench.storage.objects import GRANT_SECONDS, Objects, object_key
@@ -243,10 +248,17 @@ class Registry:
             sidecars = (
                 {r.trajectory.sidecar: r for r in batch.results if r.trajectory} if batch else {}
             )
+            documents = (
+                {r.work_id + ".json": r for r in batch.results if r.measurement} if batch else {}
+            )
             fingerprint = manifest.digest()
             for index, item in enumerate(manifest.members):
                 key = object_key(project, upload_id, fingerprint, index)
-                if item in sidecars or (plan and item.path == "report.json"):
+                if item.path in documents:
+                    with BytesIO() as output:
+                        self.objects.publish(db, key, item, output)
+                        check_native_document(db, batch, documents[item.path], output.getvalue())
+                elif item in sidecars or (plan and item.path == "report.json"):
                     with BytesIO() as output:
                         self.objects.publish(db, key, item, output)
                         if plan:

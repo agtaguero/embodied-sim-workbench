@@ -10,6 +10,7 @@ from PIL import Image
 
 from contracts.api import Manifest
 from contracts.artifacts import Batch, Checkpoint, Member, Result, Source, TrajectoryRef
+from contracts.artifacts.evaluation import measure
 from contracts.execution import Assignment
 from contracts.trajectory import CameraSource, Frame, Observation, Sidecar
 from workers.common.publish import publish
@@ -22,7 +23,8 @@ def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
     item = task.config.work[episode]
     name = item.work_id
     count = record["steps"]
-    provider = recipe.benchmark if recipe else "libero"
+    plan = task.config.evaluation
+    provider = plan.benchmark if plan else recipe.benchmark if recipe else "libero"
     with np.load(root / (name + ".npz"), allow_pickle=False) as trace:
         ns = trace["ns"].tolist()
         commands = trace["actions"]
@@ -37,7 +39,7 @@ def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
                     **{c.name: f[c.name] for c in layout.cameras},
                     "state": f["state"].astype(np.float32),
                     "actions": commands[i].astype(np.float32),
-                    "task": item.instruction,
+                    "task": record["instruction"] if plan else item.instruction,
                 }
             )
         t = ns[i] - origin
@@ -57,7 +59,7 @@ def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
     images = []
     (root / "sidecars").mkdir(exist_ok=True)
     terminal = None
-    if provider == "libero":
+    if provider == "libero" or plan:
         with np.load(root / f"frame-{episode}-{count}.npz", allow_pickle=False) as f:
             for camera in layout.cameras:
                 path = f"sidecars/{name}-{camera.name}.png"
@@ -76,18 +78,26 @@ def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
         episode_index=dataset_idx,
         config_sha256=task.binding.config_sha256,
         parent_id=recipe.parent if recipe else None,
-        processing_version=provider + "-native-v1" if recipe else "libero-v1",
+        processing_version=provider + "-eval-v1"
+        if plan
+        else provider + "-native-v1"
+        if recipe
+        else "libero-v1",
         split=recipe.split if recipe else "eval",
         cameras=tuple(
             CameraSource(
                 name=c.name,
-                calibration=provider + " native camera" if recipe else "LIBERO native camera",
+                calibration=provider + " native camera"
+                if recipe or plan
+                else "LIBERO native camera",
                 encoding="RGB8",
                 prior_loss="native JPEG" if provider == "robotwin" else "none",
             )
             for c in layout.cameras
         ),
-        clock="MuJoCo simulation time in ns"
+        clock="native simulation time in ns"
+        if plan
+        else "MuJoCo simulation time in ns"
         if provider == "libero"
         else "native frame index at declared Hz, converted to ns",
         origin_ns=origin,
@@ -116,9 +126,11 @@ def build(root, task, retain, upload, episode=None, *, recipe=None):
     retain = set(retain).intersection(w.work_id for w in work[start:stop])
     layout = task.config.layout
     writer = None
-    if retain:
+    plan = task.config.evaluation
+    if retain and not (plan and plan.benchmark == "robotwin"):
         writer = LeRobotDataset.create(
-            repo_id="workbench/" + (recipe.benchmark if recipe else "libero"),
+            repo_id="workbench/"
+            + (plan.benchmark if plan else recipe.benchmark if recipe else "libero"),
             root=root / "lerobot",
             robot_type=layout.robot,
             fps=layout.fps,
@@ -138,18 +150,30 @@ def build(root, task, retain, upload, episode=None, *, recipe=None):
         source = files[-2]
         ref = None
         if name in retain:
-            source = Member.measure(root, f"{name}.npz")
-            files.append(source)
+            if plan:
+                from workers.data.evaluation import retain_trace
+
+                native = retain_trace(root, task, i, record)
+                source = native[0]
+                files.extend(native)
+            else:
+                source = Member.measure(root, f"{name}.npz")
+                files.append(source)
             if recipe:
                 source = Member.measure(root, name + ".hdf5")
                 files.append(source)
                 if recipe.benchmark != "libero":
                     files.append(Member.measure(root, "generator.log"))
-            ref, images = convert(root, task, i, record, writer, traces, recipe)
-            files.extend(images)
-            traces += 1
+            if writer is not None:
+                ref, images = convert(root, task, i, record, writer, traces, recipe)
+                files.extend(images)
+                traces += 1
         rows.append((record, source, ref))
-    metadata = tuple(Member.measure(root, f"lerobot/{path}") for path in META) if writer else ()
+    metadata = (
+        tuple(Member.measure(root, f"lerobot/{path}") for path in META)
+        if writer is not None
+        else ()
+    )
     members = [*files, *metadata]
     for _, _, ref in rows:
         if ref:
@@ -164,7 +188,10 @@ def build(root, task, retain, upload, episode=None, *, recipe=None):
             if recipe
             else "success"
             if row["success"]
+            else "native_failure"
+            if plan
             else ("engine_limit" if row["engine_done"] else "step_limit"),
+            measurement=measure(row) if plan else None,
             source=Source(
                 version=version, member=source, episode=i, first_step=0, stop_step=row["steps"]
             ),
@@ -185,7 +212,7 @@ def build(root, task, retain, upload, episode=None, *, recipe=None):
             for r in task.config.participants
         ),
     )
-    if writer:
+    if writer is not None:
         verify_snapshot(root, task.config, (batch,), {r.work_id: r.source for r in results})
     return batch
 

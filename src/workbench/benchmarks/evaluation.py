@@ -1,0 +1,274 @@
+"""Pinned protocol catalogue and server-side selection. Never accept executable launch fields."""
+
+from collections import defaultdict
+from functools import lru_cache
+
+from contracts.api import Manifest
+from contracts.api.evaluation import Program
+from contracts.execution import Camera, Channel, Layout, Policy, Scenario
+from workbench.benchmarks import libero
+from workbench.benchmarks.production import OPTIONS
+from workbench.benchmarks.protocols import required_protocols
+
+TOKENIZER = "8986bb4f423f07f8c7f70d0dbe3526fb2316056c17bae71b1ea975e77a168fc6"
+# Adapter version here describes the wire and control conventions. Actual role images are
+# independent versioned launch dependencies and are included in the comparison key.
+ADAPTER = {
+    "libero": ("pi05_libero", "libero-independent-v1", 5, 13660),
+    "robotwin": ("pi05_aloha_agilex_joint", "robotwin-joint-v1", 50, 18000),
+    "robocasa": ("pi05_pretrain_human300", "robocasa-pretrain-v1", 5, 18000),
+    "robodojo": ("pi05_arx_x5_joint", "robodojo-joint-v1", 50, 22500),
+}
+
+
+@lru_cache(maxsize=4)
+def programs(key):
+    protocol = required_protocols()[OPTIONS[key][0]]
+    groups = defaultdict(list)
+    for case in protocol["cases"]:
+        fields = dict(case)
+        weights = fields.pop("weights")
+        groups[weights].append(Scenario(**fields))
+    return tuple(
+        Program(
+            benchmark=key,
+            revision=protocol["source"],
+            adapter=ADAPTER[key][1],
+            reference_weights=weights,
+            scenarios=tuple(scenarios),
+        )
+        for weights, scenarios in groups.items()
+    )
+
+
+def layout(key):
+    if key == "libero":
+        base = libero.layout()
+        return base.model_copy(
+            update={
+                "cameras": tuple(Camera(name=c.name, height=128, width=128) for c in base.cameras)
+            }
+        )
+
+    def component(name, unit, frame, mode="absolute"):
+        return Channel(name=name, unit=unit, frame=frame, mode=mode, meaning=name.replace(".", " "))
+
+    if key == "robocasa":
+        state = tuple(
+            component(f"{name}.{axis}", unit, frame)
+            for name, axes, unit, frame in (
+                ("eef.pos", "xyz", "m", "base"),
+                ("eef.quat", "xyzw", "unit", "base"),
+                ("base.pos", "xyz", "m", "world"),
+                ("base.quat", "xyzw", "unit", "world"),
+                ("fingers", "lr", "m", "gripper"),
+            )
+            for axis in axes
+        )
+        actions = tuple(
+            component(name, "command", "robot", "command")
+            for name in (
+                "eef.dx",
+                "eef.dy",
+                "eef.dz",
+                "eef.drx",
+                "eef.dry",
+                "eef.drz",
+                "gripper",
+                "base.dx",
+                "base.dy",
+                "base.yaw",
+                "base.torso",
+                "base.mode",
+            )
+        )
+        cameras = tuple(
+            Camera(name=c, height=256, width=256)
+            for c in ("robot0_agentview_left", "robot0_agentview_right", "robot0_eye_in_hand")
+        )
+        return Layout(robot="PandaOmron", fps=20, state=state, actions=actions, cameras=cameras)
+    if key not in ("robotwin", "robodojo"):
+        raise ValueError("unsupported benchmark")
+    dual = tuple(
+        component(f"{side}.{name}", "fraction" if name == "gripper" else "rad", side)
+        for side in ("left", "right")
+        for name in ("j0", "j1", "j2", "j3", "j4", "j5", "gripper")
+    )
+    twin = key == "robotwin"
+    return Layout(
+        robot="aloha_agilex" if twin else "arx_x5",
+        fps=10 if twin else 25,
+        state=dual,
+        actions=dual,
+        cameras=tuple(
+            Camera(name=c, height=240 if twin else 480, width=320 if twin else 640)
+            for c in ("cam_high", "cam_left_wrist", "cam_right_wrist")
+        ),
+    )
+
+
+def policy(key, weights, normalization):
+    entry, _, replan, _ = ADAPTER[key]
+    horizon = 10 if key == "libero" else 50
+    preprocessing, action_mapping = {
+        "libero": ("RGB rotate 180 then pad 224, quantiles", "LIBERO OSC_POSE and PandaGripper"),
+        "robotwin": (
+            "ALOHA AgileX 3 RGB, joint state, quantiles",
+            "dual 6+1 absolute joint targets",
+        ),
+        "robocasa": (
+            "3 RGB, state padded to 32, mean and std",
+            "12 native end effector, gripper and base controls",
+        ),
+        "robodojo": ("ARX X5 3 RGB, joint state, quantiles", "dual 6+1 absolute joint targets"),
+    }[key]
+    return Policy(
+        weights=weights,
+        normalization=normalization,
+        entry=entry,
+        precision="bfloat16",
+        memory="JAX 0.5.3 BFC 40%",
+        compilation="--xla_gpu_autotune_level=0",
+        preprocessing=preprocessing,
+        sampling=f"PCG64(seed, episode, step) float32 normal {horizon}x32, replan every {replan} controls",
+        action_mapping=action_mapping,
+        horizon=horizon,
+    )
+
+
+def checkpoint(key, files):
+    """Weight manifests have names relative to a benchmark root, except the legacy LIBERO bundle."""
+    prefix = "input/" if key == "libero" else "input/" + key + "/"
+    paths = {m.path: m for m in files if m.path.startswith("input/")}
+    tokenizer = paths.get("input/tokenizer/paligemma_tokenizer.model")
+    if (
+        not tokenizer
+        or tokenizer.sha256 != TOKENIZER
+        or any(
+            m != tokenizer and not m.path.startswith("input/" + key + "/") for m in paths.values()
+        )
+    ):
+        raise ValueError("unexpected policy input")
+    members = tuple(
+        m.model_copy(update={"path": m.path.removeprefix(prefix)})
+        for m in paths.values()
+        if m.path.startswith(prefix)
+    )
+    norms = [m for m in members if m.path.endswith("/norm_stats.json")]
+    if len(norms) != 1 or len(members) < 2:
+        raise ValueError("expected one complete model and its normalization")
+    return Manifest(members=members), norms[0]
+
+
+def validate(profile):
+    key = profile.program.benchmark
+    spec = profile.policy
+    bundle = profile.inputs
+    if (
+        profile.program not in programs(key)
+        or profile.minimum_mib < ADAPTER[key][3]
+        or profile.layout != layout(key)
+        or spec != policy(key, spec.weights, spec.normalization)
+    ):
+        raise ValueError("unexpected evaluation protocol, policy or controls")
+    weights, normalization = checkpoint(key, bundle.files.members)
+    if spec.weights.sha256 != weights.digest() or spec.normalization.sha256 != normalization.sha256:
+        raise ValueError("wrong checkpoint or normalization")
+    if key == "robodojo":
+        seed = profile.program.scenarios[0].seed
+        if any(not m.path.startswith(f"seed-{seed}/59999/") for m in weights.members):
+            raise ValueError("layout and model seeds differ")
+    if key == "robotwin" and any(
+        not m.path.startswith("RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999/")
+        for m in weights.members
+    ):
+        raise ValueError("wrong RoboTwin robot or checkpoint")
+    data = tuple(m for m in bundle.files.members if not m.path.startswith("input/"))
+    if bundle.inventory:
+        if data != (bundle.inventory.index,) or data[0].path != key + "/wb-inventory.json":
+            raise ValueError("different scene inventory")
+    else:
+        env = Manifest(
+            members=tuple(
+                m.model_copy(update={"path": m.path.removeprefix(key + "/")})
+                for m in data
+                if m.path.startswith(key + "/")
+            )
+        )
+        if (
+            len(env.members) != len(data)
+            or not data
+            or env.version("environment").sha256 != profile.environment.sha256
+        ):
+            raise ValueError("invalid scene binding")
+        if key == "libero":
+            paths = {m.path for m in env.members}
+            for s in profile.program.scenarios:
+                if (
+                    f"libero/libero/init_files/{s.group}/{s.task}.pruned_init" not in paths
+                    or f"libero/libero/bddl_files/{s.group}/{s.task}.bddl" not in paths
+                ):
+                    raise ValueError("incomplete LIBERO scenes")
+
+
+def catalog(site):
+    installed = site.evaluations if site else ()
+    output = []
+    for key, (label, *_) in OPTIONS.items():
+        choices = []
+        for p in programs(key):
+            profiles = [
+                dict(
+                    digest=profile.digest(),
+                    weights=profile.policy.weights,
+                    reference=profile.policy.weights.sha256 == p.reference_weights,
+                    minimum_mib=profile.minimum_mib,
+                    environment=profile.environment,
+                )
+                for profile in installed
+                if profile.program == p
+            ]
+            choices.append(dict(program=p, digest=p.digest(), profiles=profiles))
+        protocol = required_protocols()[label]
+        output.append(
+            dict(
+                id=key,
+                name=label,
+                programs=choices,
+                episodes=protocol["episodes"],
+                initialization=protocol["initialization"],
+                metric=protocol["metric"],
+                policy=protocol["policy"],
+                reason=None
+                if all(c["profiles"] for c in choices)
+                else "需要安装并核验对应种子的 Isaac Sim、布局和 ARX X5 权重"
+                if key == "robodojo"
+                else "本站尚未核验对应场景、模型与执行镜像",
+            )
+        )
+    return dict(binding=site.digest() if site else None, benchmarks=output)
+
+
+def resolve(site, selection):
+    if selection.binding != site.digest():
+        raise ValueError("evaluation installation changed")
+    installed = {
+        p.digest(): p for p in site.evaluations if p.program.benchmark == selection.benchmark
+    }
+    if any(d not in installed for d in selection.profiles):
+        raise ValueError("profile not installed")
+    used = set()
+    plans = []
+    for choice in selection.cases:
+        matched = False
+        for d in selection.profiles:
+            p = installed[d]
+            if any(choice.accepts(c) for c in p.program.scenarios):
+                matched = True
+                used.add(d)
+                plans.append(p.request(choice))
+        if not matched:
+            raise ValueError("task, seed or count outside selected profiles")
+    if len(used) != len(selection.profiles) or selection.interactive and len(plans) != 1:
+        raise ValueError("unmatched model or invalid priority")
+    return plans

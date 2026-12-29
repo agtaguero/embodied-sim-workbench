@@ -34,7 +34,8 @@ def episodes(db, project, versions=None):
             if not result.trajectory:
                 continue
             item = work[result.work_id]
-            index = tasks.setdefault(item.instruction, len(tasks))
+            instruction = result.measurement.instruction if result.measurement else item.instruction
+            index = tasks.setdefault(instruction, len(tasks))
             if row["visible"] and (versions is None or row["version_id"] in versions):
                 yield Episode(
                     version=Version(version_id=row["version_id"], sha256=row["sha256"]),
@@ -45,7 +46,7 @@ def episodes(db, project, versions=None):
                     protocol=config.protocol,
                     initial=item.initial_condition,
                     layout=config.layout,
-                    instruction=item.instruction,
+                    instruction=instruction,
                     result=result,
                     offset=offset,
                     task_index=index,

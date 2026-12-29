@@ -6,6 +6,7 @@ from contracts import Version
 from contracts.api import CreateRun, Manifest, Run, Submission
 from contracts.api.trial import Trial
 from contracts.artifacts import Batch
+from contracts.artifacts.evaluation import check_record, check_results
 from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
 from workbench.access import Conflict, Denied, Missing, instance, member
@@ -146,7 +147,10 @@ def check_submission(db, project, actor, batch: Batch, upload_id):
     )
     history = submissions(db, project, run["id"])
     try:
-        new = check_batch(task, tuple(s.batch for s in history), batch, cancelled=False)
+        committed = tuple(s.batch for s in history)
+        new = check_batch(task, committed, batch, cancelled=False)
+        if new:
+            check_results(task.config, committed, batch)
     except ValueError as exc:
         raise Conflict(str(exc)) from exc
     if not new:
@@ -198,6 +202,18 @@ def check_submission(db, project, actor, batch: Batch, upload_id):
     return actor.uid
 
 
+def check_native_document(db, batch, result, payload):
+    row = db.execute(
+        "SELECT request FROM runs WHERE project=%s AND id=%s",
+        (batch.binding.project_id, batch.binding.run_id),
+    ).fetchone()
+    config = CreateRun.model_validate_json(row["request"]).config
+    try:
+        check_record(payload, batch, result, config)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise Conflict("invalid native evaluation document") from exc
+
+
 def check_sidecar(db, batch, result, payload):
     row = db.execute(
         "SELECT request FROM runs WHERE project=%s AND id=%s",
@@ -220,6 +236,13 @@ def check_sidecar(db, batch, result, payload):
         or (recipe.benchmark == "libero") != bool(sidecar.terminal)
     ):
         raise Conflict("unexpected production lineage")
+    if request.config.evaluation and (
+        sidecar.parent_id
+        or not sidecar.terminal
+        or sidecar.split != "eval"
+        or sidecar.processing_version != request.config.evaluation.benchmark + "-eval-v1"
+    ):
+        raise Conflict("invalid evaluation trajectory lineage")
     attachments = set(batch.attachments)
     for obs in [sidecar.terminal, *(f.post for f in sidecar.frames)]:
         if obs and (

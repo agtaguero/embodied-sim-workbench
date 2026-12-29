@@ -117,7 +117,15 @@ def verify_snapshot(
             if item.trajectory:
                 if item.source.stop_step - item.source.first_step != item.steps:
                     raise ValueError("native interval differs from fixed-rate trajectory")
-                episodes.append((item, instructions[item.work_id], digest))
+                episodes.append(
+                    (
+                        item,
+                        item.measurement.instruction
+                        if item.measurement
+                        else instructions[item.work_id],
+                        digest,
+                    )
+                )
         if batch.metadata:
             metadata = batch.metadata
     verify_dataset(root, config.layout, episodes, metadata, "train")

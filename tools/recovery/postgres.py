@@ -166,7 +166,13 @@ def inventory(db, scope):
     available_tables = set(tables(db))
     provenance = {
         table: rows(table)
-        for table in ("asset_notes", "asset_dependencies", "asset_checks")
+        for table in (
+            "asset_notes",
+            "asset_dependencies",
+            "asset_checks",
+            "evaluation_sets",
+            "evaluation_runs",
+        )
         if table in available_tables
     }
     runs = rows("runs")
