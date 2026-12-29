@@ -118,6 +118,8 @@ python tests/e2e/robocasa_replay.py replay "$OUTPUT/demo-0.hdf5" "$NATIVE_RESULT
 
 工具用[官方回放读取器](https://github.com/robocasa/robocasa/blob/8471065f52d088a0070d310c0d6ed599d099089e/robocasa/utils/lerobot_utils.py)取出环境、完整仿真状态、模型、场景元数据和按原生顺序还原的动作，检查动作反向转换与原数据逐项一致，再生成单条 `source.hdf5` 和 `parent.json`。选定条目以 `demo_0` 供预处理，父 ID 保留原序号。训练来源登记和输入清单仍须独立核实。平台划分为 `train`，原生物体划分必须为 `pretrain`。预处理显式指定 `MG_PnPCounterToSink`，避免旧模板推断错误。
 
+封存 RoboCasa365 生成结果前，按 robosuite 1.5.2 的 `states[:, 0]` 读取每次动作前的模拟时间，扣除首帧时刻后逐帧核对[固定频率](../contracts/trajectory/README.md#固定频率读回)。环境若显式记录 `control_freq`，也须与布局一致。单步结果缺少该字段时无法验证频率。校验失败时保留原生文件，检查站点布局和生成环境，禁止封存与转换。此项检查只用于新生成的轨迹。
+
 最后一行在生成后执行，传入封存的 `success` 或 `native_failure`。回放逐步恢复动作前的状态，检查每步后的成功条件，末步另执行一次动作。当前版本的 [robosuite 步进](https://github.com/ARISE-Initiative/robosuite/blob/5ce6643f3092639d08f7b0f90ed1c6a84f50552c/robosuite/environments/base.py#L494-L504)在末次积分后保留积分前的位姿缓存。复核生成观测时直接比较夹爪关节值，首帧后只在临时仿真状态中按 Euler 步长回推一次位姿再比对，分量绝对容差为 `1e-5`。成功判定使用原始状态，转换使用文件原始观测。该检查不证明整段动作自由重放无漂移。划分、状态、索引或判定不符时保留证据并停止准入。
 
 ### 评测计时与排程

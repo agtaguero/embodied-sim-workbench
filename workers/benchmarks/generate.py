@@ -117,6 +117,7 @@ def check_pretrain(data, task):
         or not PRETRAIN.items() <= env["env_kwargs"].items()
     ):
         raise ValueError("expected a single pretrain trajectory for the bound task")
+    return env["env_kwargs"]
 
 
 def augment(root, recipe, cameras):
@@ -210,6 +211,32 @@ def twin_frames(file, layout, decode):
         yield state, action, [decode(file["vision"][k]["colors"][i]) for k in TWIN_CAMERAS]
 
 
+def check_casa_frequency(demo, env_kwargs, fps):
+    import numpy as np
+
+    n = len(demo["actions"])
+    if "control_freq" in env_kwargs:
+        frequency = env_kwargs["control_freq"]
+        if isinstance(frequency, bool) or frequency != fps:
+            raise ValueError("unexpected native control frequency")
+    elif n < 2:
+        raise ValueError("cannot verify native frequency from a single state")
+
+    # MimicGen may omit the environment default. In robosuite 1.5.2 the first
+    # scalar of each flattened pre-action state is MuJoCo time in seconds.
+    states = demo.get("states")
+    if states is None or states.ndim != 2 or len(states) != n or not states.size:
+        raise ValueError("expected one native simulator clock reading per action")
+    times = states[:, 0]
+    if (
+        times.dtype.kind != "f"
+        or not np.isfinite(times).all()
+        or np.any(np.diff(times) <= 0)
+        or not np.allclose(times - times[0], np.arange(n) / fps, rtol=0, atol=1e-9)
+    ):
+        raise ValueError("native simulator clock differs from layout frequency")
+
+
 def casa_frames(file):
     import numpy as np
 
@@ -261,7 +288,8 @@ def generate(root, task, recipe):
 
             frames = twin_frames(f, layout, decode_image_bit)
         else:
-            check_pretrain(f["data"], recipe["task"])
+            env_kwargs = check_pretrain(f["data"], recipe["task"])
+            check_casa_frequency(f["data/demo_0"], env_kwargs, layout["fps"])
             frames = casa_frames(f)
         for i, (state, action, images) in enumerate(frames):
             if (
