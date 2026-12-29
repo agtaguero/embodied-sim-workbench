@@ -1,5 +1,7 @@
 """Trusted profiles, matrix expansion, resource checks and cursor invariants."""
 
+from itertools import permutations
+
 import pytest
 
 from contracts import Version
@@ -160,6 +162,29 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         assert not any(k["name"] == "code" for k in c["volumeMounts"])
     with pytest.raises(ValueError):
         specification(site, "a", "b", False, evaluation=profiles[0])
+
+
+def test_dojo_pairs_layout_seeds_and_checkpoints_independently_of_selection_order(
+    staged_evaluation, site
+):
+    install, _, _ = staged_evaluation
+    profiles = tuple(install(site, "robodojo", seed, f"seed-{seed}") for seed in range(3))
+    candidate, selection = matrix(site, profiles)
+    # The catalogue and the user's selection may enumerate models in different orders.
+    reordered = selection.model_copy(update={"profiles": tuple(reversed(selection.profiles))})
+    plans = evaluation.resolve(candidate, reordered)
+    for choice, plan in zip(selection.cases, plans, strict=True):
+        assert plan.config.evaluation.scenario.seed == choice.seed
+        assert plan.config.policy.weights == profiles[choice.seed].policy.weights
+
+    for profile, other in permutations(profiles, 2):
+        # Both inputs are valid separately. Swapping either side must fail before activation.
+        with pytest.raises(ValueError):
+            evaluation.validate(
+                profile.model_copy(update={"program": other.program, "protocol": other.protocol})
+            )
+        with pytest.raises(ValueError):
+            evaluation.validate(profile.model_copy(update={"policy": other.policy}))
 
 
 def result_for_comparison(scene):
