@@ -341,6 +341,20 @@ def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
         "material",
         External(library="fixture", entry="one", sha256=asset.manifest.version("material").sha256),
     )
+    # A registered candidate can precede the mounted catalog during a rollout.
+    # Do not publish a partial point or fall back to a different library.
+    pair.configure(site)
+    catalog = Path(pair.source["catalog"])
+    contents = json.loads(catalog.read_bytes())
+    contents["one"]["library"] = "other"
+    catalog.write_text(json.dumps(contents))
+    with pytest.raises(ValueError, match="missing catalog binding.*lab/fixture/one"):
+        backup.snapshot(pair.source, "stale", "data")
+    with pair.db.session() as db:
+        state = db.execute("SELECT issue,operation FROM recovery_state").fetchone()
+        assert state["issue"] == "mismatch" and state["operation"]
+    assert backup.abandon(pair.source, "stale")["abandoned"]
+    assert (root / "one.bin").read_bytes() == b"source"
     pair.configure(site)
     a = send(site, "a", b"alpha")
     site.call("DELETE", "versions/a")
