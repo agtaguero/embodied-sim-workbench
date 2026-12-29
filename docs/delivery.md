@@ -187,7 +187,7 @@ python -m tools.delivery "$SITE" authorize "$MAIN" --active "$ACTIVE" --until "$
 python -m tools.delivery "$SITE" auto
 ```
 
-- **授权范围。** 单次 `auto` 不联网更新 Git。有效期内只跟踪已准主线及其快进提交。复查配置摘要、工具、现场修订及现役基线，同时触发只执行一份，已完成的相同提交不再部署。验收中主线推进、授权过期或私有配置变更会阻止继续晋升。可用 `pause` 暂停，恢复需重新授权。不得用 `init` 覆盖旧记录、丢失的账本或在途操作。
+- **授权范围。** 单次 `auto` 不联网更新 Git。授权绑定裸库目录所在设备和目录身份。更换 Git 裸库目录或从未记录该身份的旧工具升级时，核对实际主线与当前发布后重新授权。旧版尚未晋升的候选须重新验收。站点配置中的发布预算应覆盖工作卷上最大单镜像的完整压缩层、配置和额外开销。有效期内只跟踪已准主线及其快进提交。复查配置摘要、工具、现场修订及现役基线，同时触发只执行一份，已完成的相同提交不再部署。验收中主线推进、授权过期或私有配置变更会阻止继续晋升。可用 `pause` 暂停，恢复需重新授权。不得用 `init` 覆盖旧记录、丢失的账本或在途操作。
 - **已锁定的候选。** 站点可选 `staged_builds`。其中 `source` 为 40 位小写十六进制提交，`builds` 为全部启用角色到本站 [BuildResult](#交付记录) 键的映射。只有主线提交匹配时才采用这批记录，复核角色输入、基础镜像、平台、构建工具、候选仓库、清单和配置摘要，拒绝用重新构建的近似产物替换指定摘要。其他提交按现役构建记录增量处理。仍须运行软件回归和适用的变更检查。运维方须保护候选记录、站点配置、检查命令及独占锁，禁止候选自行写入。
 - **检查与维护。** 检查命令在原有输入外从 `WB_CONTEXT` 读取操作、提交、阶段和配置摘要，维护命令还接收 `action` 和上次 Helm 值 `previous`。核对通过后返回布尔 `passed` 和非空 `evidence`。可将 `probe` 配成 `python -m tools.delivery.probe NAMESPACE NAME --web-port PORT` 的参数数组，以独占回环端口转发到所核 Pod，复核页面、任务与任务列表。无网关时省略端口。各服务可在 `services` 中显式指定非 root 的 `runAsUser`、`runAsGroup`、`fsGroup`、`readOnlyRootFilesystem`、`resources` 和 `recreate`。
 - **业务准入。** 配置 `PG_DSN` 后，`references` 和 `maintenance` 中的 `closed`、`migrate`、`rollback`、`open` 可分别调用 `python -m tools.delivery.admission 操作名`。`closed --seconds N` 超时仅在确认原应用可继续工作后延后，无法确认时保留待办。首装空库由 `migrate` 在关闭状态初始化，升级只执行摘要与本次控制面一致的迁移。启用工作角色时 `rollback` 和 `open` 另给 `--bindings 目录`，按 `runtime.template` 读取同名摘要加 `.json` 的 [Trial](../contracts/api/trial.py)，要求打包模式、命名空间和角色引用完全一致，核对旧绑定后原子切换。模板现仅支持单项目。业务兼容性和原生任务续跑还须按[验收隔离](#验收隔离)独立举证。
