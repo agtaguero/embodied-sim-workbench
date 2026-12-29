@@ -200,6 +200,8 @@ def test_interrupted_multipart(site, monkeypatch, retry):
     elif retry == "same":
         site.call("POST", commit)
         assert numbers == [1, 2, 2]
+        with site.db.session() as db:
+            assert not db.execute("SELECT 1 FROM transfers WHERE object_key=%s", (key,)).fetchone()
         assert site.objects.read(key, asset.manifest.members[0])
     else:
         if retry == "truncated":

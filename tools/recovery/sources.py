@@ -1,0 +1,211 @@
+"""Resolve only approved catalog entries, pinned dependencies and committed final keys."""
+
+import json
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+
+from contracts.api import External, Manifest, Upload
+from contracts.api.trial import Trial
+from tools.recovery import dependencies
+from tools.recovery.media import directory, name, read
+from workbench.storage.capacity import digest
+from workbench.storage.content import Mismatch
+from workbench.storage.objects import Objects, object_key
+
+
+def objects(settings):
+    key = json.loads(Path(settings["credentials"]).read_bytes())
+    client = boto3.client(
+        "s3",
+        endpoint_url=settings["endpoint"],
+        region_name="us-east-1",
+        aws_access_key_id=key["accessKey"],
+        aws_secret_access_key=key["secretKey"],
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+            connect_timeout=5,
+            read_timeout=120,
+            retries={"max_attempts": 1},
+        ),
+    )
+    return Objects(None, client, settings["stage"], settings["final"], settings.get("prefix", ""))
+
+
+def logical(group, number):
+    return object_key(group["project"], group["version"], group["manifest"], number)
+
+
+def template(config):
+    if not config.get("trial"):
+        return None
+    return Trial.model_validate_json(Path(config["trial"]).read_bytes())
+
+
+def catalog(config):
+    if not config.get("catalog"):
+        return {}
+    entries = {}
+    for entry, item in json.loads(Path(config["catalog"]).read_bytes()).items():
+        key = (name(item["project"]), name(item.get("library", "trial")), name(entry))
+        entries[key] = (Path(item["root"]), Upload.model_validate_json(json.dumps(item["asset"])))
+    return entries
+
+
+def origin(config, entries, group):
+    kind = group["type"]
+    if kind == "catalog":
+        root, asset = entries[group["project"], group["library"], group["name"]]
+        if asset.kind != group["kind"] or asset.manifest.digest() != group["manifest"]:
+            raise ValueError("catalog binding changed")
+        return directory(root)
+    if kind == "inputs":
+        return directory(config["inputs"])
+    if kind == "files":
+        return directory(config["files"][group["name"]]["root"])
+    if kind == "image":
+        return directory(config["images"][group["image"]])
+    raise ValueError("unknown source")
+
+
+def bind(config, vault, index, snapshots, required):
+    entries = catalog(config)
+    groups = index["groups"] = []
+    versions = {(v["project"], v["id"]): v for v in index["business"]["versions"]}
+    settings = config["s3"]
+    if settings["stage"] == settings["final"]:
+        raise ValueError("separate staging and final buckets required")
+    volumes = config["capacity"]["volumes"]
+    object_root = volumes[config.get("object_volume", "hdd")]["path"]
+    object_backup = vault.opposite(Path(object_root))
+    for item in index["business"]["coverage"]:
+        project, version = name(item["project"]), name(item["id"])
+        v = versions[project, version]
+        manifest = Manifest.model_validate_json(v["manifest"])
+        group = dict(
+            project=project,
+            version=version,
+            mode=item["mode"],
+            kind=v["kind"],
+            manifest=manifest.digest(),
+            members=manifest.model_dump(mode="json")["members"],
+        )
+        if v["external_entry"]:
+            ext = External.model_validate_json(v["external_entry"])
+            if ext.sha256 != v["sha256"]:
+                raise ValueError("external version mismatch")
+            group.update(type="catalog", library=ext.library, name=ext.entry)
+            root = origin(config, entries, group)
+            group["backup"] = vault.opposite(root / manifest.members[0].path)
+        else:
+            # The S3 and database volume mapping is part of the approved site configuration.
+            group.update(
+                type="object",
+                bucket=settings["final"],
+                prefix=settings.get("prefix", ""),
+                backup=object_backup,
+            )
+        groups.append(group)
+    if index["scope"] == "daily":
+        return
+    trial = template(config)
+    active = {r["project"]: r["template"] for r in index["database"]["active"]}
+    if trial and active.get(trial.inputs.project) != trial.digest():
+        raise ValueError("trial is not the active template")
+    if active and (not trial or set(active) != {trial.inputs.project}):
+        raise ValueError("supply the active trial and material roots")
+    index["trial"] = trial.model_dump(mode="json") if trial else None
+    templates = [Trial.model_validate_json(r) for r in snapshots]
+    if trial:
+        templates.append(trial)
+    if templates:
+        root = directory(config["inputs"])
+        inputs = {}
+        for site in templates:
+            for bundle in (site.inputs, *(p.inputs for p in site.production)):
+                required.update(bundle.images.values())
+                for member in bundle.files.members:
+                    if inputs.setdefault(member.path, member) != member:
+                        raise ValueError("inconsistent pinned input paths")
+        by_volume = {}
+        for member in inputs.values():
+            target = vault.opposite(root / member.path)
+            by_volume.setdefault(target, []).append(member.model_dump())
+        groups.extend(
+            dict(type="inputs", backup=label, members=members)
+            for label, members in by_volume.items()
+        )
+    for key, entry in config.get("files", {}).items():
+        assets = Upload.model_validate_json(
+            json.dumps(dict(kind="material", manifest=entry["manifest"]))
+        )
+        root = directory(entry["root"])
+        label = vault.opposite(root / assets.manifest.members[0].path)
+        groups.append(
+            dict(
+                type="files",
+                name=name(key),
+                backup=label,
+                members=assets.manifest.model_dump(mode="json")["members"],
+            )
+        )
+    selected = config.get("images", {})
+    required.update(config.get("infrastructure_images", {}).values())
+    if index["scope"] == "site":
+        if not index["state"].get("active") or not index["state"].get("tools", {}).get("current"):
+            raise ValueError("site recovery requires an active release and operations image")
+        if (
+            not {"installation", "cluster", "volumes", "network", "certificates"}
+            <= config.get("files", {}).keys()
+        ):
+            raise ValueError("missing reconstruction dependencies")
+        if not required.issubset(selected):
+            raise ValueError("missing pinned image for startup, rollback or resumption")
+        selected = {ref: selected[ref] for ref in sorted(required)}
+    expected = {
+        b["body"]["image"].split("@")[-1]: b["body"]["config"]
+        for b in index["releases"].values()
+        if b["kind"] == "BuildResult"
+    }
+    index["unarchived_images"] = sorted(required - set(selected))
+    for ref, path in selected.items():
+        members = dependencies.image(path, ref, expected_config=expected.get(ref.split("@")[-1]))
+        groups.append(
+            dict(
+                type="image",
+                image=ref,
+                backup=vault.opposite(Path(path)),
+                members=[m.model_dump() for m in members],
+            )
+        )
+
+
+def reader(config, vault):
+    entries = catalog(config)
+    store = objects(config["s3"])
+    roots = {}
+
+    def fetch(group, number, member, stream):
+        if group["type"] == "object":
+            if store.final != group["bucket"] or store.prefix != group["prefix"]:
+                raise ValueError("changed source bucket")
+            if not store.read(logical(group, number), member, stream):
+                raise Mismatch("missing committed object")
+        else:
+            if id(group) not in roots:
+                roots[id(group)] = origin(config, entries, group)
+            path = roots[id(group)] / member.path
+            if vault and vault.opposite(path) != group["backup"]:
+                raise ValueError("source and destination on same disk")
+            read(path, member, stream)
+
+    return fetch
+
+
+def binding(config):
+    """Changing an endpoint or root requires a fresh boundary. Credentials may rotate."""
+    return digest({k: v for k, v in config.items() if k not in ("capacity", "max_age_seconds")})
