@@ -13,7 +13,7 @@
 
 ## 项目请求
 
-通过 [Database.initialize](../src/workbench/storage/database.py) 依次应用[首版结构](../src/workbench/storage/001.sql)、[Job 记录](../src/workbench/storage/002.sql)、[调度与维护](../src/workbench/storage/003.sql)和[生效模板](../src/workbench/storage/004.sql)。已有库只补齐未应用的迁移，同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
+通过 [Database.initialize](../src/workbench/storage/database.py) 依次应用[首版结构](../src/workbench/storage/001.sql)、[Job 记录](../src/workbench/storage/002.sql)、[调度与维护](../src/workbench/storage/003.sql)、[生效模板](../src/workbench/storage/004.sql)和[数据集记录](../src/workbench/storage/005.sql)。已有库只补齐未应用的迁移，同一结构可重入，未知版本或迁移摘要冲突时停止。装配 `create_app(registry, verify)` 时传入项目材料目录、分桶的 S3 客户端及验证 Bearer 凭据的可信函数。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。
 
 1. `PUT versions/{id}/external` 仅接受库、条目和摘要。站点按项目限定可登记清单及材料或权重类型，原件缺失或变化时重新核验相同登记。成员路径按字符串升序排列且唯一，单文件版本取原始文件摘要，多文件版本取 `Manifest` 的规范摘要。
 2. `PUT uploads/{id}` 预约平台材料或权重，执行实例用 `PUT batches/{id}` 预约批次。上传 ID 即项目内版本 ID。按 `Manifest.from_batch` 列出本批文件，终止和后观测图片列入附件。对每个从零计数的成员请求 `POST uploads/{id}/members/{index}`，按返回长度向限时地址 PUT 暂存字节。调用 `POST uploads/{id}/commit` 后才可按版本和摘要读取。批次提交只登记结果及核验过的文件，轨迹可用性还需[独立读回](#批次读回)。
@@ -29,6 +29,17 @@
 - 每个请求只有一个工作项 `demo-0`。动作来自 `operator` 或 `script`。角色为 `benchmark` 和 `data`。协议版本取规范编码的 `Recipe` 摘要。扩增使用一个训练父示范，绑定原生内容及规范编码的 `TrainingParent`。无原生生产项时从站点编码省略 `production`，保留已有模板的摘要。
 - 创建人读取 `GET runs/{id}/preview`，按 `POST runs/{id}/control` 依次发送 `start`、`step` 和 `finish`。只有步进带七维有限动作，各分量在闭区间 `[-1,1]`。命令绑定当前尝试、下一序号和 Unix 毫秒失效时间，剩余有效期至多一秒。响应包含当前阶段、已执行步数、上限、已确认序号和 JPEG 画面。409 或响应丢失时先重读，禁止重发旧动作。
 - 仅绑定的存活 Pod 调用 `POST runs/{id}/exchange`。首帧从预览、序号 0、步数 0 开始。重复轮询不改变序号。收到命令后用下一帧确认，只有步进增加步数。最后一帧为 `sealed`。录制结束与发布成功分别判定，未提交批次不能作为数据集输入。
+
+### 数据集请求
+
+启用后台调度后，沿用项目权限、请求键和批次发布规则。数据结构见[数据集契约](api/datasets.py)，内容检查和交付文件见[轨迹组合](trajectory/README.md#质检与交付包)。
+
+1. 用 `GET datasets` 查询可用轨迹和已提交的检查、交付版本。用 `PUT datasets/quality/{key}` 传入有序的 `items`，每项固定 `version` 和 `work_id`，一次选 1 至 64 条不同记录。可附正数 `action_limit`。服务端从本项目可读的已提交回合解析文件与源配置，调用方不能指定路径。
+2. 由 `GET runs/{id}` 获取结果版本，用 `GET datasets/{version_id}?sha256=…` 查看回合与逐项检查。用 `PUT datasets/export/{key}` 指定质检版本 `review`、从零计数的有序 `indices` 和交付名称 `name`。更换选择时另用新键。运行固定源版本，交付另引用质检版本。已隐藏、不可用、越界或不兼容时停止，重新核对目录与报告。
+3. 运行配置的唯一工作项为 `quality` 或 `export`，指令为服务端计划摘要。仅当前绑定实例可按计划序号和成员序号读取 `GET dataset-inputs/{index}/{part}`。结果为一条数据处理记录，步数表示处理回合数。批次中的单个 `Source` 指向第一条输入的 Parquet，完整输入以计划为准。发布前核对执行绑定、报告及归档摘要，随批次事务登记。没有新增原生轨迹。
+4. 用原版本清单下载成员。先查 `GET versions/{version_id}` 的引用与保护状态。所有者用 `PUT versions/{version_id}/protection?enabled=true&sha256=…` 选择保护，撤销时将 `enabled` 设为 `false`。工作台只对已交付版本提交带摘要的选择。保护和交付互不触发。
+
+[请求集成测试](../tests/integration/requests/test_datasets.py)覆盖范围、绑定、报告事务、回收与权限变化。
 
 ## 运行与消息
 
