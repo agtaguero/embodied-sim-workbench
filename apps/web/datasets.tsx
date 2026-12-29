@@ -12,7 +12,7 @@ type Review = {
   export: {name:string; review:Version; indices:number[]}|null
   report: {checks:Check[]; archive:{sha256:string;size:number}|null}
 }
-type Inventory = {protected:boolean; referenced_by:string[]}
+type Inventory = {version:Version; protected:boolean; referenced_by:string[]}
 
 const issues:Record<string,string> = {
   alignment:'时序错位', invalid_data:'数据不完整或格式错误', action_limit:'动作超限', split_conflict:'同源跨划分',
@@ -26,6 +26,27 @@ function Evidence({check}: {check:Check}) {
     {check.split && ' · '+check.split}
     {check.parent_id && ' · 父记录 '+check.parent_id}
   </span>
+}
+
+function References({version}: {version:Version}) {
+  const [data, setData] = useState<Inventory>()
+  const [error, fail] = useState('')
+  async function inspect() {
+    setData(undefined)
+    fail('')
+    try {
+      const info = await read<Inventory>('/api/versions/'+version.version_id)
+      if (info.version.sha256!==version.sha256) throw Error('版本摘要已变化')
+      setData(info)
+    } catch(e) {fail(String(e))}
+  }
+  return <details onToggle={e=>{if (e.currentTarget.open) inspect()}}>
+    <summary>查看引用与保护 · <code>{version.version_id}</code></summary>
+    {error ? <p role="alert">{error}</p> : data ? <>
+      <p>{data.protected ? '已登记保护' : '未选择保护'} · 引用本版本的任务　{data.referenced_by.join('、') || '无'}</p>
+      <code>SHA-256　{version.sha256}</code>
+    </> : '读取中…'}
+  </details>
 }
 
 function Select({rows, review, version, open}: Open & {rows:RecordCard[]; review?:Review; version?:Version}) {
@@ -103,6 +124,10 @@ function Select({rows, review, version, open}: Open & {rows:RecordCard[]; review
       <button className="mode" aria-pressed="false" disabled={busy || !indices.length} onClick={()=>pick([])}>清空</button>
       <small>已选 {indices.length} / {rows.length} 条 · {indices.reduce((n,i)=>n+rows[i].steps,0)} 步</small>
     </div>
+    {!!indices.length && <div className="references">
+      {[...new Map(indices.map(i=>[rows[i].version.version_id,rows[i].version])).values()]
+        .map(version=><References key={version.version_id} version={version}/>)}
+    </div>}
     {review ? <>
       <label className="field">交付名称<input type="text" maxLength={80} disabled={busy} placeholder="例如，桌面整理第一批" value={name} onChange={e=>setName(e.target.value)}/></label>
       <p className="note">按勾选顺序组合。改变筛选条件会保留已选项，取消后重选可调整顺序。</p>

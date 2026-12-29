@@ -106,5 +106,7 @@ textarea:focus {outline:2px solid #00786b}
 .library .protection {margin-top:20px; padding:20px; border-radius:12px}
 .library .protection button {width:auto; margin-top:12px}
 .library h2 {flex-wrap:wrap; gap:6px}
-.results.library > a, .library details {display:inline-block; margin-block:12px}
-.library details {display:block}
+.results.library > a {display:inline-block; margin-block:12px}
+.library details {margin-block:12px}
+.library .references {font-size:14px; max-height:150px; overflow-y:auto; color:#52666a}
+.library .record em {display:inline-block}
