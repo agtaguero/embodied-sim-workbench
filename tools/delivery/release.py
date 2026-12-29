@@ -186,6 +186,10 @@ def release(
         if proof["baseline"] != state["active"] or proof["target"] != digest(target):
             raise ValueError("stale baseline or different configuration")
         current = store.read("Release", state["active"]) if state["active"] else None
+        if current and any(
+            current["target"].get(key) != target.get(key) for key in ("site", "name", "namespace")
+        ):
+            raise ValueError("an application release cannot switch sites")
         require_live(platform, current)
         old = current["values"]["images"] if current else {}
         for role, image in old.items():
@@ -234,7 +238,11 @@ def release(
             guard(state)
         if state["pending"]["maintain"]:
             rollout.step("drain")
-            rollout.transition("closed")
+            if rollout.transition("closed") is False:
+                if not current:
+                    raise RuntimeError("initial installation not drained")
+                rollout.withdraw()
+                return None
         if (
             operator
             and "control" in builds
@@ -242,6 +250,8 @@ def release(
         ):
             if not state["pending"]["maintain"]:
                 raise RuntimeError("schema changes require a maintenance window")
+            if guard:
+                guard(state)
             rollout.step("migrate")
             rollout.transition("migrate")
         if guard:

@@ -3,6 +3,7 @@
 from pathlib import Path
 from uuid import uuid4
 
+import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -126,3 +127,30 @@ def test_binding_activation_rollback_and_held_work_remain_independent(
         )
         db.execute("UPDATE runs SET state='cancelled'")
         assert admission.references(db) == []
+
+
+def test_application_maintenance_cannot_release_someone_elses_hold(empty, target):
+    with empty.session() as db:
+        assert admission.close(db, first=True, seconds=0, operation="first") == "empty"
+        assert admission.abandon(db, "first") == "empty"
+        admission.migrate(empty, target, operation="first")
+        with pytest.raises(psycopg.Error, match="verification"):
+            gates.maintenance(db, "open")
+        with pytest.raises(Conflict, match="ownership"):
+            admission.abandon(db, "unrelated")
+        assert admission.abandon(db, "first") == "closed"
+        with pytest.raises(Conflict):
+            writable(db)
+        assert admission.close(db, first=True, seconds=0, operation="reinstall") == "closed"
+        admission.migrate(empty, target, operation="reinstall")
+        with pytest.raises(Conflict, match="ownership"):
+            admission.activate(db, None, target, None, operation="unrelated")
+        admission.activate(db, None, target, None, operation="reinstall")
+        writable(db)
+        assert admission.activate(db, None, target, None, operation="reinstall") == "open"
+        assert admission.close(db, first=False, seconds=0, operation="upgrade") == "closed"
+        with pytest.raises(Conflict, match="ownership"):
+            admission.migrate(empty, target, operation="unrelated")
+        admission.migrate(empty, target, operation="upgrade")
+        admission.activate(db, None, target, dict(runtime={}), operation="upgrade")
+        writable(db)

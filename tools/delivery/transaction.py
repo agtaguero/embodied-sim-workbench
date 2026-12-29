@@ -44,7 +44,7 @@ class Rollout:
 
     def transition(self, action, release=None):
         if self.operator:
-            self.operator(action, release or self.job, self.baseline)
+            return self.operator(action, release or self.job, self.baseline)
         elif self.maintenance and action in ("closed", "open"):
             self.maintenance(action)
 
@@ -89,7 +89,12 @@ class Rollout:
     def apply(self):
         self.step("apply")
         try:
-            self.platform.apply(self.job["values"])
+            try:
+                self.platform.apply(self.job["values"])
+            except subprocess.CalledProcessError:
+                # A failed client may have lost the response after Helm deployed.
+                if observe(self.platform) != (self.job["expected"], self.job["values"], "deployed"):
+                    raise
             self.confirm()
         except (RuntimeError, subprocess.CalledProcessError, ValueError):
             if self.baseline and self.job["phase"] == "apply":
@@ -142,6 +147,9 @@ class Rollout:
         if self.job["phase"] != "copy" and prior:
             self.transition("rollback", prior)
             self.platform.verify(prior["values"])
+        elif self.job["phase"] != "copy" and self.operator and "schema" in self.job["target"]:
+            # No prior application. Leave the entrance closed and release only our PG hold.
+            self.transition("rollback")
         if self.job["phase"] == "copy":
             self.job["maintain"] = False
         return self.finish()

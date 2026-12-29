@@ -62,6 +62,9 @@
   "references": ["/opt/trial/check", "references"],
   "maintenance": {
     "closed": ["/opt/trial/check", "drain-and-close"],
-    "open": ["/opt/trial/check", "reopen"]
-  }
+    "open": ["/opt/trial/check", "reopen"],
+    "rollback": ["/opt/trial/check", "compatible-prior"],
+    "idle": ["/opt/trial/check", "no-writers"]
+  },
+  "tool_check": ["/opt/trial/check", "tool-compatibility"]
 }

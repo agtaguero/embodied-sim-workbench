@@ -9,12 +9,22 @@ from pathlib import Path
 from workbench.storage.capacity import digest, load, save
 
 
+def pinned(tool):
+    if not tool or not re.fullmatch(
+        r"[a-z0-9][a-z0-9.:_/-]*/[a-z0-9._/-]+@sha256:[a-f0-9]{64}", tool
+    ):
+        raise ValueError("a pinned tool manifest is required")
+    return tool
+
+
 class Records:
     def __init__(self, path):
         self.root = Path(path)
         self.pointer = self.root / "active.json"
 
     def initialize(self, *, tool=None):
+        if tool:
+            pinned(tool)
         self.root.mkdir(mode=0o700)
         (self.root / "site.lock").touch(mode=0o600, exist_ok=False)
         state = dict(active=None, rollback=None, pending=None)
@@ -82,3 +92,10 @@ class Records:
         if value["schema"] != 1 or value["kind"] != kind or digest(value) != key:
             raise ValueError("unexpected record")
         return value["body"]
+
+
+if __name__ == "__main__":
+    import sys
+
+    # The fixed bootstrap needs only read access to the pointer, not the site configuration.
+    print(pinned(load(Records(sys.argv[1]).pointer)["tools"]["current"]))

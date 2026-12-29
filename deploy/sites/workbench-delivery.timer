@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for an approved application release
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target
