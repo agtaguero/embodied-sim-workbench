@@ -21,7 +21,6 @@ from contracts.api.production import Control, Preview
 from contracts.api.protection import Protection
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
-from workbench.benchmarks import evaluation
 from workbench.benchmarks.production import catalog
 from workbench.datasets import service as datasets
 from workbench.execution import evaluations, queue, retention, runs
@@ -180,9 +179,8 @@ def create_app(
 
     @router.get("/benchmarks")
     def benchmarks(project: Id, auth: Auth):
-        with registry.database.session() as db:
-            member(db, project, auth())
-            return evaluation.catalog(site if site and site.inputs.project == project else None)
+        with registry.database.session() as db, db.transaction():
+            return evaluations.benchmarks(db, project, auth(), site)
 
     @router.put("/evaluations/{key}")
     def evaluate(project: Id, key: Id, body: Annotated[Selection, wire(Selection)], auth: Auth):
