@@ -178,6 +178,13 @@ def test_unsampled_layout_requires_verified_tree(tmp_path, monkeypatch):
         dojo.verify_layouts(tmp_path)
 
 
+def test_installer_and_standalone_role_pin_the_same_layout_revision():
+    from workbench.benchmarks import evaluation
+
+    assert f"{dojo.LAYOUT_ROOT}/" == evaluation.ROBODOJO_LAYOUT_ROOT
+    assert evaluation.ROBODOJO_LAYOUT_TREE == dojo.LAYOUT_TREE
+
+
 def test_role_without_contracts_rechecks_pinned_layout_and_complete_tree(tmp_path, monkeypatch):
     from contracts.api import Manifest
     from contracts.artifacts import Member

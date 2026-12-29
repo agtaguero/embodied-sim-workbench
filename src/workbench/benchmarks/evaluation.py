@@ -12,6 +12,9 @@ from workbench.benchmarks.production import OPTIONS
 from workbench.benchmarks.protocols import required_protocols
 
 TOKENIZER = "8986bb4f423f07f8c7f70d0dbe3526fb2316056c17bae71b1ea975e77a168fc6"
+# The standalone simulation role checks the same 8,070 layouts without importing control.
+ROBODOJO_LAYOUT_ROOT = "Assets/Eval_Layout/RoboDojo/arx_x5/"
+ROBODOJO_LAYOUT_TREE = "f5c3325152256b986d8484b940e112e8e860e418adc054abf6cbf8d73c8f3d55"
 # Adapter version here describes the wire and control conventions. Actual role images are
 # independent versioned launch dependencies and are included in the comparison key.
 ADAPTER = {
@@ -227,10 +230,26 @@ def validate(profile):
 
 
 def validate_scenes(program, environment):
-    """Check direct and indexed LIBERO manifests before offering the whole suite."""
-    if program.benchmark != "libero":
+    """Check the pinned layout tree or required scene files before offering a suite."""
+    key = program.benchmark
+    if key == "robodojo":
+        layouts = Manifest(
+            members=tuple(m for m in environment.members if m.path.startswith(ROBODOJO_LAYOUT_ROOT))
+        )
+        if layouts.digest() != ROBODOJO_LAYOUT_TREE:
+            raise ValueError("wrong revision or incomplete RoboDojo layouts")
         return
-    paths = {m.path for m in environment.members}
+    paths = {m.path for m in environment.members if m.size}
+    if key == "robotwin":
+        if "assets/embodiments/aloha-agilex/config.yml" not in paths or not any(
+            p.startswith("assets/objects/") for p in paths
+        ):
+            raise ValueError("incomplete RoboTwin scenes or ALOHA configuration")
+        return
+    if key == "robocasa":
+        if not any(p.startswith("objects/") and p.endswith(".xml") for p in paths):
+            raise ValueError("incomplete RoboCasa365 scenes")
+        return
     for s in program.scenarios:
         if (
             f"libero/libero/init_files/{s.group}/{s.task}.pruned_init" not in paths

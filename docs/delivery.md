@@ -168,6 +168,8 @@ python -m workbench.benchmarks.schedule --profile /verified.json \
 | `robocasa` | 7 | 18000 | `robocasa/` | `objects/` 配套 `pretrain` 场景，保留每个容器独立的 XML 写入目录 |
 | `robodojo` | 0、1、2 分项 | 22500 | `robodojo/seed-N/59999/` | `N` 与该项种子一致。`Assets/` 包含物体、机器人及 `Eval_Layout/RoboDojo/arx_x5/` 完整布局树 |
 
+[安装预检](../src/workbench/benchmarks/evaluation.py)逐项检查 LIBERO 任务和初态。RoboTwin 至少要有 ALOHA AgileX 的 `config.yml` 和物体文件，RoboCasa365 要有物体 XML。RoboDojo 单个种子的配置也须核对固定版本的整份布局清单。预检不遍历场景的动态依赖，仍须独立核对材料摘要和仿真加载结果。
+
 后三种仿真材料只读挂到 `/materials`。RoboTwin 和 RoboCasa365 复用[生成环境](#生成角色的离线复验)。
 
 RoboDojo 按[接入前检查](architecture.md#robodojo-接入前检查)单独核验 Isaac Sim 5.1、扩展、[依赖锁](../deploy/images/robodojo.lock)和[源码包](../deploy/images/robodojo-sources.sha256)。用[准备脚本](../deploy/images/robodojo_sources.py)在构建工作区执行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。将生成的树放入仿真运行环境的 `/app/robodojo`，核对其中 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 可单独核对布局。缺少许可或离线扩展时停用该入口。
