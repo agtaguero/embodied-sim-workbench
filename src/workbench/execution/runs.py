@@ -236,13 +236,11 @@ def check_sidecar(db, batch, result, payload):
         or (recipe.benchmark == "libero") != bool(sidecar.terminal)
     ):
         raise Conflict("unexpected production lineage")
-    if request.config.evaluation and (
-        sidecar.parent_id
-        or not sidecar.terminal
-        or sidecar.split != "eval"
-        or sidecar.processing_version != request.config.evaluation.benchmark + "-eval-v1"
-    ):
-        raise Conflict("invalid evaluation trajectory lineage")
+    if request.config.evaluation:
+        try:
+            sidecar.evaluation_index(request.config.evaluation.benchmark)
+        except ValueError as exc:
+            raise Conflict("invalid evaluation trajectory lineage") from exc
     attachments = set(batch.attachments)
     for obs in [sidecar.terminal, *(f.post for f in sidecar.frames)]:
         if obs and (

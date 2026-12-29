@@ -15,7 +15,7 @@ from contracts.execution import Assignment
 from contracts.trajectory import CameraSource, Frame, Observation, Sidecar
 from workers.common.publish import publish
 from workers.common.session import assignment
-from workers.data.trajectory import META, features, verify_snapshot
+from workers.data.trajectory import features, seal_metadata, verify_snapshot
 
 
 def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
@@ -78,7 +78,7 @@ def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
         episode_index=dataset_idx,
         config_sha256=task.binding.config_sha256,
         parent_id=recipe.parent if recipe else None,
-        processing_version=provider + "-eval-v1"
+        processing_version=provider + "-eval-v2"
         if plan
         else provider + "-native-v1"
         if recipe
@@ -170,9 +170,7 @@ def build(root, task, retain, upload, episode=None, *, recipe=None):
                 traces += 1
         rows.append((record, source, ref))
     metadata = (
-        tuple(Member.measure(root, f"lerobot/{path}") for path in META)
-        if writer is not None
-        else ()
+        seal_metadata(root, "eval" if plan else "train", traces) if writer is not None else ()
     )
     members = [*files, *metadata]
     for _, _, ref in rows:

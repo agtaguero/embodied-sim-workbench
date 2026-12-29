@@ -10,11 +10,20 @@ from lerobot.common.datasets import compute_stats, utils
 from lerobot.common.datasets.lerobot_dataset import CODEBASE_VERSION
 from PIL import Image
 
-from contracts.artifacts import Batch, Result, Source
+from contracts.artifacts import Batch, Member, Result, Source
 from contracts.execution import Camera, Layout, RunConfig
 from contracts.trajectory import Sidecar
 
 META = (utils.INFO_PATH, utils.TASKS_PATH, utils.EPISODES_PATH, utils.EPISODES_STATS_PATH)
+
+
+def seal_metadata(root: Path, split: str, count: int) -> tuple[Member, ...]:
+    """Correct the writer's default training index before any version digest is computed."""
+    if split != "train":
+        info = utils.load_info(root / "lerobot")
+        info["splits"] = {split: f"0:{count}"}
+        utils.write_info(info, root / "lerobot")
+    return tuple(Member.measure(root, f"lerobot/{path}") for path in META)
 
 
 def features(layout: Layout) -> dict:
@@ -84,6 +93,8 @@ def check_sidecar(root: Path, result: Result, layout: Layout, digest: str) -> Si
         raise ValueError("sidecar must be outside LeRobot")
     sidecar = Sidecar.model_validate_json(ref.sidecar.verify(root).read_bytes())
     sidecar.check_binding(ref, digest, layout, result.steps)
+    if result.measurement and sidecar.split != "eval":
+        raise ValueError("native evaluation trajectory cannot be training data")
     for obs in chain([sidecar.terminal], (f.post for f in sidecar.frames)):
         if obs is not None:
             if len(obs.state) != len(layout.state) or len(obs.images) != len(layout.cameras):
@@ -128,7 +139,13 @@ def verify_snapshot(
                 )
         if batch.metadata:
             metadata = batch.metadata
-    verify_dataset(root, config.layout, episodes, metadata, "train")
+    split = "train"
+    if config.evaluation and episodes:
+        # Each installed evaluation retains at most one fixed-rate episode.
+        ((retained, _, _),) = episodes
+        side = Sidecar.model_validate_json(retained.trajectory.sidecar.verify(root).read_bytes())
+        split = side.evaluation_index(config.evaluation.benchmark)
+    verify_dataset(root, config.layout, episodes, metadata, split)
 
 
 def verify_dataset(root, layout, episodes, metadata, split):
