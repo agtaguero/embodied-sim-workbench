@@ -103,12 +103,18 @@ def test_terminal_observation_actual_ticks_and_native_video(monkeypatch, tmp_pat
     )
     actions = np.arange(700, dtype=np.float32).reshape(50, 14)
     episode = twin.Episode(native, env, CASE, lambda _: actions, tmp_path / "trial.raw")
+    events = []
+    monkeypatch.setattr(
+        twin, "event", lambda name, index: events.append((name, index, episode.ticks))
+    )
     episode.call("reset")
     episode.call("update_obs", observation())
     np.testing.assert_array_equal(episode.call("get_action"), actions)
     with pytest.raises(ValueError, match="unexpected"):
         episode.call("get_action")
+    assert not events
     env.take_action(actions[0], action_type="qpos")
+    assert events == [("first-action", CASE["index"], 37)]
     assert episode.terminal and len(episode.actions) == 1
     assert episode.ns == [0, 148_000_000]
     with pytest.raises(PolicyError, match="controller"):

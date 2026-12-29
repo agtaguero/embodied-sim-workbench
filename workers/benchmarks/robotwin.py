@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from workers.benchmarks.joint_episode import CAMERAS, run_child, serve
+from workers.common.session import event
 
 IMAGE_SHAPE = (240, 320, 3)
 INSTRUCTIONS = {"demo_clean": "seen", "demo_randomized": "unseen"}
@@ -130,6 +131,8 @@ class Episode:
                 if not lo - 1e-5 <= target <= hi + 1e-5:
                     raise ValueError("invalid native RoboTwin gripper target")
                 self.grippers.append(target)
+            if len(self.actions) == 1 and self.ticks:
+                event("first-action", index=self.case["index"])
             if self.native.is_episode_end(env):
                 final = env.now_obs if env.eval_success else env.get_obs()
                 self.observe(

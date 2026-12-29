@@ -43,6 +43,9 @@ def world(monkeypatch):
         fault=None,
     )
 
+    state.events = []
+    monkeypatch.setattr(native, "event", lambda name, index: state.events.append((name, index)))
+
     class Vector:
         def __init__(self, factories):
             self.n = len(factories)
@@ -119,6 +122,7 @@ def test_vector_stops_slots_independently_and_records_real_initial_observation(t
 
     rows = native.run_vector([item(i) for i in range(20)], infer, tmp_path, retain={"sample-6"})
     assert world.closed and world.calls[:2] == ["reset", 7]
+    assert world.events == [("first-action", i) for i in range(20)]
     np.testing.assert_array_equal(world.initial[:, 1], np.arange(20))
     for step, (slots, commands) in enumerate(world.calls[2:]):
         assert slots == list(range(step, 20))
@@ -150,6 +154,7 @@ def test_single_sample_uses_original_slot_seed_and_state(tmp_path, world):
     row = native.run(item(17), lambda obs: np.zeros((10, 7)), tmp_path)
     assert row["steps"] == 1 and row["native_seed"] == 24
     assert world.calls[:2] == ["reset", 24] and world.closed
+    assert world.events == [("first-action", 17)]
     np.testing.assert_array_equal(world.initial, [[0, 17]])
     assert not list(tmp_path.glob("*.raw"))
 
@@ -160,7 +165,7 @@ def test_single_sample_uses_original_slot_seed_and_state(tmp_path, world):
 def test_bad_action_chunk_closes_vector_and_recording(tmp_path, world, chunk):
     with pytest.raises(ValueError, match="action chunk"):
         native.run(item(0), lambda obs: chunk, tmp_path)
-    assert world.closed and len(world.calls) == 2
+    assert world.closed and len(world.calls) == 2 and not world.events
 
 
 def test_wrong_settling_interval_fails_before_inference(tmp_path, world):
@@ -225,6 +230,7 @@ def test_vector_corruption_aborts_all_slots(tmp_path, world, at, change):
     with pytest.raises(ValueError, match="vector environment reply"):
         native.run_vector([item(i) for i in range(20)], infer, tmp_path)
     assert world.closed
+    assert len(world.events) == (20 if at > 6 else 0)
     assert all((tmp_path / f"sample-{i}.mp4").exists() for i in range(len(world.writers)))
 
 

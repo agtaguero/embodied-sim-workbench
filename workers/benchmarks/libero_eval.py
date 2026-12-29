@@ -9,7 +9,7 @@ from pathlib import Path
 from time import perf_counter
 
 from workers.benchmarks.libero import policy_input
-from workers.common.session import canonical, digest
+from workers.common.session import canonical, digest, event
 
 # SHA-256 of canonical [(task, BDDL SHA-256, initial-state SHA-256), ...] in
 # native order 0. Old torch.load accepts pickle, so verify the pinned bytes
@@ -338,6 +338,8 @@ def _run(cases, infer, directory, retain):
             for j, i in enumerate(active):
                 episode = episodes[i]
                 episode.observe(obs[j], infos[j])
+                if step == 1:
+                    event("first-action", index=indices[i])
                 if done[j] or step == first["max_steps"]:
                     results[i] = episode.finish(
                         done[j], rewards[j], infos[j], start, startup, reset
