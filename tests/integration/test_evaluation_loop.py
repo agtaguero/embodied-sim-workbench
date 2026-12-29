@@ -19,11 +19,13 @@ from contracts.api.trial import Inputs
 from contracts.artifacts import Member
 from contracts.artifacts.evaluation import check_record, check_results
 from contracts.execution import Assignment
+from contracts.trajectory import Sidecar
 from workbench.execution.batches import check_batch
 from workers.benchmarks.evaluate import run
 from workers.common.evaluation import decode, query, shape
 from workers.common.session import canonical, send
 from workers.data.libero import build
+from workers.data.trajectory import verify_snapshot
 from workers.policies import evaluate
 
 
@@ -348,6 +350,7 @@ def check_download(tmp_path, task, request, history):
     else:
         assert trace["readers"] == ["LeRobot", "OpenPI"] and trace["original_frames"]
         assert trace["horizon"] == cfg.policy.horizon
+        check_evaluation_split(tmp_path, cfg, history)
         if provider == "libero":
             with pytest.raises(ValueError, match="decision"):
                 offline.initial(
@@ -358,6 +361,39 @@ def check_download(tmp_path, task, request, history):
             shutil.copyfile(original / "frame-2.npz", original / "frame-0.npz")
             with pytest.raises(ValueError, match="original camera pixels"):
                 offline.verify(root, original=original)
+
+
+def check_evaluation_split(root, cfg, history):
+    (part,) = [b for b in history if b.metadata]
+    (row,) = [r for r in part.results if r.trajectory]
+    ref = row.trajectory
+    path = ref.sidecar.verify(root)
+    side = Sidecar.model_validate_json(path.read_bytes())
+    key = cfg.evaluation.benchmark
+    assert side.split == side.evaluation_index(key) == "eval"
+    with pytest.raises(ValueError, match="lineage"):
+        side.model_copy(update={"split": "train"}).evaluation_index(key)
+    with pytest.raises(ValueError, match="conversion"):
+        side.evaluation_index("different")
+    info = root / "lerobot/meta/info.json"
+    data = json.loads(info.read_bytes())
+    assert data["splits"] == {"eval": "0:1"}
+    data["splits"] = {"train": "0:1"}
+    info.write_text(json.dumps(data))
+    metadata = tuple(Member.measure(root, m.path) for m in part.metadata)
+    sources = {r.work_id: r.source for r in part.results}
+    changed = part.model_copy(update={"metadata": metadata})
+    with pytest.raises(ValueError, match="inconsistent dataset metadata"):
+        verify_snapshot(root, cfg, (changed,), sources)
+    # The original converter used the writer's default index, but its sidecar
+    # was always evaluation-only. Keep that exact historical combination readable.
+    legacy = side.model_copy(update={"processing_version": key + "-eval-v1"})
+    assert legacy.split == "eval" and legacy.evaluation_index(key) == "train"
+    path.write_bytes(legacy.canonical_bytes())
+    trace = ref.model_copy(update={"sidecar": Member.measure(root, ref.sidecar.path)})
+    old = row.model_copy(update={"trajectory": trace})
+    rows = tuple(old if r == row else r for r in part.results)
+    verify_snapshot(root, cfg, (changed.model_copy(update={"results": rows}),), sources)
 
 
 def test_wire_rejects_wrong_cameras_bad_bytes_and_bad_action(task, staged_evaluation):

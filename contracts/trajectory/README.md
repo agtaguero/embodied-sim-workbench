@@ -25,7 +25,7 @@
 
 状态与动作优先按 m、rad、m/s、rad/s 表示，保留原单位及转换关系。姿态声明变换方向与四元数顺序。无量纲指令保留原定义与范围。特征名及映射匹配选定的 OpenPI 数据配置，例如 [LIBERO 样例](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/convert_libero_data_to_lerobot.py#L43-L90)的 `image`、`wrist_image`、`state` 和 `actions`。附属记录按相机声明来源、编码和已有损失。当前 `calibration` 可能只有原生相机说明，依赖内外参的用途须另核对标定数据。深度图另记尺度与无效值。
 
-**数据划分以附属记录为准。** [运行内转换](../../workers/data/libero.py)沿用 LeRobot 写入器的默认 `info.json.splits.train` 行区间，评测样本也有此索引。只读这个字段无法判定训练用途。质检按 `Sidecar.split` 区分 `eval` 和 `train`，交付包按实际划分重写索引。基准自身的场景划分（如 RoboCasa365 的 `pretrain`）单独核对。
+**数据划分以附属记录为准。** [运行内转换](../../workers/data/libero.py)对固定频率原生评测使用 `<基准>-eval-v2`，在计算文件摘要前把 LeRobot 的 `info.json.splits` 写为 `eval`。旧版 `<基准>-eval-v1` 和 OpenPI 示例沿用写入器的默认 `train` 行区间，不能据此授予训练用途。旧文件按原摘要读回。质检按 `Sidecar.split` 区分 `eval` 和 `train`，交付包按实际划分重写索引。基准自身的场景划分（如 RoboCasa365 的 `pretrain`）单独核对。
 
 ## 时序与附属文件
 

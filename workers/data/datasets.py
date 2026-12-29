@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import numpy as np
-from lerobot.common.datasets import utils
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
 from contracts.api import Manifest
@@ -19,10 +18,10 @@ from contracts.execution import Assignment
 from workers.common.publish import publish
 from workers.common.session import authorized, download, event
 from workers.data.trajectory import (
-    META,
     check_rows,
     check_sidecar,
     features,
+    seal_metadata,
     verify_dataset,
 )
 
@@ -171,11 +170,7 @@ def materialize(plan, roots, output):
                 episode.config_sha256,
             )
         )
-    if split != "train":
-        info = utils.load_info(output / "lerobot")
-        info["splits"] = {split: f"0:{len(mapped)}"}
-        utils.write_info(info, output / "lerobot")
-    metadata = tuple(Member.measure(output, f"lerobot/{path}") for path in META)
+    metadata = seal_metadata(output, split, len(mapped))
     verify_dataset(output, layout, mapped, metadata, split)
     (output / "lineage.json").write_bytes(plan.canonical_bytes())
     paths = sorted(

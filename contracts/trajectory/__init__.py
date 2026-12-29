@@ -106,6 +106,16 @@ class Sidecar(Contract):
         ):
             raise ValueError("invalid post-observation timestamp")
 
+    def evaluation_index(self, benchmark: str) -> Literal["eval", "train"]:
+        """The original conversion left LeRobot's default index on evaluation samples."""
+        if self.parent_id or not self.terminal or self.split != "eval":
+            raise ValueError("invalid evaluation trajectory lineage")
+        if self.processing_version == benchmark + "-eval-v1":
+            return "train"
+        if self.processing_version == benchmark + "-eval-v2":
+            return "eval"
+        raise ValueError("wrong evaluation conversion")
+
     def check_binding(
         self, ref: TrajectoryRef, config_sha256: str, layout: Layout, steps: int
     ) -> None:
