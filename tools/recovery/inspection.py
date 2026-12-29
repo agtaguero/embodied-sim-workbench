@@ -49,6 +49,9 @@ def comparison(db, store):
         (o["Key"], o["UploadId"])
         for o in inventory(client, "list_multipart_uploads", store.final, "Uploads")
     }
+    staging_uploads = {
+        o["Key"] for o in inventory(client, "list_multipart_uploads", store.stage, "Uploads")
+    }
     transfers = {r["object_key"]: r["upload_id"] for r in db.execute("SELECT * FROM transfers")}
     invalid = []
     pending = []
@@ -118,6 +121,7 @@ def comparison(db, store):
         unregistered=sorted(final),
         unknown_staging=sorted(stage),
         unknown_multipart=sorted({key for key, _ in uploads}),
+        staging_multipart=sorted(staging_uploads),
         unmatched_transfers=sorted(transfers),
     )
 
@@ -161,6 +165,7 @@ def inspect_locked(db, store):
                 "unregistered",
                 "unknown_staging",
                 "unknown_multipart",
+                "staging_multipart",
                 "unmatched_transfers",
             )
         )
