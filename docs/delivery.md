@@ -91,7 +91,7 @@ deploy/images/requests.sh
 
 ### 原生示范与生成
 
-沿用[后台调度](#单节点后台调度)的隔离试验站点、初始目录和生效流程。按[原生入口](architecture.md#评测与数据生产)逐项启用。站点现有的评测模板继续保留。生产 Job 没有推理容器，也不复制权重。禁止把测试身份、未经核验的生成环境或占位镜像带入业务站点。
+以下步骤用于[后台调度](#单节点后台调度)隔离站点的首次引导。已部署站点增加独立材料目录时见[评测与生产配置](#评测与生产配置)。按[原生入口](architecture.md#评测与数据生产)逐项启用。生产 Job 没有推理容器，也不复制权重。禁止把测试身份、未经核验的生成环境或占位镜像带入业务站点。
 
 1. **核对材料。** 在私有 `site.json` 增加可选数组 `production`，每个基准最多一项。每项提供 [recipe](../contracts/api/production.py)、`images` 和 `expected`。镜像仅含 `benchmark` 与 `data` 两个按摘要固定的引用。后者使用带 LeRobot v2.1、PyAV、NumPy 和 Pillow 的离线读回环境，LeRobot 源码在 `/opt/lerobot`。目录 `/original/<benchmark>/` 的所有文件按相对 `/original` 的路径排序，按[文件清单](../contracts/api/__init__.py)计算摘要，与独立清单的 `expected` 比较。预算计入输入副本、逐帧中间文件、原生输出、转换及上传期间的并存峰值。缺一项就停用对应入口。
 2. **在线采集。** LIBERO 目录另需保留同一修订下的 `scripts/collect_demonstration.py` 和 `scripts/init_path.py`。[绑定检查](../src/workbench/benchmarks/production.py)核对源码摘要、固定任务和通道。配方填 `schema_version` 为 `production/1`、`benchmark` 为 `libero`，按固定版本填 `revision` 和任务名 `task`。示例使用种子 `seed=7`、`split=train`、`limit=80`、`recording_seconds=120`。不填父示范和生成模板。
@@ -149,6 +149,59 @@ python -m workbench.benchmarks.schedule --profile /verified.json \
   --hours-per-day 8 --preparation-seconds 22.103 --handoff-seconds 10
 ```
 
+### 评测与生产配置
+
+在已有单项目站点上，使用与目标版本匹配的[运维镜像](#共享运维镜像)和[配置工具](../tools/evaluation.py)。按[数据库迁移](#数据库迁移)核对[资源库](../src/workbench/storage/008.sql)和[评测](../src/workbench/storage/009.sql)所需结构。基础 [Trial](../contracts/api/trial.py) 须已启用后台调度和打包模式。保留 OpenPI 示例的基础输入，按需增加以下绑定。
+
+#### 准备独立材料
+
+在隔离工作区将基础 `trial.json`、当前 `catalog.json` 及配套说明文件复制到 `/config`，将计划只读挂载到 `/plan`。每个评测权重和生产配方各用 `/original/<directory>/` 下的一份独立副本。`directory` 为互不重复的单级标识，目录树内禁止符号链接。工具会写入索引和候选配置，不得指向现役目录或材料库原件。按[材料要求](#离线材料与仓库)先核对来源及内容，计划中的摘要取自独立清单。
+
+`installations.json` 为非空数组，列出切换后要保留的**全部评测绑定**。每项填 `benchmark`、`directory`、`seed`、`minimum_mib`、`environment`、`weights` 和 `simulation`。后者是对应仿真镜像的完整 `仓库/路径@sha256:摘要` 引用。推理和数据镜像沿用基础模板，须事先核对其适配代码与输入版本。同一目标在示例、评测与生产中须使用同一镜像引用。
+
+每份评测副本包含 `<benchmark>/` 仿真材料和 `input/` 推理材料。`environment` 是以该仿真目录为根、排除工具生成的 `wb-inventory.json` 后的 [Manifest](../contracts/api/__init__.py) 摘要。`weights` 按[评测计时与排程](#评测计时与排程)的相对路径规则计算。两者均按路径排序并取 `Manifest.digest()` 的 64 位小写十六进制值，单文件清单也按此计算。`input/` 只放 `tokenizer/paligemma_tokenizer.model` 和所选基准的权重子树。每个检查点含 `params/` 及唯一的 `norm_stats.json`。
+
+| `benchmark` | `seed` | `minimum_mib` 下限 | 相对 `input/` 的检查点目录 | 仿真材料与注意事项 |
+| --- | --- | ---: | --- | --- |
+| `libero` | 7 | 13660 | `libero/` | 四个套件的 BDDL 和初态齐全，挂到 `/app/third_party/libero` |
+| `robotwin` | 0 | 18000 | `robotwin/RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999/` | `assets/` 配套 ALOHA AgileX。这里的 0 是模型种子，原生场景另行筛选 |
+| `robocasa` | 7 | 18000 | `robocasa/` | `objects/` 配套 `pretrain` 场景，保留每个容器独立的 XML 写入目录 |
+| `robodojo` | 0、1、2 分项 | 22500 | `robodojo/seed-N/59999/` | `N` 与该项种子一致。`Assets/` 包含物体、机器人及 `Eval_Layout/RoboDojo/arx_x5/` 完整布局树 |
+
+后三种仿真材料只读挂到 `/materials`。RoboTwin 和 RoboCasa365 复用[生成环境](#生成角色的离线复验)。
+
+RoboDojo 按[接入前检查](architecture.md#robodojo-接入前检查)单独核验 Isaac Sim 5.1、扩展、[依赖锁](../deploy/images/robodojo.lock)和[源码包](../deploy/images/robodojo-sources.sha256)。用[准备脚本](../deploy/images/robodojo_sources.py)在构建工作区执行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。将生成的树放入仿真运行环境的 `/app/robodojo`，核对其中 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 可单独核对布局。仅在已确认许可的环境中由站点提供 `OMNI_KIT_ACCEPT_EULA=yes`，缺少许可或离线扩展时停用该入口。
+
+可选 `production.json` 为非空数组，提供时替换**全部生产绑定**，省略时沿用已有生产配置。每个启用的基准最多一项，填 `directory`、`recipe`、`layout`、`instruction`、`environment` 和 `simulation`。每份副本仅放 `<benchmark>/`，按[原生示范与生成](#原生示范与生成)准备。其中 `environment` 的清单路径**带基准目录前缀**，仍排除生成的索引。
+
+- LIBERO 也须显式提供[采集布局](../src/workbench/benchmarks/libero.py)和将任务名中下划线换为空格的指令。
+- RoboTwin 目录只放 `assets/`、`task.json` 和 `demo_clean.yml`。专家生成使用 15 Hz 布局。RoboCasa365 目录只放 `objects/`、`task.json`、`source.hdf5` 和 `parent.json`，配方任务为 `PickPlaceCounterToSink`。RoboDojo 无生产配方。
+
+#### 生成、登记与切换
+
+先断网生成候选。以下示例同时准备评测和生产，只配评测时去掉 `--production` 及文件名。
+
+```bash
+python -m tools.evaluation /plan/installations.json --production /plan/production.json \
+  --config /config --inputs /original
+```
+
+1. **核对候选。** 检查 `/config/trial.candidate.json`、`/config/catalog.candidate.json`、生成的协议和启动说明、各仿真目录的清单。输出 `previous`、`template` 和 `profiles` 分别是基础模板、候选模板和评测绑定摘要。保留既有目录条目与桶映射。重复执行仅接受内容完全相同的已生成文件，改计划时另备工作区。
+2. **核对资源。** 按[显存准入](architecture.md#显存准入)结合实测峰值和余量设置 `minimum_mib`，不得低于表中下限。生产沿用基础模板的门槛。[准备 Job](../src/workbench/execution/jobs.py) 申请 2 核、4 GiB，须能在无卡环境预拉取相应镜像。评测使用 14 核、64 GiB，LIBERO 单项选满 20 回合时使用向量环境，需 80 GiB。生产使用 6 核、24 GiB。两者均申请一张卡。`peaks.prepare.cache` 至少容纳最大一个展开后的输入包及索引，`peaks.device.output` 按单次执行的录像、原始帧、转换与上传并存峰值核算，另计多份原件与缓存的占用。
+3. **登记版本。** 仅在已授权的目标库开放写入、无恢复操作时，为可信运维进程配置 `PG_DSN`。独立核对数据库 `recovery_state.origin`、项目所有者和 `active_bindings.template`，复核基础模板 `previous` 与现役模板的差异。在同一命令后追加 `--register-as "$OWNER" --origin "$ORIGIN" --active "$CURRENT_TEMPLATE"`。这里用现役模板摘要，勿传发布记录键。工具逐项登记或复核，`registered` 包含重复确认的版本。中断时先核对已登记项，再用原计划重试。新登记的外部版本另按需要选择[跨盘保护](recovery.md#跨盘保护)。
+4. **受控切换。** 登记不会激活模板。将两个候选文件在新配置目录分别发布为 `trial.json`、`catalog.json`，带齐新旧说明文件。API 和调度器读取同一模板，API 和回收器读取同一目录清单。保留清单引用的绝对路径，在执行节点的 `<Trial.root>/original/` 提供同一套输入，运行时只读挂载。同步更新[应用部署](../deploy/chart/templates/applications.yaml)中受影响服务的 `volumes`、`mounts` 和配置版本 `revision`，使新实例载入对应配置。
+5. **验收发布。** 在站点配置中将 `runtime.template` 设为候选模板摘要，在 `--bindings` 目录下按 `<候选模板摘要>.json` 保存同一模板。即使主线提交不变，修改站点配置后也须按[授权自动交付](#授权自动交付)重新授权、复验和发布。保留回退版本和未结束任务所依赖的旧配置、输入、镜像及缓存。
+
+### 工作台操作与复核
+
+1. **核对资源。** 在“资源库”或“模型库”选择已配置的外部条目，或上传文件及目录。目录上传会去掉所选顶层目录名，先核对相对路径。上传清单的 JSON 请求上限为 1 MiB，大型文件树可预先配置为只读目录条目。提交回复不明时按原版本 ID 和相同内容重试。登记后复核摘要，补充来源及依赖，每行一组版本 ID 和完整 SHA-256，用空格分隔。来源声明只能提交一次。模型的候选任务按清单摘要匹配，实际可选权重以[站点绑定](#评测与生产配置)为准。
+2. **提交评测。** 在“Benchmark”下选“基准评测”，核对协议、任务、条件和已绑定权重，按单项、多项或全部设置范围。每次最多选三套权重。可为一项或每项指定留存第几回合，页面从 1 计数。仅总计一个回合时可选交互优先。提交前核对运行数、总回合和留存量。若回复不明，用“重试原请求”或按编号查“评测记录”。“新建评测”运行 OpenPI 示例，单独统计。
+3. **查看与续跑。** 在“实验与运行”查看评测记录，展开任务明细，按相同协议和实际场景、指令等匹配条件做跨权重对照。区分已提交样本均值、原生失败和缺测，完整排程仍须核对有效回合数。进入运行详情查看录像、附件、准备和执行日志。示例、生产和数据集作业从“任务列表”查找。按[批次边界](architecture.md#分批执行与续跑)暂停和继续。串行评测逐回合提交，LIBERO 向量环境的 20 回合整批提交。遇到中断先核对 Job、Pod、设备释放和待确认上传，处置后从已提交位置重试。
+4. **留存与复核。** 从“数据生产”提交[示范或生成](#原生示范与生成)，定频轨迹进入[数据集质检与交付](#数据集质检与交付)。RoboTwin 评测留存原生变频记录。对已完成的评测，按[单节点读回](#单节点闭环开发验证)将已提交版本恢复到空目录 `/snapshot`。用断网 `readback` 容器只读挂载，运行[评测读回程序](../tests/e2e/evaluation_readback.py) `python tests/e2e/evaluation_readback.py --run-id "$RUN" --sha256 "$RECEIPT"`，`RECEIPT` 为独立留存的 `run.json` 摘要。核对定频留存回合时可另挂载对应的原始 `.raw` 目录并加 `--original /original`。
+5. **保护与恢复。** 在“保护与恢复”分别查看版本副本、数据库备份和最近已验恢复点。隐藏或申请回收前核对[保留规则](architecture.md#业务数据保留与回收)、现役绑定和未结束任务。备份时按[站点配置](recovery.md#站点配置)提供生效的 `trial`、`catalog`、`inputs` 及旧任务仍需的材料和镜像。恢复由运维端按[隔离复建命令](recovery.md#隔离复建命令)执行，按[恢复验收](recovery.md#恢复验收)核对评测矩阵、历史结果、输入和续跑。
+
+[附件下载](../apps/web/assets_gateway.py)与录像定位支持单个字节区间。API 仍会核验整个文件并再次检查权限，首字节延迟会随文件增大。为 API 的临时目录预留并发响应所需空间，启用只读根文件系统时单独挂载可写的临时卷。
+
 ### 隔离站点手动操作
 
 使用可信工具副本和明确的完整提交。私有配置从[展示组件样例](../deploy/sites/isolated.example.json)复制到仓库外。此样例只在隔离命名空间提供静态文件，不包含真实端点、检查程序或业务凭据。执行前核对[验收隔离](#验收隔离)、授权、完整材料与容量。通过 `bases` 选择角色并锁定本地运行镜像配置摘要，网页构建另需 `NPM_PACKAGES`。Docker 默认驱动通过 Bake 本地加载和临时归档交给 Skopeo。预算须计入归档和新旧层并存。仅运维端持有站点仓库、Helm 和预留账本的写权限。
@@ -187,7 +240,7 @@ python -m tools.delivery "$SITE" authorize "$MAIN" --active "$ACTIVE" --until "$
 python -m tools.delivery "$SITE" auto
 ```
 
-- **授权范围。** 单次 `auto` 不联网更新 Git。授权绑定裸库目录所在设备和目录身份。更换 Git 裸库目录或从未记录该身份的旧工具升级时，核对实际主线与当前发布后重新授权。旧版尚未晋升的候选须重新验收。站点配置中的发布预算应覆盖工作卷上最大单镜像的完整压缩层、配置和额外开销。每次授权只覆盖核准的完整提交摘要，源码导出和构建前核对主线。主线前进时，即使在有效期内，也须核对新增的脚本、镜像与部署变更并重新授权。新授权仍要求主线从原基线快进或保持同一提交。复查配置摘要、工具、现场修订及现役基线，同时触发只执行一份，已完成的相同提交不再部署。验收中主线推进、授权过期或私有配置变更会阻止继续晋升。可用 `pause` 暂停，恢复需重新授权。不得用 `init` 覆盖旧记录、丢失的账本或在途操作。
+- **授权范围。** 单次 `auto` 不联网更新 Git。授权绑定裸库目录所在设备和目录身份。更换 Git 裸库目录或从未记录该身份的旧工具升级时，核对实际主线与当前发布后重新授权。旧版尚未晋升的候选须重新验收。站点配置中的发布预算应覆盖工作卷上最大单镜像的完整压缩层、配置和额外开销。每次授权只覆盖核准的完整提交摘要，源码导出和构建前核对主线。主线前进时，即使在有效期内，也须核对新增的脚本、镜像与部署变更并重新授权。新授权仍要求主线从原基线快进或保持同一提交。复查配置摘要、工具、现场修订及现役基线，同时触发只执行一份。同一授权内已完成的提交不重复部署。重新授权后复核有效变更，各角色构建记录和发布目标均未变化时跳过部署。验收中主线推进、授权过期或私有配置变更会阻止继续晋升。可用 `pause` 暂停，恢复需重新授权。不得用 `init` 覆盖旧记录、丢失的账本或在途操作。
 - **已锁定的候选。** 站点可选 `staged_builds`。其中 `source` 为 40 位小写十六进制提交，`builds` 为全部启用角色到本站 [BuildResult](#交付记录) 键的映射。只有主线提交匹配时才采用这批记录，复核角色输入、基础镜像、平台、构建工具、候选仓库、清单和配置摘要，拒绝用重新构建的近似产物替换指定摘要。其他提交按现役构建记录增量处理。仍须运行软件回归和适用的变更检查。运维方须保护候选记录、站点配置、检查命令及独占锁，禁止候选自行写入。
 - **检查与维护。** 检查命令在原有输入外从 `WB_CONTEXT` 读取操作、提交、阶段和配置摘要，维护命令还接收 `action` 和上次 Helm 值 `previous`。核对通过后返回布尔 `passed` 和非空 `evidence`。可将 `probe` 配成 `python -m tools.delivery.probe NAMESPACE NAME --web-port PORT` 的参数数组，以独占回环端口转发到所核 Pod，复核页面、任务与任务列表。无网关时省略端口。各服务可在 `services` 中显式指定非 root 的 `runAsUser`、`runAsGroup`、`fsGroup`、`readOnlyRootFilesystem`、`resources` 和 `recreate`。
 - **业务准入。** 配置 `PG_DSN` 后，`references` 和 `maintenance` 中的 `closed`、`migrate`、`rollback`、`open` 可分别调用 `python -m tools.delivery.admission 操作名`。`closed --seconds N` 超时仅在确认原应用可继续工作后延后，无法确认时保留待办。首装空库由 `migrate` 在关闭状态初始化，升级只执行摘要与本次控制面一致的迁移。启用工作角色时 `rollback` 和 `open` 另给 `--bindings 目录`，按 `runtime.template` 读取同名摘要加 `.json` 的 [Trial](../contracts/api/trial.py)，要求打包模式、命名空间和角色引用完全一致，核对旧绑定后原子切换。模板现仅支持单项目。业务兼容性和原生任务续跑还须按[验收隔离](#验收隔离)独立举证。
