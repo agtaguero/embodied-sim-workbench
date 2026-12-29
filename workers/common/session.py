@@ -44,6 +44,7 @@ def _open(path, method, body):
         os.environ["CONTROL"] + path, data=body, method=method, headers=headers
     )
     opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile="/trust/api.crt")),
         NoRedirect(),
     )
@@ -69,7 +70,12 @@ def authorized(path):
         except urllib.error.HTTPError as exc:
             if exc.code != 425 or time.monotonic() >= deadline:
                 raise
-            time.sleep(0.3)
+        except urllib.error.URLError as exc:
+            # A pod can start before its Service route is usable. Only repeat
+            # the assignment GET, and never mask a TLS or authorization error.
+            if not isinstance(exc.reason, ConnectionRefusedError) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.3)
 
 
 def assignment():
