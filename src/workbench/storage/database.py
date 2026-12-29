@@ -23,10 +23,18 @@ class Database:
                 )
             yield db
 
-    def initialize(self):
+    def initialize(self, *, closed=False):
         migrations = [
             Path(__file__).with_name(name).read_bytes()
-            for name in ("001.sql", "002.sql", "003.sql", "004.sql", "005.sql", "006.sql")
+            for name in (
+                "001.sql",
+                "002.sql",
+                "003.sql",
+                "004.sql",
+                "005.sql",
+                "006.sql",
+                "007.sql",
+            )
         ]
         expected = [
             {"version": i, "checksum": sha256(sql).hexdigest()}
@@ -44,3 +52,9 @@ class Database:
                 db.execute(
                     "INSERT INTO schema_version VALUES (%s,%s)", (i + 1, expected[i]["checksum"])
                 )
+            if closed:
+                if not applied:
+                    db.execute("UPDATE admission SET mode='closed'")
+                gate = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
+                if not gate or gate["mode"] != "closed":
+                    raise RuntimeError("drain and close the existing site before migration")

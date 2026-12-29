@@ -1,20 +1,19 @@
-"""Default selection and project-scoped receipts. Replication belongs to tools/recovery."""
+"""Project-scoped read-back receipts. The publication trigger also covers the prior writer."""
+
+MESSAGES = {
+    "copy": "快照复制中，相关回收已暂停",
+    "capacity": "保护卷空间不足，请复核预留",
+    "mismatch": "原件、归档内容或清单不一致",
+    "failed": "保护未完成，请核对运维记录",
+    "abandoned": "本次保护已废弃，需要重新核验",
+    "isolated": "隔离恢复待核验",
+    "unverified": "目标站点需要重新核验保护范围",
+}
 
 
-def selection(db, batch, version):
-    if batch is None:
-        # User-uploaded local resources and weights. Public catalog registrations
-        # bypass this path and are opt-in.
-        return True, False
-    binding = batch.binding
-    source = db.execute(
-        """SELECT request::jsonb->'config'->>'action_source' AS source
-           FROM runs WHERE project=%s AND id=%s""",
-        (binding.project_id, binding.run_id),
-    ).fetchone()["source"]
-    native = any(r.source.version == version for r in batch.results)
-    evidence = native and source == "policy"
-    return source == "operator" or evidence, evidence
+def message(code):
+    # Do not expose exception text, server paths or service details.
+    return MESSAGES.get(code, MESSAGES["failed"]) if code else None
 
 
 def summary(db, project):
@@ -26,6 +25,7 @@ def summary(db, project):
     ).fetchone()
     if not row:
         raise RuntimeError("missing recovery state")
+    row["issue"] = message(row["issue"])
     if row["database_at"]:
         row["database_at"] = row["database_at"].isoformat()
     rows = db.execute(
@@ -37,6 +37,7 @@ def summary(db, project):
     )
     versions = []
     for item in rows:
+        item["reason"] = message(item["reason"])
         selected = item.pop("protected")
         available = item.pop("available")
         evidence = item.pop("evidence_only")
