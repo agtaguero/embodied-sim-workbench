@@ -6,81 +6,10 @@ from hashlib import sha256
 from uuid import uuid4
 
 from contracts.api import CreateRun
-from contracts.api.evaluation import Choice
 from contracts.artifacts import Batch
-from workbench.access import Conflict, Denied, Missing, member
-from workbench.benchmarks.evaluation import catalog, native, resolve
-from workbench.execution import queue, runs
-
-
-def _unavailable(db, site):
-    # Every case in a profile uses the same version pins. Ask the submission
-    # path for them once per profile, without expanding any scene inventories.
-    dependencies = {}
-    for profile in site.evaluations:
-        case = profile.program.scenarios[0]
-        choice = Choice(group=case.group, task=case.task, seed=case.seed, count=1)
-        dependencies[profile.digest()] = {
-            (ref.version_id, ref.sha256, kind) for ref, kind in runs.inputs(profile.request(choice))
-        }
-    ids = {key for refs in dependencies.values() for key, _, _ in refs}
-    ready = {
-        (row["id"], row["sha256"], row["kind"])
-        for row in db.execute(
-            """SELECT id,sha256,kind FROM versions WHERE project=%s AND id=ANY(%s)
-               AND state='ready' AND available""",
-            (site.inputs.project, sorted(ids)),
-        )
-    }
-    return {
-        digest: {"权重" if kind == "weights" else "配套材料" for _, _, kind in refs - ready}
-        for digest, refs in dependencies.items()
-        if not refs <= ready
-    }
-
-
-def benchmarks(db, project, actor, site):
-    """Offer only selectable profiles. Submission still rechecks every pin under lock."""
-    if not site or site.inputs.project != project:
-        member(db, project, actor)
-        return catalog(None)
-    blocked = None
-    try:
-        member(db, project, actor, "write")
-    except Denied:
-        member(db, project, actor)
-        blocked = "你在此项目中只有查看权限，发起评测需要编辑权限"
-    except Conflict:
-        blocked = "站点正在维护，暂不能发起评测"
-
-    result = catalog(site)
-    if not db.execute(
-        "SELECT 1 FROM active_bindings WHERE project=%s AND template=%s FOR SHARE",
-        (project, result["binding"]),
-    ).fetchone():
-        result["binding"] = None
-        blocked = "当前评测配置未启用，请确认站点绑定后刷新"
-    missing = _unavailable(db, site) if site.evaluations and not blocked else {}
-    if not blocked and not missing:
-        return result
-    for benchmark in result["benchmarks"]:
-        disabled = []
-        for program in benchmark["programs"]:
-            profiles = program["profiles"]
-            program["profiles"] = []
-            for profile in profiles:
-                digest = profile["digest"]
-                if blocked or digest in missing:
-                    disabled.append(digest)
-                else:
-                    program["profiles"].append(profile)
-        if disabled:
-            reason = blocked
-            if not reason:
-                names = "、".join(sorted({name for d in disabled for name in missing[d]}))
-                reason = f"{len(disabled)} 套配置缺少可用的{names}版本，请重新核验"
-            benchmark["reason"] = "。".join(filter(None, (benchmark["reason"], reason)))
-    return result
+from workbench.access import Conflict, Missing, member
+from workbench.benchmarks.evaluation import native, resolve
+from workbench.execution import queue
 
 
 def enqueue(db, project, actor, key, body, site):
