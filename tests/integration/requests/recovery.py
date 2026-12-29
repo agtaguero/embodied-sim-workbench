@@ -25,7 +25,7 @@ from contracts.execution import Binding
 from tools.delivery.records import Records
 from tools.recovery import acceptance, backup, sources
 from tools.recovery.media import Vault
-from tools.recovery.reconcile import reconcile
+from tools.recovery.reconcile import addition, reconcile
 from tools.recovery.restore import Recovery
 from workbench.access import Conflict, Pod, User
 from workbench.execution import queue
@@ -785,6 +785,13 @@ def test_trajectory_delivery_scope(site, pair, library, enabled, monkeypatch):
         "trajectory-1",
     } <= included and "other" not in included
     assert states(site)["other"] == "unprotected" and states(site)["chosen"] == "protected"
+    business = daily["business"]
+    chosen = next(v for v in business["versions"] if v["id"] == "chosen")
+    _, rows = addition(business, chosen)
+    assert {"runs", "dataset_jobs", "versions", "batches"} <= {table for table, _ in rows}
+    job = next(r["run_id"] for table, r in rows if table == "batches")
+    with pytest.raises(ValueError, match="whole evaluation session"):
+        addition(dict(business, evaluation_runs=[dict(project="lab", run_id=job)]), chosen)
     point = pair.capture("full")
     recovery = pair.recover("full", point, monkeypatch)
     path = Path(pair.target["output"]) / "catalog.json"
@@ -1386,6 +1393,12 @@ def test_recover_evaluation_installations_and_history(
     index = Vault(pair.source).index("matrix", anchor)
     business = index["business"]
     assert len(business["evaluation_runs"]) == 3
+    # Even a complete, single-batch run cannot be detached from its selection.
+    result = next(v for v in business["versions"] if v["id"] == "sealed")
+    assert dict(project="lab", id="sealed", mode="full") in business["coverage"]
+    for history in (business, dict(business, evaluation_runs=[])):
+        with pytest.raises(ValueError, match="whole evaluation session"):
+            addition(history, result)
     sources.check_profiles(previous, business)
     for ref, _ in run_inputs(mimic.request):
         revoked = [

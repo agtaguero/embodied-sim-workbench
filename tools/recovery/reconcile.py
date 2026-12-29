@@ -5,6 +5,7 @@ from datetime import datetime
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from contracts.api import CreateRun
 from tools.recovery import sources
 from tools.recovery.backup import reserve
 from tools.recovery.media import directory, exclusive, files
@@ -46,6 +47,12 @@ def addition(business, version):
     )
     job = (project, batch["run_id"])
     run = next(r for r in business["runs"] if (r["project"], r["id"]) == job)
+    # A single result cannot recover the submitted selection, its request key
+    # and the ordered links to all runs, even for a one-case evaluation.
+    if CreateRun.model_validate_json(run["request"]).config.evaluation or any(
+        (r["project"], r["run_id"]) == job for r in business.get("evaluation_runs", ())
+    ):
+        raise ValueError("restore the whole evaluation session from a data or site snapshot")
     if (
         run["state"] != "completed"
         or run["next_work_id"] is not None
@@ -105,10 +112,11 @@ def reconcile(config, point, expected, project, key, *, survivor=None):
             or version["external_entry"]
             or datetime.fromisoformat(version["registered_at"])
             <= datetime.fromisoformat(older["at"])
-            or dict(project=project, id=key, mode="full") not in business["coverage"]
         ):
             raise ValueError("version absent, withdrawn, external, or incompletely protected")
         actor, rows = addition(business, version)
+        if dict(project=project, id=key, mode="full") not in business["coverage"]:
+            raise ValueError("incompletely protected version")
         owner = config["approver"]
 
         dependencies = {ref for _, ref in closure(business, {(project, key): "full"}) if ref != key}
