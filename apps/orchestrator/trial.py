@@ -97,9 +97,10 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
     seen = {}
     next_events = 0
     while True:
-        state = db.execute("SELECT state FROM runs WHERE project=%s AND id=%s", key).fetchone()[
-            "state"
-        ]
+        progress = db.execute(
+            "SELECT state,next_work_id FROM runs WHERE project=%s AND id=%s", key
+        ).fetchone()
+        state = progress["state"]
         if state in ("cancelling", "cancelled"):
             return "cancelled"
         if scheduled_run:
@@ -240,7 +241,9 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                 phase = stage
                 print(phase, job.pod_uid, round(now, 3), job.claim, flush=True)
                 db.execute("UPDATE native_jobs SET phase=%s WHERE attempt=%s", (stage, attempt))
-            if phase == "startup-timeout" or (clock.ready is not None and now - clock.ready > 600):
+            if phase == "startup-timeout" or clock.stalled(
+                now, progress["next_work_id"] if scheduled_run and not preparation else None
+            ):
                 return "startup-timeout" if phase == "startup-timeout" else "execution-timeout"
         yield
 

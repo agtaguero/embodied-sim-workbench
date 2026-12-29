@@ -19,6 +19,7 @@ def specification(
     start=None,
     production=None,
     evaluation=None,
+    vectorized=False,
 ):
     if dataset and not data:
         raise ValueError("expected CPU dataset job")
@@ -28,6 +29,8 @@ def specification(
         raise ValueError("unexpected native recipe or cursor")
     if evaluation and (data or production or evaluation not in trial.evaluations):
         raise ValueError("unexpected evaluation profile")
+    if vectorized and (not evaluation or start not in (None, 0)):
+        raise ValueError("invalid vectorized run or cursor")
     inputs = (production or evaluation or trial).inputs
     name = ("prepare-" if preparation else "trial-") + attempt
     labels = {"workbench-attempt": attempt}
@@ -214,7 +217,7 @@ def specification(
                     TMPDIR="/tmp",
                 )
                 if role == "benchmark":
-                    cpu, ram = 9, 32
+                    cpu, ram = 9, evaluation.simulator_gib(vectorized)
                     if provider == "robotwin":
                         env.update(
                             PYTHONPATH="/code:/app/robotwin:/app:/opt/deps",
@@ -279,6 +282,20 @@ class Startup:
     scheduled: float | None = None
     allocated: float | None = None
     ready: float | None = None
+    work_id: str | None = None
+    progressed: float | None = None
+
+    def stalled(self, now, work_id):
+        """Reset the execution deadline only on a durable move to another batch."""
+        if self.ready is None:
+            return False
+        if self.progressed is None:
+            self.work_id = work_id
+            self.progressed = self.ready
+        elif work_id != self.work_id:
+            self.work_id = work_id
+            self.progressed = now
+        return now - self.progressed > 600
 
     @property
     def start(self):
