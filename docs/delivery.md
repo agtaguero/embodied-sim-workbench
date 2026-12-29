@@ -89,6 +89,18 @@ deploy/images/requests.sh
 3. 在独立控制面进程启动 `python -m apps.orchestrator.scheduler` 和 `python -m apps.orchestrator.collector`。前者使用编排器身份、数据库及预留账本。后者仅使用项目目录、数据库和有权处理目标桶中指定对象的存储身份。按[项目请求](../contracts/README.md#项目请求)操作。回收仅处理显式登记项。一个数据库运行一个调度器，单节点试验一次启用一个项目。不要同时用前台编排器派发。重启时先对照预期 Job、实际 UID 和申请，回收后人工重试中断任务。身份或创建结果不明时保留现场。
 4. 可信运维进程用 `python -m tools.delivery.gate` 访问对应站点的 `PG_DSN`。用 `window --operation ID --seconds N` 申请 1 至 3600 秒窗口，同 ID 查询须等到 `ready`，再复核双方实例、设备申请和宿主占用。窗口到期禁止新验收派发。取消、过期或工具重启后均须先核清在途验收及设备释放，再用 `end --operation ID` 恢复。该操作依赖运维方核验。维护依次使用 `draining` 和 `closed`，已有授权到期前不得强行关闭。核验通过后才用 `open`。切换已验模板用 `activate --binding 文件 --previous 原摘要`，回退也须核对当前值。存量任务继续使用其快照。
 
+### 原生示范与生成
+
+沿用[后台调度](#单节点后台调度)的隔离试验站点、初始目录和生效流程。按[原生入口](architecture.md#评测与数据生产)逐项启用。站点现有的评测模板继续保留。生产 Job 没有推理容器，也不复制权重。禁止把测试身份、未经核验的生成环境或占位镜像带入业务站点。
+
+1. **核对材料。** 在私有 `site.json` 增加可选数组 `production`，每个基准最多一项。每项提供 [recipe](../contracts/api/production.py)、`images` 和 `expected`。镜像仅含 `benchmark` 与 `data` 两个按摘要固定的引用。后者使用带 LeRobot v2.1、PyAV、NumPy 和 Pillow 的离线读回环境，LeRobot 源码在 `/opt/lerobot`。目录 `/original/<benchmark>/` 的所有文件按相对 `/original` 的路径排序，按[文件清单](../contracts/api/__init__.py)计算摘要，与独立清单的 `expected` 比较。预算计入输入副本、逐帧中间文件、原生输出、转换及上传期间的并存峰值。缺一项就停用对应入口。
+2. **在线采集。** LIBERO 目录另需保留同一修订下的 `scripts/collect_demonstration.py` 和 `scripts/init_path.py`。[绑定检查](../src/workbench/benchmarks/production.py)核对源码摘要、固定任务和通道。配方填 `schema_version` 为 `production/1`、`benchmark` 为 `libero`，按固定版本填 `revision` 和任务名 `task`。示例使用种子 `seed=7`、`split=train`、`limit=80`、`recording_seconds=120`。不填父示范和生成模板。
+3. **离线生成。** 额外提供 `layout` 和 `instruction`，使 `task.json` 的四个字段 `task`、`revision`、`instruction` 和 `layout_sha256` 与配方、指令和布局摘要一致。布局通道按[原生顺序](../workers/benchmarks/generate.py)指定。RoboTwin 还需同版 [demo_clean.yml](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/env_cfg/task_config/demo_clean.yml)，种子从 0 开始。RoboCasa365 需在 `source.hdf5` 仅保留来源已核实的一条 `data/demo_0`，原生状态和环境元数据须可供预处理。配方 `parent` 对应该示范 ID，`template` 为 `PnPCounterToSink`。从已登记的训练来源提供 `parent.json`，内容为规范编码的 [TrainingParent](../contracts/api/production.py)，包含原件 SHA-256。缺失原生源时不能用录像或转换包替代。两种生成均不填录制时限。
+4. **角色环境。** [镜像选择](../deploy/images/roles.json)区分三个仿真目标。只构建已备齐且需要启用的目标，遵守[版本保留](#镜像版本与退役)。仿真解释器为 `/opt/python/bin/python3`。离线生成使用 Python 3.11 兼容环境，材料只读挂载至 `/materials`。RoboTwin 需要 `/app/robotwin`、与清单相符的资产链接、SAPIEN、Vulkan 和规划环境。RoboCasa365 需要对应引擎、`/app/mimicgen` 下的 [MimicGen](https://github.com/robocasa-benchmark/mimicgen/tree/b89c3b5e02927ceb8599401cc01551a8da21fbf8) 及配套 [robomimic](https://github.com/ARISE-Initiative/robomimic/tree/271a76c2d55c8b0f94d3d589f26fcae0d47f64a1)。先独立核对固定版本、资产及可运行性，再配置站点。
+5. **交互和恢复。** 单 API 进程运行[交互会话](architecture.md#交互会话)。浏览器从“数据生产”选择可用任务。进入预览后手动开始，按住控制键调整方向，松开停止移动。失联先核对画面和确认序号。执行中断须查看尝试并核对未决上传，再决定是否重试。用提交版本里的 HDF5、轨迹索引和文件清单核对原生记录。用[独立读回程序](../tests/e2e/production.py)在空白可写的 `/snapshot` 副本中检查封存前后的对应关系，需保留仿真输出、原始帧、分配消息 `task.json` 和配方 `plan.json`。读回完成后再按隔离规则清退。
+
+用[预览探针](../tests/e2e/preview.py)和[配套页面](../tests/e2e/preview.html)比较传输路径。仅在专用断网 Pod 内挂载已核验的 LIBERO、探针、设备检查代码及临时 `/shared`。按单卡准入设置 `MINIMUM_MIB`，用临时回环端口转发到 Pod 的 8878。独立 Chrome 打开根路径，核对两份 `REPORT` 及退出状态。探针没有站点令牌，不能对外开放。
+
 ### 评测计时与排程
 
 在仓库根运行 `deploy/images/check.sh dev python -m workbench.benchmarks.schedule`，输出 `evaluation-plan/1` JSON。`required` 按[评测排程](architecture.md#评测排程)列必跑项，`openpi_example` 单列。`pending` 说明每组开跑前还需核验的条件。命令离线只读，不派发任务。`official_hours` 中的空值表示缺测。
