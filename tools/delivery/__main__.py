@@ -10,7 +10,7 @@ from tools.delivery.automatic import Delivery, select_tool
 from tools.delivery.build import Registry, build, export, verify_inputs
 from tools.delivery.records import Records, pinned
 from tools.delivery.release import Helm, qualify, release, run_check, settings
-from workbench.storage.capacity import Capacity, load, save
+from workbench.storage.capacity import Capacity, digest, load, save
 
 
 def main():
@@ -95,7 +95,7 @@ def main():
 
 def manual(args, config, store, ledger):
     capacity = config["capacity"]
-    registry = Registry(config["registry"], readback=config["work"])
+    registry = Registry(config["registry"], readback=config["work"], capacity=capacity)
     operation = f"{args.action}-{args.operation}"
     ledger.reserve(operation, capacity[args.action], large=args.action == "build", exclusive=True)
     with TemporaryDirectory(dir=config["work"]) as work:
@@ -111,7 +111,15 @@ def manual(args, config, store, ledger):
             for key in rows.values():
                 row = store.read("BuildResult", key)
                 registry.inspect("candidate", row["image"], row["config"])
-            result = qualify(store, rows, target, config["checks"], run_check)
+            result = qualify(
+                store,
+                rows,
+                target,
+                config["checks"],
+                run_check,
+                source=args.revision,
+                policy=digest(config),
+            )
         else:
             proof = store.read("Qualification", args.qualification)
             verify_inputs(tree, config["bases"], store, proof["builds"])
@@ -126,6 +134,14 @@ def manual(args, config, store, ledger):
                 if run_check(config["maintenance"][mode], {}, target).get("passed") is not True:
                     raise RuntimeError("unconfirmed site maintenance")
 
+            def guard(state):
+                if (
+                    digest(json.loads(args.site.read_bytes())) != digest(config)
+                    or settings(config, tree) != target
+                ):
+                    raise RuntimeError("installation target differs")
+                verify_inputs(tree, config["bases"], store, proof["builds"])
+
             result = release(
                 store,
                 registry,
@@ -134,7 +150,9 @@ def manual(args, config, store, ledger):
                 target,
                 references,
                 maintenance=None if config.get("compatible") is True else gate,
+                guard=guard,
                 source=args.revision,
+                policy=digest(config),
                 operation=operation,
             )
     ledger.release(operation, confirmed=True)

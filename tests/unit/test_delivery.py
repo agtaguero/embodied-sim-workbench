@@ -1,9 +1,14 @@
+import json
+from hashlib import sha256
+from pathlib import Path
+
 import pytest
 
+from tools.delivery.build import Registry as ImageRegistry
 from tools.delivery.build import inputs, scope
 from tools.delivery.records import Records
 from tools.delivery.release import check_retention, qualify, release
-from workbench.storage.capacity import load
+from workbench.storage.capacity import Full, identity, load, save
 
 
 class Registry:
@@ -266,3 +271,87 @@ def test_runtime_only_change_retests_memory_without_copy_and_binds_compatibility
         release(store, registry, platform, proof, updated, lambda: [])
     assert platform.live()[1]["runtime"] == "locked"
     assert registry.copies == 1
+
+
+def test_site_readback_checks_the_local_peak_and_each_blob(tmp_path, monkeypatch):
+    def descriptor(body):
+        return {"digest": "sha256:" + sha256(body).hexdigest(), "size": len(body)}
+
+    config, layer = b"control", b"layer"
+    manifest = {"config": descriptor(config), "layers": [descriptor(layer)]}
+    raw = json.dumps(manifest).encode()
+    image_ref = "registry/control@sha256:" + sha256(raw).hexdigest()
+    device, ino = identity(tmp_path)
+    capacity = {
+        "volumes": {
+            "cache": {"identity": [device, ino]},
+            "work": {"identity": [device, ino]},
+            "other": {"identity": [device + 1, ino]},
+        },
+        "release": {"cache": len(config), "work": len(layer) - 1, "other": 10_000},
+    }
+    registry = ImageRegistry(
+        {"site": {"host": "registry", "auth": "a", "cert": "b"}},
+        readback=tmp_path,
+        capacity=capacity,
+    )
+    copies = []
+    data = [config, b"wrong"]
+
+    def run(action, *args):
+        if action == "inspect":
+            return raw
+        assert action == "copy"
+        copies.append(args)
+        out = Path(args[-1].removeprefix("dir:"))
+        for original, actual in zip((config, layer), data, strict=True):
+            (out / sha256(original).hexdigest()).write_bytes(actual)
+
+    monkeypatch.setattr(registry, "run", run)
+    with pytest.raises(Full, match="readback budget"):
+        registry.inspect("site", image_ref, descriptor(config)["digest"])
+    assert not copies
+    capacity["release"]["work"] += 1
+    with pytest.raises(ValueError, match="corrupt"):
+        registry.inspect("site", image_ref, descriptor(config)["digest"])
+    data[1] = layer
+    assert registry.inspect("site", image_ref, descriptor(config)["digest"]) in image_ref
+    assert len(copies) == 2 and not list(tmp_path.iterdir())
+
+
+def test_qualification_cannot_be_reused_on_another_commit_policy_or_tool(tmp_path):
+    store = Records(tmp_path / "records")
+    store.initialize(tool=image(1))
+    platform, registry = Platform(), Registry()
+    target = {"runtime": "a", "services": {}}
+    builds = {"web": store.record("BuildResult", dict(image=image(1), config="x", target="web"))}
+    source, policy = "a" * 40, "b" * 64
+    proof = qualify(
+        store,
+        builds,
+        target,
+        {t: [t] for t in ("browser", "software", "render")},
+        lambda *args: dict(passed=True, evidence="isolated"),
+        source=source,
+        policy=policy,
+    )
+
+    def promote(revision, approval):
+        return release(
+            store, registry, platform, proof, target, lambda: [], source=revision, policy=approval
+        )
+
+    with pytest.raises(ValueError, match="source commit"):
+        promote("c" * 40, policy)
+    with pytest.raises(ValueError, match="policy"):
+        promote(source, "d" * 64)
+    state = load(store.pointer)
+    state["tools"]["current"] = image(2)
+    save(store.pointer, state)
+    with pytest.raises(ValueError, match="tool"):
+        promote(source, policy)
+    assert not registry.copies and not platform.history
+    state["tools"]["current"] = image(1)
+    save(store.pointer, state)
+    active = store.read("Release", promote(source, policy))
+    assert (active["source"], active["policy"], active["tool"]) == (source, policy, image(1))

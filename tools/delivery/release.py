@@ -67,7 +67,7 @@ def check_retention(images, bindings, exceptions=()):
     return retained
 
 
-def qualify(store, builds, target, checks, runner):
+def qualify(store, builds, target, checks, runner, *, source=None, policy=None):
     state = load(store.pointer)
     if state["pending"]:
         raise RuntimeError("pending site operation")
@@ -84,6 +84,9 @@ def qualify(store, builds, target, checks, runner):
         "Qualification",
         dict(
             baseline=state["active"],
+            source=source,
+            policy=policy,
+            tool=state.get("tools", {}).get("current"),
             builds=builds,
             target=digest(target),
             checks=evidence,
@@ -163,6 +166,40 @@ def run_check(argv, images, target, *, context=None):
     )
 
 
+def qualified_builds(store, proof):
+    builds = {role: store.read("BuildResult", key) for role, key in proof["builds"].items()}
+    if builds.keys() != proof["images"].keys() or any(
+        b["target"] != role or b["image"] != proof["images"][role] for role, b in builds.items()
+    ):
+        raise ValueError("different builds")
+    return builds
+
+
+def check_release(store, row, registry=None):
+    """Follow the release chain, allowing only the registry prefix to change."""
+    values, target = row["values"], row["target"]
+    proof = store.read("Qualification", values["qualification"])
+    if (
+        proof["builds"] != row["builds"]
+        or proof["target"] != digest(target)
+        or any(proof[k] != row.get(k) for k in ("source", "policy", "tool") if k in proof)
+        or any(target[k] != values[k] for k in ("runtime", "services"))
+        or values["images"].keys() != row["builds"].keys()
+    ):
+        raise ValueError("release evidence disagrees with the stored target")
+    for role, build in qualified_builds(store, proof).items():
+        image = values["images"][role]
+        manifest = image.partition("@")[2]
+        if (
+            not SHA.fullmatch(manifest)
+            or manifest != build["image"].partition("@")[2]
+            or not image.partition("@")[0].endswith("/" + role)
+        ):
+            raise ValueError("site image differs from qualification")
+        if registry is not None:
+            registry.inspect("site", image, build["config"])
+
+
 def release(
     store,
     registry,
@@ -183,6 +220,9 @@ def release(
         if guard:
             guard(state)
         proof = store.read("Qualification", qualification)
+        tool = state.get("tools", {}).get("current")
+        if (proof.get("source"), proof.get("policy"), proof.get("tool")) != (source, policy, tool):
+            raise ValueError("unverified source commit, policy or tool")
         if proof["baseline"] != state["active"] or proof["target"] != digest(target):
             raise ValueError("stale baseline or different configuration")
         current = store.read("Release", state["active"]) if state["active"] else None
@@ -192,9 +232,8 @@ def release(
             raise ValueError("an application release cannot switch sites")
         require_live(platform, current)
         old = current["values"]["images"] if current else {}
-        for role, image in old.items():
-            row = store.read("BuildResult", current["builds"][role])
-            registry.inspect("site", image, row["config"])
+        if current:
+            check_release(store, current, registry)
         roles, fields = changes(current, proof["builds"], target)
         if not roles and not fields:
             return state["active"]
@@ -206,11 +245,7 @@ def release(
             else {}
         )
         check_retention(proof["images"], [old, previous, *bindings()])
-        builds = {role: store.read("BuildResult", key) for role, key in proof["builds"].items()}
-        if builds.keys() != proof["images"].keys() or any(
-            b["target"] != role or b["image"] != proof["images"][role] for role, b in builds.items()
-        ):
-            raise ValueError("different builds")
+        builds = qualified_builds(store, proof)
         if guard:
             guard(state)
         state["pending"] = dict(
@@ -220,6 +255,7 @@ def release(
             operation=operation,
             source=source,
             policy=policy,
+            tool=tool,
             target=target,
             expected=1 if not current else current["revision"] + 1,
             maintain=bool(maintenance)
@@ -234,6 +270,7 @@ def release(
             runtime=target["runtime"],
             services=target["services"],
         )
+        check_release(store, dict(state["pending"], builds=proof["builds"]))
         if guard:
             guard(state)
         if state["pending"]["maintain"]:
