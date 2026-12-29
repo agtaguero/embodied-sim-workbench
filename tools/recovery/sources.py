@@ -146,12 +146,16 @@ def check_profiles(site, business):
             raise ValueError("installed selection and submitted runs differ")
 
 
+def bundles(site):
+    return (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations)))
+
+
 def installation_inputs(root, templates, required=None):
     """Expand a shared inventory once per material tree, including queued older bindings."""
     inputs = {}
     seen = set()
     for site in templates:
-        for bundle in (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations))):
+        for bundle in bundles(site):
             if required is not None:
                 required.update(bundle.images.values())
             key = bundle.directory, bundle.files.digest(), bundle.inventory
@@ -218,6 +222,10 @@ def bind(config, vault, index, snapshots, required):
     check_profiles(trial, index["business"])
     templates = list(snapshots)
     if trial:
+        # Report discontinued images before operators start rebuilding the database.
+        pending = {i for t in templates for b in bundles(t) for i in b.images.values()}
+        current = {i for b in bundles(trial) for i in b.images.values()}
+        index["pending_images"] = sorted(pending - current)
         templates.append(trial)
     if templates:
         root = directory(config["inputs"])
