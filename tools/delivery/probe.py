@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import selectors
 import subprocess
 from contextlib import contextmanager
@@ -20,6 +21,25 @@ def owned(obj, owner):
         and ref["kind"] == owner["kind"]
         and ref["name"] == meta["name"]
         for ref in refs
+    )
+
+
+def same_manifest(image, reported):
+    """CRI may return the first local registry alias after a same-node restoration."""
+    if not isinstance(reported, str):
+        return False
+    original, _, expected = image.partition("@")
+    actual, _, pin = reported.partition("@")
+    if not SHA.fullmatch(expected) or pin != expected:
+        return False
+    if actual == original:
+        return True
+    host, _, path = actual.partition("/")
+    original_host, _, repository = original.partition("/")
+    return bool(
+        repository
+        and path == repository
+        and all(re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", name) for name in (host, original_host))
     )
 
 
@@ -71,7 +91,7 @@ def running(component, spec, image, deployment, replicas, pods):
         or current["name"] != component
         or current["ready"] is not True
         or "running" not in current["state"]
-        or current["imageID"] != image
+        or not same_manifest(image, current.get("imageID"))
     ):
         raise ValueError("image identity or readiness unknown")
     return dict(uid=pod["metadata"]["uid"], image=image, revision=spec["revision"])
