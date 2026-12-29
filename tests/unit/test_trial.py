@@ -15,6 +15,53 @@ from workers.data import prepare as preparation
 from workers.data.prepare import prepare
 
 
+def test_assignment_tolerates_a_late_service_route(monkeypatch):
+    from urllib.error import HTTPError, URLError
+
+    results = iter(
+        [
+            URLError(ConnectionRefusedError()),
+            HTTPError("/instance", 425, "wait", {}, None),
+            {"authorized": True},
+        ]
+    )
+
+    def read(path):
+        assert path == "/instance"
+        value = next(results)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    delays = []
+    monkeypatch.setattr(session.time, "sleep", delays.append)
+    monkeypatch.setattr(session, "request", read)
+    assert session.authorized("/instance") == {"authorized": True}
+    assert delays == [0.3, 0.3]
+
+
+@pytest.mark.parametrize("fault", ["timeout", "tls", "denied"])
+def test_assignment_does_not_mask_errors_or_extend_its_deadline(monkeypatch, fault):
+    from ssl import SSLCertVerificationError
+    from urllib.error import HTTPError, URLError
+
+    errors = {
+        "timeout": URLError(ConnectionRefusedError()),
+        "tls": URLError(SSLCertVerificationError()),
+        "denied": HTTPError("/instance", 403, "no", {}, None),
+    }
+
+    def read(path):
+        raise errors[fault]
+
+    times = iter([1, 61] if fault == "timeout" else [1])
+    monkeypatch.setattr(session.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(session, "request", read)
+    with pytest.raises(URLError) as raised:
+        session.authorized("/instance")
+    assert raised.value is errors[fault]
+
+
 @pytest.fixture
 def trial(tmp_path):
     roles = ("data", "benchmark", "policy")
