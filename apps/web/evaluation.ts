@@ -107,7 +107,7 @@ type Scores = {
 }
 export type Summary = Scores & {
   benchmark:Provider; run_id:string; state:Run['state']; failure:string|null; paused:boolean
-  task:string; weights:Version; protocol:string; comparison:string; maximum:number
+  task:string; weights:Version; protocol:string; comparison:string|null; maximum:number
   successes:number; score_sum:number; seconds:number
   missing:number; native_failures:number; vectorized:boolean; screened:number
 }
@@ -146,11 +146,16 @@ export function coverage(report:Report, b?:Benchmark) {
   return '完整协议'
 }
 
+export function elapsed(row:Pick<Summary,'vectorized'|'seconds'|'valid'>) {
+  if (!row.valid) return '暂无有效回合计时'
+  return (row.vectorized?'向量批用时 ':'串行回合合计 ')+row.seconds.toFixed(2)+' 秒'
+}
+
 export function comparisonRows(primary:Report, other?:Report) {
   const byTask=new Map<string, Summary[]>()
-  const key=(r:Summary)=>[r.benchmark,scenarioKey(r),r.protocol,r.requested,r.comparison].join('/')
+  const key=(r:Summary)=>[r.benchmark,scenarioKey(r),r.protocol,r.requested,r.valid,r.comparison].join('/')
   for (const row of primary.runs) {
-    if (!row.comparison || !row.protocol || row.benchmark!==primary.benchmark) continue
+    if (!row.valid || !row.comparison || !row.protocol || row.benchmark!==primary.benchmark) continue
     const k=key(row)
     if (!byTask.has(k)) byTask.set(k,[])
     byTask.get(k)!.push(row)

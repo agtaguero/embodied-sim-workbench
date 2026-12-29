@@ -388,6 +388,7 @@ def test_full_libero_vector_commits_once_and_cannot_yield_a_partial_prefix(
         report = site.call("GET", "evaluations/session")
         [row] = report["runs"]
         assert row["vectorized"] and row["valid"] == 20 and row["native_failures"] == 10
+        assert row["seconds"] == 2.5 and row["comparison"]
         [table] = report["native"]
         assert table["filled"] == 1 and table["required"] == 40 and not table["complete"]
         assert table["groups"][0]["success_rate"] == table["cells"][0]["mean_score"] == 0.5
@@ -411,6 +412,7 @@ def test_serial_evaluation_preserves_the_committed_prefix(
         run = site.call("GET", path)
         [partial] = site.call("GET", "evaluations/session")["runs"]
         assert partial["native_failures"] == partial["missing"] == 1
+        assert partial["seconds"] == 2.5 and partial["comparison"]
         assert not queue.candidate(db, "device", 1, project=site.project)
         if reason == "cancelled":
             assert run["state"] == "cancelled" and partial["failure"] is None
@@ -433,6 +435,7 @@ def test_serial_evaluation_preserves_the_committed_prefix(
         [total] = site.call("GET", "evaluations/session")["runs"]
         assert total["state"] == "completed" and not total["failure"]
         assert total["valid"] == 2 and total["missing"] == 0 and total["success_rate"] == 0.5
+        assert total["seconds"] == 5 and total["comparison"] != partial["comparison"]
         assert len(site.call("GET", path)["results"]) == 2
 
 
