@@ -31,7 +31,7 @@ def preflight(directory, selection):
     from workbench.benchmarks.protocols import required_protocols
 
     if selection == "all":
-        tree = verify_layouts(directory)
+        tree = Manifest(members=verify_layouts(directory))
     else:
         members = []
         for case in required_protocols()["RoboDojo"]["cases"]:
