@@ -1316,6 +1316,7 @@ def test_recover_evaluation_installations_and_history(
 
     profiles = []
     demonstrations = []
+    prior_image = "local/prior-twin@sha256:" + sha256(b"prior-twin").hexdigest()
     expected = {"libero": 7, "robotwin": 0, "robocasa": 7}
     for key, seed in expected.items():
         simulation = (
@@ -1329,8 +1330,23 @@ def test_recover_evaluation_installations_and_history(
         directory = {"libero": "pi05-libero", "robotwin": "pi05-twin", "robocasa": "pi05-casa"}[key]
         template = base.model_copy(update={"inputs": inputs})
         profiles.append(install(template, key, seed, directory))
-        _, stage_demo = staged_demonstration(template, key)
+        plan, stage_demo = staged_demonstration(template, key)
         demonstrations.append(stage_demo())
+        if key == "robotwin":
+            prior_demo = stage_demo(
+                plan.model_copy(
+                    update={
+                        "simulation": prior_image,
+                        "recipe": plan.recipe.model_copy(update={"limit": 90}),
+                    }
+                )
+            )
+            old_inputs = inputs.model_copy(
+                update={"images": dict(inputs.images, benchmark=prior_image)}
+            )
+            prior_profile = install(
+                template.model_copy(update={"inputs": old_inputs}), key, seed, "pi05-twin-old"
+            )
     candidate = Trial.model_validate_json(
         base.model_copy(
             update={"evaluations": tuple(profiles), "production": tuple(demonstrations)}
@@ -1356,15 +1372,19 @@ def test_recover_evaluation_installations_and_history(
     scene = profiles[0].environment.model_dump()
     site.call("PUT", "assets/source", note(weights, scene, family="pi05", training="fixture"))
     assert site.call("POST", path(weights, "check"))["valid"]
-    # The paused MimicGen request predates all evaluations and the other two recipes.
+    # The Twin recipe, worker image and installed policy were replaced during the pause.
     mimic = next(p for p in demonstrations if p.recipe.benchmark == "robocasa")
-    previous = base.model_copy(update={"production": (mimic,)})
+    previous = base.model_copy(
+        update={"production": (mimic, prior_demo), "evaluations": (prior_profile,)}
+    )
     with site.db.session() as db:
         gates.activate(db, previous, base.digest())
     with TestClient(create_app(site.registry, site.tokens.get, site=previous)) as api:
         site.api = api
         paused = site.call("PUT", f"production/{mimic.digest()}/pending")["run_id"]
         site.call("POST", f"runs/{paused}/actions/pause")
+        prior_run = site.call("PUT", f"production/{prior_demo.digest()}/old")["run_id"]
+        site.call("POST", f"runs/{prior_run}/actions/pause")
     with site.db.session() as db:
         gates.activate(db, candidate, previous.digest())
 
@@ -1443,13 +1463,21 @@ def test_recover_evaluation_installations_and_history(
     ]
     with pytest.raises(ValueError, match="profile not installed"):
         sources.check_profiles(candidate, dict(business, evaluation_sets=changed))
-    assert set(index["unarchived_images"]) == set(roles(candidate).values())
+    assert set(index["unarchived_images"]) == {*roles(candidate).values(), prior_image}
+    assert backup.verify(pair.target, "matrix", anchor)["pending_images"] == [prior_image]
+    with pytest.raises(ValueError, match="pending image mappings"):
+        Recovery(pair.target, "matrix", anchor)
+    pair.target["pending_images"] = {prior_image: roles(candidate)["worker-sim-robotwin"]}
+    with pytest.raises(ValueError, match="pending image digest"):
+        Recovery(pair.target, "matrix", anchor)
+    pair.target["pending_images"] = {prior_image: prior_image.replace("local/", "restored/")}
     members = [m["path"] for g in index["groups"] if g["type"] == "inputs" for m in g["members"]]
     assert len(members) == len(set(members))
     assert all(
         p.inputs.directory + "/" + p.program.benchmark + "/tiny.xml" in members for p in profiles
     )
     assert {
+        "pi05-twin-old/robotwin/tiny.xml",
         "sample-robotwin/robotwin/assets/scene.xml",
         "sample-robocasa/robocasa/objects/scene.xml",
         "sample-robocasa/robocasa/parent.json",
@@ -1524,7 +1552,7 @@ def test_recover_evaluation_installations_and_history(
             for run in (casa, twin):
                 recovered.call("POST", f"runs/{run}/actions/pause")
             catalog, resumed = check_production(
-                recovered, db, trial, paused, demonstrations, manifests
+                recovered, db, trial, paused, demonstrations, manifests, prior_run, prior_demo
             )
         assert recovered.call("PUT", "evaluations/next", selection(trial))["runs"]
         print(
@@ -1540,7 +1568,7 @@ def test_recover_evaluation_installations_and_history(
         )
 
 
-def check_production(site, db, trial, paused, demonstrations, manifests):
+def check_production(site, db, trial, paused, demonstrations, manifests, prior_run, prior_demo):
     """Read the registered bytes and check the Job specs without starting a cluster."""
 
     def dispatch(job, demo):
@@ -1563,7 +1591,17 @@ def check_production(site, db, trial, paused, demonstrations, manifests):
     pinned = Trial.model_validate_json(
         db.execute("SELECT site FROM dispatch WHERE run_id=%s", (paused,)).fetchone()["site"]
     )
-    assert pinned.production == (resumed,) and not pinned.evaluations
+    assert pinned.production[0] == resumed
+    assert pinned.evaluations[0].inputs.directory == "pi05-twin-old"
+    assert pinned.evaluations[0].policy.weights != trial.evaluations[1].policy.weights
+    old = pinned.production[1]
+    assert old.request == prior_demo.request != production["robotwin"].request
+    assert old.inputs.namespace == trial.inputs.namespace
+    assert old.inputs.images["benchmark"] == prior_demo.inputs.images["benchmark"].replace(
+        "local/", "restored/"
+    )
+    site.call("POST", f"runs/{prior_run}/actions/resume")
+    dispatch(prior_run, old)
     site.call("POST", f"runs/{paused}/actions/resume")
     dispatch(paused, resumed)
     for demo in demonstrations:

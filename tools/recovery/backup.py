@@ -59,6 +59,7 @@ def report(index, expected):
         covered=len(index["business"]["coverage"]),
         git=index.get("git", {}).get("commit"),
         unarchived_images=index.get("unarchived_images", []),
+        pending_images=index.get("pending_images"),
     )
 
 

@@ -7,8 +7,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from pydantic import TypeAdapter
+
 from contracts.api import CreateRun
-from contracts.api.trial import Trial
+from contracts.api.trial import DigestImage, Trial
 from tools.delivery.records import Records
 from tools.recovery import dependencies, postgres, sources
 from tools.recovery.backup import report, reserve
@@ -20,16 +22,38 @@ from workbench.storage.content import BoundCatalog, ObjectLocation
 def trial(config, index):
     source = index.get("trial")
     target = sources.template(config)
+    moves = TypeAdapter(dict[DigestImage, DigestImage]).validate_python(
+        config.get("pending_images", {})
+    )
     if not source:
-        if target:
+        if target or moves:
             raise ValueError("unknown target template")
-        return None
+        return None, None
     old = Trial.model_validate_json(encode(source))
     sources.check_profiles(old, index["business"])
-    if not target:
-        return old
+    if not target and moves:
+        raise ValueError("pending images require a target template")
+    if not target or (target == old and not moves):
+        return old, None
 
-    return compatible(old, target)
+    compatible(old, target)
+    if "pending_images" in index and set(moves) != set(index["pending_images"]):
+        raise ValueError("provide the exact pending image mappings reported by verify")
+    if any(k.split("@")[1] != v.split("@")[1] for k, v in moves.items()):
+        raise ValueError("pending image digest changed")
+    for before, after in zip(sources.bundles(old), sources.bundles(target), strict=True):
+        for role, image in before.images.items():
+            new = after.images[role]
+            if moves.setdefault(image, new) != new:
+                raise ValueError("inconsistent target for the same pinned image")
+    return target, moves
+
+
+def bundle_rows(row):
+    yield row["inputs"]
+    for key in ("production", "evaluations"):
+        for item in row.get(key, ()):
+            yield item["inputs"]
 
 
 def compatible(old, target):
@@ -37,10 +61,7 @@ def compatible(old, target):
         row = template.model_dump(mode="json")
         for key in ("root", "control_url"):
             del row[key]
-        for bundle in [
-            row["inputs"],
-            *(p["inputs"] for key in ("production", "evaluations") for p in row.get(key, [])),
-        ]:
+        for bundle in bundle_rows(row):
             for key in ("node", "namespace", "account"):
                 del bundle[key]
             bundle["images"] = {k: v.split("@")[1] for k, v in bundle["images"].items()}
@@ -51,22 +72,24 @@ def compatible(old, target):
     return target
 
 
-def relocated(pinned, target):
-    """Retain the exact prior installation when an active template added profiles."""
-    production = {p.recipe.benchmark: p for p in target.production}
-    profiles = {(p.protocol.sha256, p.policy.weights.sha256): p for p in target.evaluations}
-    try:
-        subset = target.model_copy(
-            update={
-                "production": tuple(production[p.recipe.benchmark] for p in pinned.production),
-                "evaluations": tuple(
-                    profiles[p.protocol.sha256, p.policy.weights.sha256] for p in pinned.evaluations
-                ),
-            }
-        )
-    except KeyError as exc:
-        raise ValueError("missing older pending installation") from exc
-    return compatible(pinned, subset)
+def relocated(pinned, target, moves):
+    """Move each queued installation as a whole, even after a recipe or image rotation."""
+    if (
+        pinned.inputs.project != target.inputs.project
+        or pinned.packaged != target.packaged
+        or (not pinned.packaged and pinned.inputs.code != target.inputs.code)
+    ):
+        raise ValueError("incompatible queued execution site")
+    row = pinned.model_dump(mode="json")
+    row.update(root=target.root, control_url=target.control_url)
+    for bundle in bundle_rows(row):
+        for key in ("node", "namespace", "account"):
+            bundle[key] = getattr(target.inputs, key)
+        for role, image in bundle["images"].items():
+            if image not in moves:
+                raise ValueError("missing target for a pending image")
+            bundle["images"][role] = moves[image]
+    return compatible(pinned, Trial.model_validate_json(encode(row)))
 
 
 def check_site(config, index, output):
@@ -160,7 +183,7 @@ class Recovery:
         check_site(config, self.index, self.output)
         self.point = point
         self.store = sources.objects(config["s3"])
-        self.trial = trial(config, self.index)
+        self.trial, self.moves = trial(config, self.index)
         self.pending = dict(
             phase="restore",
             point=point,
@@ -404,7 +427,7 @@ class Recovery:
             (project,),
         ):
             pinned = Trial.model_validate_json(row["site"])
-            target = pinned if self.trial == previous else relocated(pinned, self.trial)
+            target = pinned if self.moves is None else relocated(pinned, self.trial, self.moves)
             for request in row["tasks"] or ():
                 target.retained(CreateRun.model_validate_json(request))
             if pinned != target:

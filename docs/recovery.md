@@ -126,6 +126,10 @@ python -m tools.recovery verify --config /site/media.json --point "$point" --sha
 
 目标 JSON 沿用[站点配置](#站点配置)，使用新的 `site`、站点锁和账本、目标数据库与桶，另设 `isolated: true`、只读 `archive` 和空的 `output`。先断开源服务并清空目标可再生缓存。需要 API 更换挂载路径时指定 `catalog_root`，默认使用输出目录。可提供目标 `trial`，只允许调整根目录、控制地址、节点、命名空间、账号及镜像仓库地址，镜像摘要、任务、资源和设备适用条件必须不变。
 
+更换目标 `trial` 前，先看 `verify` 返回的 `pending_images`。其中列出待办任务的旧模板仍需、现役模板已不再引用的镜像。清单非空时，在目标 JSON 的 `pending_images` 对象中把每个原镜像引用映射到独立仓库中的完整引用，两端 `@sha256:` 摘要必须相同。现役模板已覆盖的引用随目标模板重绑。旧归档的清单为 `null` 时，另核对待办任务的原模板，缺少映射会阻止演练开放。
+
+旧任务沿用入队时的权重、配方、镜像和执行条件。须在目标节点按重绑后的引用预装旧任务所需的 GPU 作业镜像。重绑要求新旧模板采用相同的源码挂载方式，挂载源码时还须使用同一源码摘要。
+
 ```sh
 python -m tools.recovery restore --config /site/target.json --point "$point" --sha256 "$digest"
 python -m tools.recovery exercise --config /site/target.json --point "$point" --sha256 "$digest"
