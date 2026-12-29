@@ -124,10 +124,14 @@ def application():
             return row
 
     @app.get("/preparation")
-    def prepare(credentials: Credential):
+    def prepare(credentials: Credential, include_inputs: bool = False):
         pod = cluster.review(kube, credentials.credentials, config.namespace, "prepare")
-        row = job(pod, True)
-        return {"key": row["site"].inputs.digest(), "pod": pod.uid}
+        inputs = job(pod, True)["site"].inputs
+        # Already dispatched workers require the original two-field response.
+        result = {"key": inputs.digest(), "pod": pod.uid}
+        if include_inputs:
+            result["inputs"] = inputs
+        return result
 
     @app.get("/instance")
     def assigned(credentials: Credential):

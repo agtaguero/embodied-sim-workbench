@@ -14,6 +14,7 @@ from contracts.artifacts import Member
 from contracts.execution import Assignment, Binding
 from workbench.access import Conflict, Pod
 from workbench.execution import gates, queue, retention
+from workers.data import prepare as preparation
 from workers.data.inspect_file import inspect
 
 from .test_runs import prepare
@@ -22,7 +23,7 @@ from .test_runs import prepare
 @pytest.fixture
 def enabled(site, request_body):
     ref = request_body.config.task
-    data = Member(path="data", size=1, sha256=ref.sha256)
+    data = Member(path="data", size=1, sha256=sha256(b"a").hexdigest())
     roles = {
         p.role: "local/image@sha256:" + p.image_sha256 for p in request_body.config.participants
     }
@@ -337,13 +338,12 @@ def test_spurious_pod_and_revoked_owner_cannot_publish(site, enabled):
         assert not site.call("GET", "runs/" + run["run_id"])["results"]
 
 
-def test_gateway_can_restart_read_only_when_closed(site, enabled, monkeypatch, tmp_path):
+def trial_api(site, template, monkeypatch, tmp_path):
     from apps.api import trial
-    from apps.web.gateway import gateway
 
     (tmp_path / "config").mkdir()
     (tmp_path / "auth").mkdir()
-    (tmp_path / "config/trial.json").write_bytes(enabled.canonical_bytes())
+    (tmp_path / "config/trial.json").write_bytes(template.canonical_bytes())
     (tmp_path / "auth/user").write_text("local")
     (tmp_path / "auth/s3.json").write_text("{}")
     monkeypatch.setattr(trial, "Path", lambda name: tmp_path / name.lstrip("/"))
@@ -351,12 +351,78 @@ def test_gateway_can_restart_read_only_when_closed(site, enabled, monkeypatch, t
     monkeypatch.setattr(trial, "make_registry", lambda *args: site.registry)
     monkeypatch.setenv("KUBE_SERVER", "https://kube.test")
     monkeypatch.setattr(trial.cluster, "client", lambda *args: None)
+    return trial.application()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_preparation_uses_queued_inputs_after_template_switch(
+    site, enabled, monkeypatch, tmp_path, cached
+):
+    original = tmp_path / "original"
+    cache = tmp_path / "cache"
+    original.mkdir()
+    cache.mkdir()
+    (original / "data").write_bytes(b"a")
+    before = site.call("PUT", "requests/before", enabled.default)["run_id"]
+    if cached:
+        assert preparation.prepare(enabled.inputs, original, cache) == "prepared"
+        (original / "data").unlink()
+
+    (original / "new").write_bytes(b"b")
+    files = Manifest(members=(Member.measure(original, "new"),))
+    changed = enabled.model_copy(
+        update={"inputs": enabled.inputs.model_copy(update={"files": files})}
+    )
+    app = trial_api(site, changed, monkeypatch, tmp_path)
+    # Same root. The current file can no longer describe the queued run.
+    (tmp_path / "config/inputs.json").write_bytes(changed.inputs.canonical_bytes())
+    monkeypatch.setattr(preparation, "Path", lambda name: tmp_path / name.lstrip("/"))
+
+    def review(kube, token, namespace, account):
+        assert (namespace, account) == (enabled.inputs.namespace, "prepare")
+        return Pod(token)
+
+    monkeypatch.setattr("apps.api.trial.cluster.review", review)
+    with site.db.session() as db, TestClient(app) as api:
+        monkeypatch.setattr(
+            preparation, "authorized", lambda path: api.get(path).raise_for_status().json()
+        )
+        gates.activate(db, changed, enabled.digest())
+        with db.transaction():
+            after = queue.enqueue(
+                db, site.project, site.tokens["owner"], "after", changed.default, changed
+            )
+        scheduler = Scheduler(db, None, site=changed)
+        for run_id, inputs in ((before, enabled.inputs), (after.run_id, changed.inputs)):
+            item = scheduler.register("prepare")
+            assert item.key[1] == run_id
+            uid = uuid4().hex
+            bind(db, item.key, item.attempt, uid, True)
+            pod = item.job.body["spec"]["template"]["spec"]
+            env = {v["name"]: v.get("value") for v in pod["containers"][0]["env"]}
+            assert env["BUNDLE_KEY"] == inputs.digest()
+            monkeypatch.setenv("BUNDLE_KEY", env["BUNDLE_KEY"])
+            monkeypatch.setenv("POD_UID", uid)
+            api.headers["Authorization"] = "Bearer " + uid
+            assert api.get("/preparation").json() == {"key": inputs.digest(), "pod": uid}
+            preparation.main()
+            bundle = cache / inputs.digest()
+            assert (bundle / "ready").read_text() == inputs.digest()
+            inputs.files.members[0].verify(bundle)
+            free(db, item, "succeeded")
+            assert api.get("/preparation?include_inputs=true").status_code == 425
+
+
+def test_gateway_can_restart_read_only_when_closed(site, enabled, monkeypatch, tmp_path):
+    from apps.web.gateway import gateway
+
+    app = trial_api(site, enabled, monkeypatch, tmp_path)
     origin = "http://127.0.0.1:8111"
     with site.db.session() as db:
         db.execute("INSERT INTO project_members VALUES (%s,'operator','owner')", (site.project,))
         db.execute("UPDATE admission SET mode='closed'")
     with (
-        TestClient(trial.application(), headers={"Authorization": "Bearer local"}) as upstream,
+        TestClient(app, headers={"Authorization": "Bearer local"}) as upstream,
         TestClient(
             gateway(upstream, origin, tmp_path, tmp_path, "testclient"), base_url=origin
         ) as web,

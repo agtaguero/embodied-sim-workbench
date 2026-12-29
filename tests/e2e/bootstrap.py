@@ -89,7 +89,6 @@ def prepare():
         versions[name] = version
         rows[name] = {"project": project, "root": str(root), "asset": asset.model_dump(mode="json")}
     (CONFIG / "catalog.json").write_text(json.dumps(rows))
-    (CONFIG / "inputs.json").write_bytes(inputs.canonical_bytes())
     trial = Trial(
         inputs=inputs,
         minimum_mib=site["minimum_mib"],
