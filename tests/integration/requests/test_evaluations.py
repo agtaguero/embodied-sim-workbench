@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 import pytest
@@ -12,7 +13,7 @@ from psycopg.conninfo import make_conninfo
 
 from apps.api import create_app
 from apps.orchestrator.scheduler import Scheduler
-from apps.orchestrator.trial import bind
+from apps.orchestrator.trial import bind, watch
 from contracts.api import Manifest, Upload
 from contracts.api.evaluation import Choice, Selection
 from contracts.api.trial import Trial
@@ -21,11 +22,14 @@ from contracts.artifacts.evaluation import measure
 from contracts.execution import Binding
 from workbench.access import Pod
 from workbench.execution import gates, queue
+from workbench.execution.jobs import Startup
 from workbench.storage import database
 from workbench.storage.content import Entry
+from workers.common import session
 from workers.common.session import canonical
+from workers.data.prepare import prepare as prepare_inputs
 
-from .test_scheduler import free, registered
+from .test_scheduler import free, registered, trial_api
 
 
 @pytest.fixture
@@ -241,6 +245,79 @@ def attach(site, db, run):
         ),
         run["request"]["config"],
     )
+
+
+def test_indexed_scene_loss_triggers_exactly_one_repair(
+    site, installed, staged_evaluation, tmp_path, monkeypatch
+):
+    selected = selection(installed)
+    run = site.call("PUT", "evaluations/loss", selected)["runs"][0]
+    inputs = installed.evaluations[0].inputs
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    local = cache / inputs.digest()
+    mounts = {
+        "/bundle-key": local / "ready",
+        "/inputs": local / "input",
+        "/app/third_party/libero": local / "libero",
+    }
+    monkeypatch.setattr(session, "Path", mounts.__getitem__)
+    monkeypatch.setenv("BUNDLE_KEY", inputs.digest())
+    monkeypatch.setenv("RUN_ID", run)
+    monkeypatch.setenv("ROLE", "benchmark")
+    app = trial_api(site, installed, monkeypatch, tmp_path)
+    monkeypatch.setattr("apps.api.trial.cluster.review", lambda k, token, n, a: Pod(token))
+    with site.db.session() as db, TestClient(app) as api:
+        for _ in range(2):
+            prep = registered(site, db, "prepare")
+            assert prepare_inputs(inputs, staged_evaluation[2], cache) == "prepared"
+            free(db, prep, "succeeded")
+            attempt = registered(site, db, "device")
+            job = attempt.job
+            job.pod_uid = uuid4().hex
+            status = dict(phase="Running", conditions=[dict(type="PodScheduled", status="True")])
+            monkeypatch.setattr(job, "current", lambda s=status: {"status": s})
+            monkeypatch.setattr(job, "observations", list)
+            monkeypatch.setattr(job, "allocated", lambda pod: True)
+            monkeypatch.setattr(job, "log", lambda pod, role: "")
+            polls = watch(
+                db,
+                attempt.key,
+                attempt.attempt,
+                job,
+                Startup(False, 30),
+                {},
+                monotonic(),
+                preparation=False,
+                scheduled_run=True,
+            )
+            next(polls)
+            response = api.get("/instance", headers={"Authorization": "Bearer " + job.pod_uid})
+            data = response.raise_for_status().json()
+            assert data["inventory"] == inputs.inventory.model_dump(mode="json")
+            assert data["sizes"] == {m.path: m.size for m in inputs.files.members}
+            assert ".bddl" not in response.text
+            monkeypatch.setattr(session, "authorized", lambda path, record=data: record)
+            monkeypatch.setenv("POD_UID", job.pod_uid)
+            assert session.assignment(evaluation=True)[0] == data["task"]
+            case = selected.cases[0]
+            scene = local / "libero/libero/libero/bddl_files" / case.group / (case.task + ".bddl")
+            scene.unlink()
+            session.check_inputs(data, "policy")
+            with pytest.raises(SystemExit) as failed:
+                session.assignment(evaluation=True)
+            assert failed.value.code == 44
+            status["containerStatuses"] = [
+                dict(name="benchmark", state=dict(terminated=dict(exitCode=failed.value.code)))
+            ]
+            with pytest.raises(StopIteration) as stopped:
+                next(polls)
+            assert stopped.value.value == "missing-input"
+            free(db, attempt, stopped.value.value)
+        assert not queue.candidate(db, "prepare", 1)
+        assert not queue.candidate(db, "device", 1)
+    [report] = site.call("GET", "evaluations/loss")["runs"]
+    assert report["failure"] == "missing-input" and report["missing"] == 1
 
 
 def native(tmp, binding, cfg, *, corrupt=False, start=0, size=1, upload="sealed"):

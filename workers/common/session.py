@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import ssl
+import stat
 import struct
 import time
 import urllib.error
@@ -88,11 +89,7 @@ def assignment(*, evaluation=False):
         or digest(canonical(task["config"])) != binding["config_sha256"]
     ):
         raise RuntimeError("wrong assignment")
-    try:
-        check_inputs(data, os.environ["ROLE"])
-    except (OSError, ValueError) as exc:
-        event("missing-input")
-        raise SystemExit(44) from exc
+    _require_inputs(data, os.environ["ROLE"])
     if evaluation:
         if not task["config"].get("evaluation"):
             raise ValueError("expected an evaluation assignment")
@@ -100,30 +97,88 @@ def assignment(*, evaluation=False):
     return task, data["retain"]
 
 
+def _require_inputs(data, role):
+    try:
+        check_inputs(data, role)
+    except (OSError, ValueError) as exc:
+        event("missing-input")
+        raise SystemExit(44) from exc
+
+
+def _check_member(root, name, size, folders):
+    # A read-only mount lets us check each parent once, without following links.
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("invalid prepared path")
+    parent = str(root)
+    for part in parts[:-1]:
+        parent += "/" + part
+        if parent not in folders:
+            if not stat.S_ISDIR(os.lstat(parent).st_mode):
+                raise ValueError("indirect prepared directory")
+            folders.add(parent)
+    try:
+        info = os.lstat(parent + "/" + parts[-1])
+    except FileNotFoundError as exc:
+        raise ValueError("missing prepared member") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise ValueError("invalid prepared member")
+
+
+def _check_inventory(data, root, prefix, folders):
+    # The CPU job validated the canonical Manifest and every content hash.
+    # Authenticate its local index before using any names. Never read scene payloads here.
+    inventory = data["inventory"]
+    index = inventory["index"]
+    if (
+        index["path"] != prefix + "/wb-inventory.json"
+        or data["sizes"].get(index["path"]) != index["size"]
+        or index["sha256"] != data["task"]["config"]["environment"]["sha256"]
+    ):
+        raise ValueError("unbound environment inventory")
+    payload = (root / "wb-inventory.json").read_bytes()
+    if digest(payload) != index["sha256"]:
+        raise ValueError("changed environment inventory")
+    total = 0
+    for member in json.loads(payload)["members"]:
+        _check_member(root, member["path"], member["size"], folders)
+        total += member["size"]
+    if total != inventory["size"]:
+        raise ValueError("incomplete environment inventory")
+
+
 def check_inputs(data, role):
-    # The CPU job owns full checksums. Recheck the sealed bundle and local entries only.
     if (
         Path("/bundle-key").read_text() != data["bundle"]
         or data["bundle"] != os.environ["BUNDLE_KEY"]
     ):
         raise ValueError("wrong prepared bundle")
-    prefix, root = {
-        "benchmark": ("libero", Path("/app/third_party/libero")),
-        "policy": ("input", Path("/inputs")),
-    }[role]
-    provider = data.get("task", {}).get("config", {}).get("evaluation", {}).get("benchmark")
-    if role == "benchmark" and provider and provider != "libero":
-        prefix, root = provider, Path("/materials")
+    if role == "data" and "recipe" in data:
+        return  # Production data workers have no scene mount.
+    if role == "policy":
+        prefix, root = "input", Path("/inputs")
+    elif role == "benchmark":
+        config = data.get("task", {}).get("config", {})
+        source = data.get("recipe") or config.get("evaluation") or {}
+        prefix = source.get("benchmark", "libero")
+        root = Path("/app/third_party/libero") if prefix == "libero" else Path("/materials")
+    else:
+        raise ValueError("unexpected input role")
+    if os.path.realpath(root) != str(root):
+        raise ValueError("indirect prepared root")
+    folders = set()
     count = 0
     for path, size in data["sizes"].items():
         scope, _, name = path.partition("/")
         if scope == prefix:
-            target = root / name
-            if target.resolve() != target or not target.is_file() or target.stat().st_size != size:
-                raise ValueError("missing prepared member")
+            _check_member(root, name, size, folders)
             count += 1
+        elif "recipe" in data:
+            raise ValueError("unexpected production input")
     if not count:
         raise ValueError("empty prepared bundle")
+    if role == "benchmark" and data.get("inventory"):
+        _check_inventory(data, root, prefix, folders)
 
 
 def send(stream, data):
@@ -197,28 +252,7 @@ def native_assignment(role):
         or len(config["work"]) != 1
         or {p["role"] for p in config["participants"]} != {"benchmark", "data"}
         or data["bundle"] != os.environ["BUNDLE_KEY"]
-        or Path("/bundle-key").read_text() != data["bundle"]
     ):
         raise ValueError("unbound production request")
-    if role == "benchmark":
-        key = recipe["benchmark"]
-        root = Path("/app/third_party/libero") if key == "libero" else Path("/materials")
-        try:
-            if not data["sizes"]:
-                raise ValueError("empty inputs")
-            for path, size in data["sizes"].items():
-                scope, _, name = path.partition("/")
-                target = root / name
-                if (
-                    scope != key
-                    or not name
-                    or name.startswith("/")
-                    or target.resolve() != target
-                    or not target.is_file()
-                    or target.stat().st_size != size
-                ):
-                    raise ValueError("incomplete production inputs")
-        except (OSError, ValueError) as exc:
-            event("missing-input")
-            raise SystemExit(44) from exc
+    _require_inputs(data, role)
     return task, recipe

@@ -271,6 +271,79 @@ def test_fast_check_fails_closed_when_a_prepared_file_disappears(tmp_path, monke
         session.check_inputs(data, "benchmark")
 
 
+@pytest.mark.parametrize(
+    ("key", "fault"),
+    [
+        ("libero", "missing"),
+        ("robotwin", "missing"),
+        ("robocasa", "missing"),
+        ("robotwin", "length"),
+        ("robotwin", "file-link"),
+        ("robotwin", "folder-link"),
+        ("robotwin", "type"),
+        ("robotwin", "digest"),
+        ("robotwin", "size"),
+        ("robotwin", "binding"),
+    ],
+)
+def test_production_checks_indexed_scenes_and_legacy_direct_files(
+    trial, staged_evaluation, staged_demonstration, tmp_path, monkeypatch, key, fault
+):
+    _, install = staged_demonstration(trial, key)
+    native = install()
+    inputs = native.inputs
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    assert prepare(inputs, staged_evaluation[2], cache) == "prepared"
+    folder = cache / inputs.digest()
+    root = folder / key
+    mount = "/app/third_party/libero" if key == "libero" else "/materials"
+    mounts = {"/bundle-key": folder / "ready", mount: root}
+    config = native.request.config
+    data = {
+        "bundle": inputs.digest(),
+        "sizes": {m.path: m.size for m in inputs.files.members},
+        "recipe": native.recipe.model_dump(mode="json"),
+        "task": {
+            "config": config.model_dump(mode="json"),
+            "binding": dict(run_id="run", pod_uid="pod", config_sha256=config.digest()),
+        },
+    }
+    if inputs.inventory:
+        data["inventory"] = inputs.inventory.model_dump(mode="json")
+    monkeypatch.setenv("BUNDLE_KEY", data["bundle"])
+    monkeypatch.setenv("POD_UID", "pod")
+    monkeypatch.setenv("RUN_ID", "run")
+    monkeypatch.setattr(session, "Path", mounts.__getitem__)
+    monkeypatch.setattr(session, "authorized", lambda path: data)
+    assert session.native_assignment("benchmark") == (data["task"], data["recipe"])
+    scene = next(root.rglob("scene.xml" if inputs.inventory else "*.bddl"))
+    if fault == "missing":
+        scene.unlink()
+    elif fault == "length":
+        scene.write_bytes(b"")
+    elif fault in ("file-link", "folder-link"):
+        target = scene if fault == "file-link" else scene.parent
+        target.symlink_to(target.rename(tmp_path / "outside"))
+    elif fault == "type":
+        scene.unlink()
+        scene.mkdir()
+    elif fault in ("digest", "binding"):
+        # Same length and all paths still valid, but a different manifest.
+        index = root / "wb-inventory.json"
+        content = json.loads(index.read_bytes())
+        content["members"][0]["sha256"] = "0" * 64
+        index.write_bytes(session.canonical(content))
+        if fault == "binding":
+            data["inventory"]["index"]["sha256"] = session.digest(index.read_bytes())
+    else:
+        data["inventory"]["size"] += 1
+    assert session.native_assignment("data") == (data["task"], data["recipe"])
+    with pytest.raises(SystemExit) as stopped:
+        session.native_assignment("benchmark")
+    assert stopped.value.code == 44
+
+
 def test_only_pinned_gpu_configurations(trial):
     for patch in (
         {"minimum_mib": 13659},
