@@ -29,7 +29,7 @@ from workers.data.trajectory import verify_snapshot
 from workers.policies import evaluate
 
 
-def assignment(task, staged_evaluation, provider, seed, count, keep):
+def assignment(task, staged_evaluation, provider, seed, count, keep, group=None):
     install, _, _ = staged_evaluation
     inputs = Inputs(
         project="lab",
@@ -41,7 +41,7 @@ def assignment(task, staged_evaluation, provider, seed, count, keep):
         files=Manifest(members=(Member(path="test", size=4, sha256="f" * 64),)),
     )
     p = install(SimpleNamespace(inputs=inputs), provider, seed)
-    s = p.program.scenarios[0]
+    s = next(s for s in p.program.scenarios if group is None or s.group == group)
     request = p.request(Choice(group=s.group, task=s.task, seed=s.seed, count=count, retain=keep))
     cfg = request.config
     return request, Assignment(
@@ -96,20 +96,21 @@ def snapshot(root, task, request, history):
 
 
 @pytest.mark.parametrize(
-    ("provider", "seed", "count", "keep"),
+    ("provider", "seed", "count", "keep", "group"),
     [
-        ("libero", 7, 2, 1),
-        ("libero", 7, 20, 9),
-        ("robotwin", 0, 2, 0),
-        ("robocasa", 7, 1, 0),
-        ("robocasa", 7, 1, None),
-        ("robodojo", 1, 1, 0),
+        ("libero", 7, 2, 1, None),
+        ("libero", 7, 20, 9, None),
+        ("robotwin", 0, 2, 0, "demo_clean"),
+        ("robotwin", 0, 2, None, "demo_randomized"),
+        ("robocasa", 7, 1, 0, None),
+        ("robocasa", 7, 1, None, None),
+        ("robodojo", 1, 1, 0, None),
     ],
 )
 def test_stream_seal_readback_and_resume(
-    staged_evaluation, task, provider, seed, count, keep, tmp_path, monkeypatch
+    staged_evaluation, task, provider, seed, count, keep, group, tmp_path, monkeypatch
 ):
-    request, task = assignment(task, staged_evaluation, provider, seed, count, keep)
+    request, task = assignment(task, staged_evaluation, provider, seed, count, keep, group)
     cfg = task.config
     wire = task.model_dump(mode="json")
     layout = cfg.layout
@@ -194,10 +195,16 @@ def test_stream_seal_readback_and_resume(
                 initial_state_sha256="9" * 64,
             )
         elif provider == "robotwin":
-            row["physics_steps"] = 5
-            assert case["start_seed"] == 100000 + i * 2
+            reasons = () if i else ("unstable", "expert_failed", "expert_error", "setup_error")
             start = case["start_seed"]
-            row.update(native_seed=start + 1, next_seed=start + 2, skipped=[dict(seed=start)])
+            assert start == (100005 if i else 100000)
+            row.update(
+                physics_steps=5,
+                instruction_type="seen" if group == "demo_clean" else "unseen",
+                native_seed=start + len(reasons),
+                next_seed=start + len(reasons) + 1,
+                skipped=[dict(seed=start + n, reason=r) for n, r in enumerate(reasons)],
+            )
         return row
 
     def vector(cases, request, folder, *, retain):
@@ -225,6 +232,21 @@ def test_stream_seal_readback_and_resume(
             # Matching shallow scores cannot mask a different raw physical clock,
             # initial state or command count.
             record = json.loads(data)
+            if provider == "robotwin":
+                missing = dict(record)
+                del missing["instruction_type"]
+                with pytest.raises(ValueError, match="instruction"):
+                    check_record(canonical(missing), batch, row, cfg)
+                if record["skipped"]:
+                    first, *rest = record["skipped"]
+                    for bad in (
+                        {"seed": first["seed"]},
+                        dict(first, reason="other"),
+                        dict(first, seed=100005),
+                    ):
+                        changed = dict(record, skipped=[bad, *rest])
+                        with pytest.raises(ValueError, match="screening"):
+                            check_record(canonical(changed), batch, row, cfg)
             if provider == "robocasa":
                 assert row.measurement.initial_state_sha256 == "9" * 64
                 old = dict(record)
@@ -250,7 +272,10 @@ def test_stream_seal_readback_and_resume(
                         {"initial_sha256": "broken"},
                         {"initial_sha256": "e" * 64},
                     ],
-                    "robotwin": [{"physics_steps": 1}, {"skipped": [dict(seed=100005)]}],
+                    "robotwin": [
+                        {"physics_steps": 1},
+                        {"instruction_type": "unseen" if group == "demo_clean" else "seen"},
+                    ],
                     "robocasa": [
                         {"split": "test"},
                         {"style_id": True},

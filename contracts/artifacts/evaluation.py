@@ -6,6 +6,9 @@ from hashlib import sha256
 
 from contracts.artifacts import Measurement
 
+# RoboTwin 11702113, scripts/eval_policy_xpolicylab.py::run_one_batch_episode.
+_TWIN_SKIP_REASONS = ("unstable", "expert_error", "expert_failed", "setup_error")
+
 
 def _scene_sha256(record):
     """Bind reproducible scene inputs independently of the model and its outcome."""
@@ -98,12 +101,19 @@ def check_record(payload, batch, result, config):
     measurement = result.measurement
     _check_native(row, plan.benchmark, result.source.episode, result.steps)
     if plan.benchmark == "robotwin":
+        if (plan.scenario.group, row.get("instruction_type")) not in (
+            ("demo_clean", "seen"),
+            ("demo_randomized", "unseen"),
+        ):
+            raise ValueError("unexpected RoboTwin instruction type")
         start = measurement.native_seed - measurement.screened
         expected["start_seed"] = start
-        if not isinstance(row["skipped"], list) or any(
-            _counter(skip, "seed") != start + n for n, skip in enumerate(row["skipped"])
+        skipped = row.get("skipped")
+        if not isinstance(skipped, list) or any(
+            _counter(skip, "seed") != start + n or skip.get("reason") not in _TWIN_SKIP_REASONS
+            for n, skip in enumerate(skipped)
         ):
-            raise ValueError("noncontiguous seed screening")
+            raise ValueError("invalid RoboTwin seed screening")
     observed = measure(row)
     if measurement.scene_sha256 is None:
         # Older workers can still finish their pinned upload. The report excludes
