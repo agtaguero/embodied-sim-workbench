@@ -79,6 +79,8 @@ class Rollout:
                 revision=revision,
                 report=report,
                 source=self.job["source"],
+                policy=self.job["policy"],
+                tool=self.job.get("tool"),
                 operation=self.job["operation"],
             ),
         )

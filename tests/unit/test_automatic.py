@@ -6,7 +6,7 @@ import time
 import pytest
 
 from tools.delivery import automatic
-from workbench.storage.capacity import identity, load
+from workbench.storage.capacity import Full, identity, load, save
 
 
 def tool(i):
@@ -62,7 +62,8 @@ class Harness:
         self.controller.registry = self
         monkeypatch.setenv("WB_TOOL_IMAGE", tool(1))
         for name, value in dict(
-            command=self.command,
+            git=self.git,
+            repository=lambda: [1, 10],
             export=lambda *args: None,
             settings=lambda cfg, tree: dict(runtime=cfg["runtime"], services={}),
             build=self.build,
@@ -86,11 +87,11 @@ class Harness:
         self.ancestors.add(self.rev)
         self.rev = str(i) * 40
 
-    def command(self, *args):
-        if args[1] == "rev-parse":
+    def git(self, *args):
+        if args[0] == "rev-parse":
             return self.rev.encode()
-        assert args[:3] == ("git", "merge-base", "--is-ancestor")
-        if args[3] not in self.ancestors:
+        assert args[:2] == ("merge-base", "--is-ancestor")
+        if args[2] not in self.ancestors:
             raise RuntimeError("not a descendant")
 
     def event(self, name):
@@ -185,6 +186,29 @@ def test_authorized_fast_forward_only_and_no_repeated_apply(lab, monkeypatch):
     with pytest.raises(RuntimeError, match="authorized"):
         lab.controller.auto()
     assert lab.state["delivery"] is None
+
+
+def test_authorization_cannot_overtake_manual_work_or_follow_a_different_mirror(lab, monkeypatch):
+    with lab.store.invocation(), pytest.raises(RuntimeError, match="still active"):
+        lab.authorize()
+    assert "automation" not in lab.state
+    lab.authorize()
+    monkeypatch.setattr(automatic, "repository", lambda: [1, 11])
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+    assert lab.state.get("delivery") is None and not lab.events
+
+
+def test_authorization_rejects_an_unknown_active_source(lab):
+    lab.authorize()
+    current = lab.controller.auto()["active"]
+    row = lab.store.read("Release", current)
+    del row["source"]
+    state = lab.state
+    state["active"] = lab.store.record("Release", row)
+    save(lab.store.pointer, state)
+    with pytest.raises(ValueError, match="source commit"):
+        lab.authorize()
 
 
 @pytest.mark.parametrize("step", ["build", "software", "copy", "closed"])
@@ -349,3 +373,123 @@ def test_cleanup_failure_preserves_confirmation_and_never_replays_deployment(lab
     monkeypatch.setattr(lab.controller.ledger, "release", original)
     assert lab.reconcile()["status"] == "released"
     assert lab.events.count("apply") == 1 and lab.events.count("open") == 1
+
+
+@pytest.mark.parametrize("unsafe", [{}, {"work": 0}, {"work": -1}, {"work": True}])
+def test_larger_build_budget_cannot_hide_an_invalid_release_budget(lab, unsafe):
+    lab.controller.config["capacity"]["release"] = unsafe
+    lab.path.write_text(json.dumps(lab.controller.config))
+    lab.authorize()
+    with pytest.raises(ValueError):
+        lab.controller.auto()
+    assert not lab.state.get("delivery") and not lab.events
+
+
+def test_other_large_operation_defers_only_the_initial_reservation(lab):
+    ledger = lab.controller.ledger
+    ledger.reserve("backup", {"work": 123}, large=True)
+    lab.authorize()
+    with pytest.raises(Full, match="another large"):
+        lab.controller.auto()
+    assert lab.state["delivery"] is None and not lab.events
+    assert list(load(ledger.path)["operations"]) == ["backup"]
+    ledger.release("backup", confirmed=True)
+    assert lab.controller.auto()["status"] == "released"
+
+
+def test_lost_reservation_is_not_silently_recreated_between_phases(lab):
+    lab.authorize()
+
+    def lose_reservation():
+        job = lab.state["delivery"]
+        lab.controller.ledger.release(job["operation"], confirmed=True)
+
+    lab.actions["software"] = lose_reservation
+    with pytest.raises(ValueError, match="reservation"):
+        lab.controller.auto()
+    assert not load(lab.controller.ledger.path)["operations"]
+    assert not lab.history and "copy" not in lab.events
+    assert lab.reconcile("withdraw")["status"] == "withdrawn"
+
+
+def test_drift_in_exported_chart_after_checks_blocks_promotion(lab, monkeypatch):
+    lab.authorize()
+
+    def change_chart():
+        monkeypatch.setattr(
+            automatic, "settings", lambda cfg, tree: dict(runtime=cfg["runtime"], services={"x": 1})
+        )
+
+    lab.actions["software"] = change_chart
+    with pytest.raises(RuntimeError, match="installation target"):
+        lab.controller.auto()
+    assert "copy" not in lab.events and not lab.history
+
+
+def test_missing_active_image_with_a_good_rollback_pointer_blocks_upgrade(lab):
+    lab.authorize()
+    first = lab.controller.auto()["active"]
+    lab.main(2)
+    lab.v = 2
+    second = lab.controller.auto()["active"]
+    lab.main(3)
+    lab.v = 3
+    lab.actions["inspect"] = ValueError("missing active layer")
+    with pytest.raises(ValueError, match="missing active"):
+        lab.controller.auto()
+    assert lab.state["active"] == second and lab.state["rollback"] == first
+    assert lab.events.count("copy") == len(lab.history) == 2
+    assert lab.reconcile("withdraw")["active"] == second
+
+
+def test_retry_requires_an_intact_reservation_and_all_promoted_layers(lab):
+    lab.authorize()
+    lab.actions["apply"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    lab.status = "failed"
+    lab.actions["inspect"] = ValueError("missing site image")
+    with pytest.raises(ValueError, match="missing site"):
+        lab.reconcile("retry-install")
+    operation = lab.state["delivery"]["operation"]
+    ledger = lab.controller.ledger
+    ledger.release(operation, confirmed=True)
+    with pytest.raises(ValueError, match="reservation"):
+        lab.reconcile("retry-install")
+    assert len(lab.history) == 1 and lab.state["pending"]["expected"] == 1
+    ledger.reserve(operation, {"work": 2048}, large=True)
+    assert lab.reconcile("retry-install")["status"] == "released"
+
+
+def test_lost_open_reply_after_withdrawal_never_claims_a_release(lab):
+    lab.authorize()
+    initial = lab.controller.auto()["active"]
+    lab.main(2)
+    lab.v = 2
+    lab.actions.update(closed=InterruptedError(), open=InterruptedError())
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    with pytest.raises(InterruptedError):
+        lab.reconcile("withdraw")
+    assert lab.state["pending"]["phase"] == "reopen"
+    assert lab.reconcile("resume")["status"] == "withdrawn"
+    assert lab.state["active"] == initial and lab.state["automation"]["paused"]
+    assert len(lab.history) == 1 and not load(lab.controller.ledger.path)["operations"]
+
+
+def test_resume_checks_the_exact_source_and_qualified_image(lab):
+    lab.authorize()
+    lab.actions["apply"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    state = lab.state
+    state["pending"]["source"] = "f" * 40
+    save(lab.store.pointer, state)
+    with pytest.raises(RuntimeError, match="different pending"):
+        lab.reconcile()
+    state["pending"]["source"] = lab.rev
+    state["pending"]["values"]["images"]["web"] = "registry/web@sha256:" + "f" * 64
+    save(lab.store.pointer, state)
+    with pytest.raises(ValueError, match="qualification"):
+        lab.reconcile()
+    assert lab.state["active"] is None and "open" not in lab.events

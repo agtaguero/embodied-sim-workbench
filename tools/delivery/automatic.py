@@ -12,26 +12,55 @@ from tools.delivery.build import (
     SHA,
     Registry,
     build,
-    command,
     export,
+    git,
     tool_versions,
     verify_inputs,
 )
 from tools.delivery.records import Records, pinned
-from tools.delivery.release import Helm, changes, qualify, release, run_check, settings
+from tools.delivery.release import (
+    Helm,
+    changes,
+    check_release,
+    qualify,
+    release,
+    run_check,
+    settings,
+)
 from tools.delivery.transaction import Rollout, require_live
-from workbench.storage.capacity import Capacity, digest, load, save
+from workbench.storage.capacity import (
+    Capacity,
+    Full,
+    digest,
+    identity,
+    load,
+    natural,
+    save,
+)
+
+
+def repository():
+    """Bind automation to the approved local mirror, including across invocations."""
+    folder = Path.cwd()
+    if git("rev-parse", "--is-bare-repository", "--absolute-git-dir").decode().splitlines() != [
+        "true",
+        str(folder),
+    ]:
+        raise ValueError("automatic delivery requires the trusted bare repository")
+    return identity(folder)
 
 
 def head():
-    return command("git", "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
+    return git("rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
 
 
 def require_head(revision, previous):
     if not revision or not re.fullmatch("[0-9a-f]{40}", revision) or head() != revision:
         raise ValueError("trusted main has changed")
     if previous and previous != revision:
-        command("git", "merge-base", "--is-ancestor", previous, revision)
+        if not re.fullmatch("[0-9a-f]{40}", previous):
+            raise ValueError("invalid source baseline")
+        git("merge-base", "--is-ancestor", previous, revision)
 
 
 def accepted(result, name):
@@ -40,15 +69,24 @@ def accepted(result, name):
     return result["evidence"]
 
 
+def peaks(capacity):
+    """Hold the largest declared remaining peak on each volume across all phases."""
+    result = {}
+    for phase in ("build", "verify", "release"):
+        amounts = capacity[phase]
+        if not isinstance(amounts, dict) or not sum(natural(n) for n in amounts.values()):
+            raise ValueError("missing capacity budget for " + phase)
+        for name, size in amounts.items():
+            if name not in capacity["volumes"]:
+                raise ValueError("unknown volume " + name)
+            result[name] = max(result.get(name, 0), size)
+    return result
+
+
 def check_records(store, state):
     for role in ("active", "rollback"):
         if state[role]:
-            row = store.read("Release", state[role])
-            proof = store.read("Qualification", row["values"]["qualification"])
-            if proof["builds"] != row["builds"] or proof["target"] != digest(row["target"]):
-                raise ValueError("release evidence disagrees with the stored target")
-            for key in row["builds"].values():
-                store.read("BuildResult", key)
+            check_release(store, store.read("Release", state[role]))
 
 
 def select_tool(store, config, candidate, *, takeover=False):
@@ -96,8 +134,10 @@ class Delivery:
         self.path = path
         self.config = json.loads(path.read_bytes())
         self.store = Records(self.config["records"])
-        self.registry = Registry(self.config["registry"], readback=self.config["work"])
         cap = self.config["capacity"]
+        self.registry = Registry(
+            self.config["registry"], readback=self.config["work"], capacity=cap
+        )
         self.ledger = Capacity(cap["root"], cap["volumes"])
 
     def current(self, state):
@@ -106,7 +146,9 @@ class Delivery:
         return None
 
     def authorize(self, revision, active, until):
-        with self.store.exclusive() as state:
+        with self.store.invocation() as owned, self.store.exclusive() as state:
+            if not owned:
+                raise RuntimeError("delivery still active")
             if (
                 active != (state["active"] or "none")
                 or state.get("delivery")
@@ -120,7 +162,9 @@ class Delivery:
             current = self.current(state)
             require_head(revision, state.get("automation", {}).get("head"))
             if current:
-                require_head(revision, current.get("source"))
+                if not current.get("source"):
+                    raise ValueError("active release has no source commit")
+                require_head(revision, current["source"])
             require_live(Helm(self.config, Path(".")), current)
             check_records(self.store, state)
             for name in ("closed", "open", "rollback", "idle"):
@@ -128,8 +172,11 @@ class Delivery:
                     raise ValueError("missing maintenance check " + name)
             if "control" in self.config["bases"] and not self.config["maintenance"].get("migrate"):
                 raise ValueError("missing migration operator")
+            if digest(self.config) != digest(json.loads(self.path.read_bytes())):
+                raise ValueError("site policy changed during authorization")
             state["automation"] = dict(
                 head=revision,
+                repository=repository(),
                 active=state["active"],
                 tool=tool,
                 until=until,
@@ -149,6 +196,7 @@ class Delivery:
             or permit["active"] != state["active"]
             or permit["tool"] != state["tools"]["current"]
             or permit["tool"] != pinned(os.environ.get("WB_TOOL_IMAGE"))
+            or permit.get("repository") != repository()
             or permit["policy"] != digest(self.config)
             or permit["policy"] != digest(json.loads(self.path.read_bytes()))
         ):
@@ -182,11 +230,25 @@ class Delivery:
 
     def stage(self, phase):
         self.job["phase"] = phase
+        budget = peaks(self.config["capacity"])
         with self.store.exclusive() as state:
             self.guard(state)
             state["delivery"] = self.job
             save(self.store.pointer, state)
-        self.ledger.reserve(self.job["operation"], self.peaks, large=True)
+            try:
+                self.ledger.reserve(
+                    self.job["operation"],
+                    budget,
+                    large=True,
+                    exclusive=phase == "build",
+                    previous=None if phase == "build" else budget,
+                )
+            except Full:
+                if phase == "build":
+                    # No writer has started and the reservation was refused.
+                    state["delivery"] = None
+                    save(self.store.pointer, state)
+                raise
 
     def candidates(self, tree, current):
         """A fresh bake can change digests even when all effective inputs are identical."""
@@ -243,9 +305,6 @@ class Delivery:
                 require_live(Helm(self.config, Path(".")), current)
                 if state["automation"]["completed"] == self.job["source"]:
                     return dict(status="unchanged", active=state["active"])
-            peaks = [self.config["capacity"][name] for name in ("build", "verify", "release")]
-            # Each phase includes files retained from prior phases, including rollback pulls.
-            self.peaks = {name: max(p.get(name, 0) for p in peaks) for name in set().union(*peaks)}
             self.stage("build")
             with TemporaryDirectory(dir=self.config["work"]) as work:
                 tree = Path(work) / "source"
@@ -261,9 +320,24 @@ class Delivery:
                     def check(argv, images, target):
                         return run_check(argv, images, target, context=self.job)
 
-                    proof = qualify(self.store, builds, self.target, self.config["checks"], check)
+                    proof = qualify(
+                        self.store,
+                        builds,
+                        self.target,
+                        self.config["checks"],
+                        check,
+                        source=self.job["source"],
+                        policy=self.job["policy"],
+                    )
                     self.job["qualification"] = proof
                     self.stage("release")
+
+                    def guard(state):
+                        self.guard(state)
+                        if settings(self.config, tree) != self.target:
+                            raise RuntimeError("installation target differs")
+                        verify_inputs(tree, self.config["bases"], self.store, builds)
+
                     promoted = release(
                         self.store,
                         self.registry,
@@ -272,7 +346,7 @@ class Delivery:
                         self.target,
                         self.references,
                         operator=self.operator,
-                        guard=self.guard,
+                        guard=guard,
                         operation=self.job["operation"],
                         source=self.job["source"],
                         policy=self.job["policy"],
@@ -293,13 +367,16 @@ class Delivery:
                 and current.get("restored_from")
             ):
                 status = "withdrawn"
-            if status == "withdrawn" or state["automation"]["paused"]:
-                state["automation"]["paused"] = True
-            else:
-                if status != "unchanged" and (
-                    not current or current.get("operation") != job["operation"]
-                ):
+            elif status == "released" and (
+                not current or current.get("operation") != job["operation"]
+            ):
+                # The operator may have lost the response while reopening after withdrawal.
+                if not state["automation"]["paused"] or job["baseline"] != state["active"]:
                     raise RuntimeError("unconfirmed release")
+                status = "withdrawn"
+            if status == "withdrawn":
+                state["automation"]["paused"] = True
+            elif not state["automation"]["paused"]:
                 state["automation"].update(
                     head=job["source"], completed=job["source"], active=state["active"]
                 )
@@ -309,6 +386,25 @@ class Delivery:
             state["delivery"] = None
             save(self.store.pointer, state)
             return dict(status=status, active=state["active"], operation=job["operation"])
+
+    def recheck(self, state, decision):
+        """No new image pulls or changes after an interruption without a fresh preflight."""
+        pending = state["pending"]
+        if decision == "retry-install" and (
+            pending["phase"] != "apply" or pending["baseline"] is not None
+        ):
+            raise RuntimeError("only an interrupted first install may be retried")
+        if pending["phase"] == "copy":
+            return
+        budget = peaks(self.config["capacity"])
+        self.ledger.reserve(self.job["operation"], budget, large=True, previous=budget)
+        current = self.current(state)
+        if current:
+            check_release(self.store, current, self.registry)
+        if pending["phase"] == "apply" and decision in ("retry-install", "resume"):
+            if pending["values"]["qualification"] != pending["qualification"]:
+                raise RuntimeError("pending qualification differs")
+            check_release(self.store, dict(pending, builds=self.job["builds"]), self.registry)
 
     def reconcile(self, operation, decision):
         with self.store.invocation() as owned:
@@ -327,18 +423,20 @@ class Delivery:
             self.job = job
             accepted(run_check(self.config["maintenance"]["idle"], {}, {}, context=job), "idle")
             with self.store.exclusive(reconcile=True) as state:
-                if job != state["delivery"]:
+                if job != state["delivery"] or job["policy"] != digest(
+                    json.loads(self.path.read_bytes())
+                ):
                     raise RuntimeError("delivery changed")
                 pending = state["pending"]
                 platform = Helm(self.config, Path("."))
                 status = "withdrawn" if decision in ("withdraw", "rollback") else "released"
                 if pending:
-                    if (
-                        pending.get("operation") != operation
-                        or pending.get("policy") != job["policy"]
-                        or pending.get("kind") != "application/1"
+                    if pending.get("kind") != "application/1" or any(
+                        pending[k] != job[k]
+                        for k in ("operation", "policy", "source", "baseline", "qualification")
                     ):
                         raise RuntimeError("different pending site operation")
+                    self.recheck(state, decision)
                     if decision == "retry-install":
                         self.guard(state)
                         with TemporaryDirectory(dir=self.config["work"]) as work:
@@ -346,6 +444,8 @@ class Delivery:
                             export(job["source"], tree)
                             if settings(self.config, tree) != pending["target"]:
                                 raise RuntimeError("installation target differs")
+                            verify_inputs(tree, self.config["bases"], self.store, job["builds"])
+                            self.guard(state)
                             Rollout(
                                 self.store, state, Helm(self.config, tree), self.operator
                             ).reconcile(decision)

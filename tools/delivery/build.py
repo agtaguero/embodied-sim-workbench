@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from workbench.storage.capacity import digest
+from workbench.storage.capacity import Full, digest, natural
 
 SHA = re.compile(r"sha256:[0-9a-f]{64}")
 BAKE = "deploy/images/roles.hcl"
@@ -29,24 +29,47 @@ def command(*args, **kwargs):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kwargs).stdout
 
 
+def git(*args):
+    # The mounted repository is the only source. Ignore ambient worktree, object
+    # database and replacement settings, and never fetch a missing object.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+    return command("git", *args, env=env)
+
+
 def export(revision, directory):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("expected a full Git commit")
-    if command("git", "rev-parse", revision + "^{commit}").decode().strip() != revision:
+    if git("rev-parse", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("commit mismatch")
-    files = command(
-        "git", "ls-tree", "-rz", revision, "--", "apps", "workers", "contracts", "src", "deploy"
+    files = git(
+        "ls-tree",
+        "--full-tree",
+        "-rz",
+        revision,
+        "--",
+        "apps",
+        "workers",
+        "contracts",
+        "src",
+        "deploy",
     )
+    directory.mkdir(mode=0o700)
     for record in files.split(b"\0"):
         if not record:
             continue
         meta, name = record.decode().split("\t", 1)
         mode, kind, oid = meta.split()
-        if kind != "blob" or mode not in ("100755", "100644"):
+        if (
+            kind != "blob"
+            or mode not in ("100755", "100644")
+            or Path(name).is_absolute()
+            or ".." in Path(name).parts
+        ):
             raise ValueError("unexpected source entry")
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(command("git", "cat-file", "blob", oid))
+        target.write_bytes(git("cat-file", "blob", oid))
         target.chmod(int(mode, 8) & 0o777)
 
 
@@ -118,9 +141,10 @@ def scope(changes, settings=()):
 class Registry:
     """Skopeo only. The trusted caller supplies separate registry credentials and trust."""
 
-    def __init__(self, config, *, readback=None):
+    def __init__(self, config, *, readback=None, capacity=None):
         self.config = config
         self.readback = readback
+        self.capacity = capacity
 
     def run(self, *args):
         return command(self.config["skopeo"], "--policy", self.config["policy"], *args)
@@ -143,17 +167,30 @@ class Registry:
         ):
             raise ValueError("registry manifest or configuration differs from build")
         if self.readback and side == "site":
-            # Request every layer, including the fallback. Inspecting just a manifest
-            # cannot detect missing blobs. Skopeo verifies each descriptor in transit.
+            # Skopeo reads one complete image at a time. Its compressed blobs alone
+            # must fit the release peak declared for the destination filesystem.
+            descriptors = [data["config"], *data["layers"]]
+            if not all(SHA.fullmatch(d["digest"]) and natural(d["size"]) for d in descriptors):
+                raise ValueError("unexpected descriptor")
+            if self.capacity is not None:
+                device = Path(self.readback).stat().st_dev
+                budget = sum(
+                    natural(size)
+                    for key, size in self.capacity["release"].items()
+                    if self.capacity["volumes"][key]["identity"][0] == device
+                )
+                if budget < sum(d["size"] for d in descriptors):
+                    raise Full("image exceeds release readback budget")
             with TemporaryDirectory(dir=self.readback) as out:
                 self.run("copy", *self.flags(side, "src-"), "docker://" + ref, "dir:" + out)
-                for d in [data["config"], *data["layers"]]:
-                    name = d["digest"]
-                    if not SHA.fullmatch(name):
-                        raise ValueError("unexpected descriptor")
-                    path = Path(out) / name[7:]
-                    if path.stat().st_size != d["size"]:
-                        raise ValueError("incomplete layer readback")
+                for d in descriptors:
+                    expected = d["digest"][7:]
+                    with (Path(out) / expected).open("rb") as stream:
+                        checksum = sha256()
+                        while chunk := stream.read(1024 * 1024):
+                            checksum.update(chunk)
+                        if stream.tell() != d["size"] or checksum.hexdigest() != expected:
+                            raise ValueError("incomplete or corrupt layer readback")
         return actual
 
     def upload(self, role, key, archive, config):
