@@ -249,3 +249,35 @@ def test_aged_background_run_takes_device_from_preview(site, native_site):
         assert background.key[1] == waiting["run_id"]
         site.call("POST", path + "/exchange", frame, who="worker", code=404)
         free(db, background, "role-error")
+
+
+def test_demonstrations_require_live_binding_permission_and_all_inputs(site, native_site, enabled):
+    from workbench.execution.runs import inputs
+
+    (plan,) = native_site.production
+    path = f"production/{plan.digest()}/blocked"
+
+    def blocked(who, reason, code=409):
+        row = site.call("GET", "production", who=who)[0]
+        assert reason in row["reason"] and not row["digest"] and not row["recipe"]
+        site.call("PUT", path, who=who, code=code)
+
+    blocked("reader", "查看权限", 403)
+    site.call("GET", "production", who="worker", code=403)
+    other = site.call("GET", "production", project=site.project + "2", who="other")
+    assert all(row["reason"] and not row["recipe"] for row in other)
+    with site.db.session() as db:
+        gates.maintenance(db, "draining")
+        blocked("editor", "维护")
+        gates.maintenance(db, "open")
+        gates.activate(db, enabled, native_site.digest())
+        blocked("editor", "未启用")
+        gates.activate(db, native_site, enabled.digest())
+        for ref, _ in inputs(plan.request):
+            args = (site.project, ref.version_id)
+            db.execute("UPDATE versions SET available=false WHERE project=%s AND id=%s", args)
+            blocked("editor", "材料")
+            db.execute("UPDATE versions SET available=true WHERE project=%s AND id=%s", args)
+    assert not site.call("GET", "runs")
+    assert site.call("GET", "production")[0]["digest"] == plan.digest()
+    assert site.call("PUT", path)["run_id"]
