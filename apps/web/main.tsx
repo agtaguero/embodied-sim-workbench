@@ -348,7 +348,7 @@ function App() {
           <EvaluationReport key={report.key} id={report.key} other={report.other} open={show} back={()=>visit('records')}/> :
           <Records open={openReport} create={()=>visit('bench')}/> :
        view==='protection' ? <Protection/> :
-       view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show} report={openReport}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
+       view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show} revision={trial.revision}/> : view==='list' ? <History open={show} report={openReport}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
        <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>
