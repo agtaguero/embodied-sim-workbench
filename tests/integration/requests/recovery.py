@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 
 from apps.api import create_app
+from apps.api.trial import make_registry
 from apps.orchestrator.trial import bind
 from contracts.api import External, Manifest, Run, Upload
 from contracts.artifacts import Member
@@ -181,12 +183,22 @@ class Pair:
         return target
 
     def registry(self):
-        entries = sources.catalog({"catalog": str(Path(self.target["output"]) / "catalog.json")})
-        return Registry(
-            self.other,
-            {k: Entry(root, asset) for k, (root, asset) in entries.items()},
-            store(self.target),
+        # Use the API/collector composition. Only credentials and the endpoint
+        # are provided by the new site, never the expected buckets or prefix.
+        settings = self.target["s3"]
+        credentials = json.loads(Path(settings["credentials"]).read_bytes())
+        with patch.dict(os.environ, OBJECT_ENDPOINT=settings["endpoint"]):
+            result = make_registry(
+                self.other,
+                dict(uploader=credentials, publisher=credentials),
+                directory=Path(self.target["output"]),
+            )
+        assert (result.objects.stage, result.objects.final, result.objects.prefix) == (
+            settings["stage"],
+            settings["final"],
+            settings["prefix"],
         )
+        return result
 
 
 def store(config):
@@ -757,6 +769,22 @@ def test_trajectory_delivery_scope(site, pair, library, enabled, monkeypatch):
     assert states(site)["other"] == "unprotected" and states(site)["chosen"] == "protected"
     point = pair.capture("full")
     recovery = pair.recover("full", point, monkeypatch)
+    path = Path(pair.target["output"]) / "catalog.json"
+    payload = path.read_bytes()
+    document = json.loads(payload)
+    assert document["objects"] == {
+        key: pair.target["s3"][key] for key in ("stage", "final", "prefix")
+    }
+    assert set(document) == {"format", "objects", "entries"}
+    assert "credentials" not in document["objects"]
+    assert sources.catalog({"catalog": str(path), "s3": pair.target["s3"]})
+    with pytest.raises(ValueError, match="object location"):
+        sources.catalog({"catalog": str(path), "s3": dict(pair.target["s3"], prefix="elsewhere")})
+    document["objects"]["prefix"] = "elsewhere"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="restored configuration"):
+        recovery.exercise()
+    path.write_bytes(payload)
     recovery.exercise()
     registry = pair.registry()
     with TestClient(create_app(registry, site.tokens.get, site=recovery.trial)) as api:

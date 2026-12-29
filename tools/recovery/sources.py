@@ -11,7 +11,7 @@ from contracts.api.trial import Trial
 from tools.recovery import dependencies
 from tools.recovery.media import directory, name, read
 from workbench.storage.capacity import digest
-from workbench.storage.content import Mismatch
+from workbench.storage.content import Mismatch, ObjectLocation, read_catalog
 from workbench.storage.objects import Objects, object_key
 
 
@@ -33,7 +33,7 @@ def objects(settings):
             retries={"max_attempts": 1},
         ),
     )
-    return Objects(None, client, settings["stage"], settings["final"], settings.get("prefix", ""))
+    return Objects(None, client, **ObjectLocation.from_site(settings).model_dump())
 
 
 def logical(group, number):
@@ -50,7 +50,10 @@ def catalog(config):
     if not config.get("catalog"):
         return {}
     entries = {}
-    for entry, item in json.loads(Path(config["catalog"]).read_bytes()).items():
+    rows, location = read_catalog(Path(config["catalog"]))
+    if location and "s3" in config and location != ObjectLocation.from_site(config["s3"]):
+        raise ValueError("catalog object location differs from site")
+    for entry, item in rows.items():
         key = (name(item["project"]), name(item.get("library", "trial")), name(entry))
         entries[key] = (Path(item["root"]), Upload.model_validate_json(json.dumps(item["asset"])))
     return entries
