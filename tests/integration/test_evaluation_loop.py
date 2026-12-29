@@ -1,16 +1,19 @@
 """Run both role loops against each other without simulator, driver, network or weights."""
 
 import json
+import shutil
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from types import SimpleNamespace
 from zipfile import ZipFile
 
+import av
 import numpy as np
 import pytest
+from e2e import evaluation_readback as offline
 
-from contracts.api import Manifest
+from contracts.api import Manifest, Run, Submission
 from contracts.api.evaluation import Choice
 from contracts.api.trial import Inputs
 from contracts.artifacts import Member
@@ -37,15 +40,57 @@ def assignment(task, staged_evaluation, provider, seed, count, keep):
     )
     p = install(SimpleNamespace(inputs=inputs), provider, seed)
     s = p.program.scenarios[0]
-    cfg = p.request(
-        Choice(group=s.group, task=s.task, seed=s.seed, count=count, retain=keep)
-    ).config
-    return Assignment(
+    request = p.request(Choice(group=s.group, task=s.task, seed=s.seed, count=count, retain=keep))
+    cfg = request.config
+    return request, Assignment(
         schema_version="execution/1",
         kind="task",
         config=cfg,
         binding=task.binding.model_copy(update={"config_sha256": cfg.digest()}),
     )
+
+
+def preview(path, layout, provider, count):
+    camera = layout.cameras[0]
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=30 if provider == "libero" else layout.fps)
+        stream.width, stream.height = camera.width, camera.height
+        stream.thread_count = 1
+        stream.pix_fmt = "yuv420p"
+        for i in range(count):
+            pixels = np.full((camera.height, camera.width, 3), i, dtype=np.uint8)
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")))
+        container.mux(stream.encode())
+
+
+def snapshot(root, task, request, history):
+    folder = root / "snapshot"
+    folder.mkdir()
+    parts = []
+    for batch in history:
+        manifest = Manifest.from_batch(batch)
+        for member in manifest.members:
+            target = folder / member.path
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(member.verify(root), target)
+        parts.append(
+            Submission(
+                batch=batch,
+                version=batch.results[0].source.version,
+                sha256=batch.digest(),
+                attachment_state="ready",
+            )
+        )
+    completed = Run(
+        run_id=task.binding.run_id,
+        config_sha256=task.binding.config_sha256,
+        request=request,
+        state="completed",
+        next_work_id=None,
+        results=tuple(parts),
+    )
+    (folder / "run.json").write_bytes(completed.canonical_bytes())
+    return folder
 
 
 @pytest.mark.parametrize(
@@ -55,17 +100,18 @@ def assignment(task, staged_evaluation, provider, seed, count, keep):
         ("libero", 7, 20, 9),
         ("robotwin", 0, 2, 0),
         ("robocasa", 7, 1, 0),
+        ("robocasa", 7, 1, None),
         ("robodojo", 1, 1, 0),
     ],
 )
 def test_stream_seal_readback_and_resume(
     staged_evaluation, task, provider, seed, count, keep, tmp_path, monkeypatch
 ):
-    task = assignment(task, staged_evaluation, provider, seed, count, keep)
+    request, task = assignment(task, staged_evaluation, provider, seed, count, keep)
     cfg = task.config
     wire = task.model_dump(mode="json")
     layout = cfg.layout
-    retained = [cfg.work[keep].work_id]
+    retained = [] if keep is None else [cfg.work[keep].work_id]
     history = []
     simulator_events = []
     monkeypatch.setattr(
@@ -96,7 +142,8 @@ def test_stream_seal_readback_and_resume(
         }
         chunk = request(dict(obs, prompt=prompt))
         assert np.all(chunk == 0.25)
-        (folder / (name + ".mp4")).write_bytes(b"fake-video")
+        frames = 2 if provider in ("libero", "robocasa") else 3
+        preview(folder / (name + ".mp4"), layout, provider, frames)
         initial = np.array([0.0, i])
         if retain:
             raw = folder / (name + ".raw")
@@ -124,7 +171,7 @@ def test_stream_seal_readback_and_resume(
             timing={"seconds": 0.75},
             instruction=prompt,
             observation_count=3,
-            frame_count=2 if provider in ("libero", "robocasa") else 3,
+            frame_count=frames,
         )
         if provider == "libero":
             row.update(
@@ -226,6 +273,9 @@ def test_stream_seal_readback_and_resume(
     assert len(history) == (1 if count == 20 else count)
     for i, result in enumerate(results):
         assert bool(result.trajectory) == (i == keep and provider != "robotwin")
+    check_download(tmp_path, task, request, history)
+    if keep is None:
+        return
     source = results[keep].source.member.verify(tmp_path)
     if provider == "robotwin":
         with ZipFile(source) as archive:
@@ -236,8 +286,57 @@ def test_stream_seal_readback_and_resume(
             assert data["ns"][-1] - data["ns"][0] == 2 * clock
 
 
+def check_download(tmp_path, task, request, history):
+    cfg = request.config
+    provider, keep = cfg.evaluation.benchmark, cfg.evaluation.retain
+    root = snapshot(tmp_path, task, request, history)
+    original = (
+        tmp_path / f"episode-{keep}.raw" if keep is not None and provider != "robotwin" else None
+    )
+    report = offline.verify(root, original=original, run_id=task.binding.run_id)
+    assert report["successes"] == len(cfg.work)
+    assert report["frames"] == sum(r.measurement.frame_count for b in history for r in b.results)
+    assert report["batches"] == len(history)
+    with pytest.raises(ValueError, match="run receipt"):
+        offline.verify(root, expected="1" * 64)
+    with pytest.raises(ValueError, match="decoded frame count"):
+        offline.movie(root / "episode-0.mp4", cfg, 99)
+    if keep is None:
+        assert report["trace"] is None
+        (root / "episode-0.mp4").write_bytes(b"changed")
+        with pytest.raises(ValueError, match="content mismatch"):
+            offline.verify(root)
+        return
+    trace = report["trace"]
+    assert trace["episode"] == keep and trace["observations"] == 3
+    record = json.loads((root / f"episode-{keep}.json").read_bytes())
+    if provider == "robotwin":
+        assert (trace["shortest_ns"], trace["longest_ns"]) == (4_000_000, 16_000_000)
+        saved = root / f"episode-{keep}.zip"
+        with pytest.raises(ValueError, match="physics ticks"):
+            offline.twin(saved, cfg, dict(record, physics_steps=4))
+        with ZipFile(saved, "a") as archive:
+            archive.writestr("unexpected", b"")
+        with pytest.raises(ValueError, match="archive members"):
+            offline.twin(saved, cfg, record)
+    else:
+        assert trace["readers"] == ["LeRobot", "OpenPI"] and trace["original_frames"]
+        assert trace["horizon"] == cfg.policy.horizon
+        if provider == "libero":
+            with pytest.raises(ValueError, match="decision"):
+                offline.initial(
+                    original / "initial.npz", cfg, dict(record, initial_sha256="0" * 64)
+                )
+        if provider == "robocasa":
+            assert not offline.verify(root)["trace"]["original_frames"]
+            shutil.copyfile(original / "frame-2.npz", original / "frame-0.npz")
+            with pytest.raises(ValueError, match="original camera pixels"):
+                offline.verify(root, original=original)
+
+
 def test_wire_rejects_wrong_cameras_bad_bytes_and_bad_action(task, staged_evaluation):
-    task = assignment(task, staged_evaluation, "libero", 7, 1, None).model_dump(mode="json")
+    _, task = assignment(task, staged_evaluation, "libero", 7, 1, None)
+    task = task.model_dump(mode="json")
     a, b = socket.socketpair()
     with a, b:
         a.settimeout(1)
