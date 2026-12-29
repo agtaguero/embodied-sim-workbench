@@ -32,3 +32,19 @@ target "requests" {
   target = "requests"
   tags = ["workbench-contracts:requests"]
 }
+
+variable "OPERATIONS_PACKAGES" { default = ".local/operations/packages" }
+variable "OPERATIONS_SOURCE" { default = ".local/operations/source" }
+
+target "operations" {
+  context = "deploy/images"
+  dockerfile = "Dockerfile.operations"
+  contexts = {
+    runtime = "target:requests"
+    pgbase = "docker-image://localhost/workbench-postgres:76500a7555b1"
+    packages = OPERATIONS_PACKAGES
+    source = OPERATIONS_SOURCE
+  }
+  platforms = ["linux/amd64"]
+  tags = ["localhost/workbench-operations:candidate"]
+}
