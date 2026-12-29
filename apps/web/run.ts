@@ -1,8 +1,10 @@
 import {names, type Provider, type Scenario} from './evaluation.ts'
 
 export interface Version {version_id: string; sha256: string}
+type AttachmentState = 'ready' | 'hidden' | 'deleting' | 'released'
 export interface Episode {
-  work_id: string; native_result: string; steps: number; trajectory: {trajectory_id: string} | null
+  work_id: string; native_result: string; steps: number
+  trajectory: {trajectory_id: string; sidecar:{path:string}} | null
   measurement?: {
     success:boolean; score:number; instruction:string; frame_count:number; observation_count:number
     requests:number; seconds:number; native_seed:number|null; next_seed:number|null; screened:number|null
@@ -17,7 +19,7 @@ export interface Run {
   }}
   config_sha256: string
   state: 'preparing' | 'running' | 'completed' | 'cancelling' | 'cancelled'
-  results: {version: Version; batch: {batch_index: number; results: Episode[]}}[]
+  results: {version: Version; attachment_state: AttachmentState; batch: {batch_index: number; results: Episode[]}}[]
 }
 export interface Trial {revision: string; scheduled: boolean; instruction: string; seed: number; weights: Version; work: string[]}
 
@@ -31,6 +33,28 @@ export function memberUrl(version: Version, paths: string[], path: string) {
   if (index < 0) throw Error('该版本缺少 ' + path)
   return '/api/versions/' + encodeURIComponent(version.version_id) +
     '/members/' + index + '?sha256=' + version.sha256
+}
+
+function attachmentNotice(state:AttachmentState) {
+  switch (state) {
+    case 'ready': return ''
+    case 'hidden': return '结果附件已隐藏，暂不提供回放和下载。'
+    case 'deleting': return '结果附件正在回收，暂不提供回放和下载。'
+    case 'released': return '结果附件已释放，仅保留本批记录。'
+    default: return '无法确认结果附件状态。'
+  }
+}
+
+export async function resultFiles(version:Version, state:AttachmentState, signal:AbortSignal) {
+  if (state!=='ready') return {notice:attachmentNotice(state), paths:[]}
+  const data=await read<{
+    version: Version; state: AttachmentState; available: boolean; manifest: {members:{path:string}[]}
+  }>('/api/versions/'+encodeURIComponent(version.version_id),{signal})
+  if (data.version.version_id!==version.version_id || data.version.sha256!==version.sha256) {
+    throw Error('文件清单与结果版本不符')
+  }
+  const notice=attachmentNotice(data.state) || (data.available?'':'结果附件不可用。')
+  return {notice, paths:notice?[]:data.manifest.members.map(m=>m.path)}
 }
 
 export function submission(keep: boolean, pending?: {key: string; keep: boolean}) {
@@ -99,6 +123,7 @@ export function control(frame: Frame, kind: 'start'|'step'|'finish', axis: numbe
 
 export function outcome(reason: string) {
   const reasons: Record<string,string> = {success:'成功', operator_stop:'手动结束', step_limit:'达到步数上限',
+    inspected:'已检查', exported:'已导出',
     time_limit:'达到录制时限', native_failure:'原生判定未成功', engine_limit:'达到引擎上限'}
   return reasons[reason] ?? '未成功'
 }

@@ -38,6 +38,21 @@ def references(db, project, version_id):
     )
 
 
+def active_input(db, project, version_id):
+    # Caller holds the version row lock. Run creation takes FOR SHARE before
+    # binding an input, so it cannot add a new reference across this check.
+    return (
+        db.execute(
+            """SELECT 1 FROM run_inputs i JOIN runs r
+           ON (r.project,r.id)=(i.project,i.run_id)
+           WHERE i.project=%s AND i.version_id=%s
+           AND r.state NOT IN ('completed','cancelled') LIMIT 1""",
+            (project, version_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def dependents(db, project, version_id):
     """Business dependencies survive logical hiding, independently of run history."""
     return db.execute(
@@ -346,6 +361,8 @@ class Registry:
             if guard:
                 guard(db, row)
             if protect is None:
+                if row["state"] == "ready" and active_input(db, project, version_id):
+                    raise Conflict("input still required by an unfinished run")
                 db.execute(
                     "UPDATE versions SET state='hidden' WHERE project=%s AND id=%s",
                     (project, version_id),

@@ -89,6 +89,8 @@ def test_concurrent_create_replay_cancel_and_history(site, request_body):
             "SELECT pending FROM preparations WHERE project=%s", (site.project,)
         ).fetchone()["pending"]
     another = site.call("PUT", "requests/another", request_body)
+    site.call("DELETE", "versions/material", code=409)
+    site.call("POST", f"runs/{another['run_id']}/cancel")
     info = site.call("DELETE", "versions/material")
     assert info["state"] == "hidden" and not info["protected"]
     assert sorted(info["referenced_by"]) == sorted([run["run_id"], another["run_id"]])
@@ -343,8 +345,10 @@ def test_shared_platform_input_retained_after_logical_delete(site, request_body)
     site.call("PUT", "versions/w/protection?enabled=false")
     body = request_body.model_dump(mode="json")
     body["config"]["policy"]["weights"] = ref
-    for key in ("a", "b"):
-        site.call("PUT", "requests/" + key, body)
+    runs = [site.call("PUT", "requests/" + key, body) for key in ("a", "b")]
+    for run in runs:
+        site.call("DELETE", "versions/w", code=409)
+        site.call("POST", f"runs/{run['run_id']}/cancel")
     assert len(site.call("DELETE", "versions/w")["referenced_by"]) == 2
     with site.db.session() as db:
         db.execute(

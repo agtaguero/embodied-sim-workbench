@@ -13,6 +13,7 @@ const blockers:Record<string,string> = {
   recovery:'站点正在保护或恢复数据', maintenance:'站点正在维护', grant:'暂存授权或宽限期尚未结束',
   queued:'已有待处理的回收申请', referenced:'仍被其他版本或运行引用', binding:'有现役绑定或绑定尚待核对',
   protected:'仍在保护范围内', unavailable:'内容不可用',
+  active_input:'未结束的任务仍需要此版本，暂不能隐藏',
 }
 function time(value:string) {
   return new Date(value).toLocaleString('zh-CN',{hour12:false})
@@ -156,7 +157,7 @@ function Model({data,open}:{data:Detail;open:(id:string)=>void}) {
   const history=data.runs??[]
   return <div className="asset-model">
     <h3>任务匹配与验证</h3>
-    <p>{cases.length?'π0.5 · '+[...new Set(cases.map(item=>item.name))].join('、')+' · 匹配 '+cases.length+' 条任务条件':'当前协议没有与此权重清单匹配的任务。'}</p>
+    <p>{cases.length?'π0.5 · '+[...new Set(cases.map(item=>item.name))].join('、')+' · 匹配 '+cases.length+' 条参考任务条件':'该清单未匹配协议中的参考权重。其他已安装权重的可用任务请查看基准评测页。'}</p>
     {cases.length>0 && <details>
       <summary>按清单摘要匹配的候选任务</summary>
       <p className="note">匹配仅说明协议选用了相同内容，执行资格还需独立验收。</p>
@@ -208,7 +209,7 @@ function Info({data,access,open,refresh}:InfoProps) {
     <div className="asset-check">
       <strong>{!active?'版本已停用':!v.available?'内容不可用':checked?.valid?'全部成员已复核':'已通过登记校验'}</strong>
       {checked && <small>上次复核{checked.valid?'通过':'失败'} · {time(checked.checked_at)} · {checked.checked_by}</small>}
-      {v.state==='ready' && access!=='reader' && <button className="link" disabled={busy} onClick={()=>change('check')}>重新核对内容</button>}
+      {active && access!=='reader' && <button className="link" disabled={busy} onClick={()=>change('check')}>重新核对内容</button>}
     </div>
     <dl>
       <dt>版本摘要</dt><dd><code>{ref.sha256}</code><button className="link" onClick={copyRef}>{copied?'已复制引用':'复制引用'}</button></dd>
