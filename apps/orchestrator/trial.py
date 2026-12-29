@@ -203,9 +203,9 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                 return "missing-input"
             if any(c != 0 and c != 42 for c in codes):
                 return "role-error"
+            if 42 in codes:
+                return "insufficient"
             if status["phase"] in ("Succeeded", "Failed"):
-                if codes.count(42) == 2:
-                    return "insufficient"
                 if status["phase"] != "Succeeded" or (
                     not preparation
                     and not db.execute(
@@ -213,7 +213,7 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                     ).fetchone()
                 ):
                     if scheduled_run and status["phase"] == "Succeeded" and not preparation:
-                        for record in details.get("policy", ()):
+                        for record in [*details.get("policy", ()), *details.get("benchmark", ())]:
                             if record["event"] == "yield" and record.get("reason") in (
                                 "paused",
                                 "window",
@@ -230,7 +230,9 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                 if clock.cpu
                 else all(
                     any(e["event"] == "ready" for e in details.get(role, ()))
-                    for role in ("benchmark", "policy")
+                    for role in (
+                        c["name"] for c in job.body["spec"]["template"]["spec"]["containers"]
+                    )
                 )
             )
             stage = clock.observe(now, scheduled, allocated, ready)

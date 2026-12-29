@@ -26,3 +26,23 @@ test('pending work and maintenance do not hide explicit pause or cancellation', 
   assert.equal(phase('preparing', {...info,uploads:['pending']}), '有待核对的上传')
   assert.equal(phase('cancelled', {...info,paused:true}), '已取消')
 })
+
+import {control, taskName} from './run.ts'
+
+test('one input is tied to the current attempt and next sequence', () => {
+  const cursor = {attempt:'latest', sequence:10}
+  const cmd = control(cursor, 'step', -2, 1)
+  assert.equal(cmd.attempt, 'latest')
+  assert.equal(cmd.sequence, 11)
+  assert.deepEqual(cmd.action, [0,-0.35,0,0,0,0,1])
+  assert.ok(cmd.expires_ms > Date.now())
+  assert.deepEqual(control(cursor, 'finish', -2, 1).action, [])
+  assert.deepEqual(control(cursor, 'step', 0, -1).action, [0,0,0,0,0,0,-1])
+})
+
+test('distinguish native demonstrations from inspection and scoring', () => {
+  assert.equal(taskName(false,'script'),'文件检查')
+  assert.equal(taskName(true,'script'),'原生生成')
+  assert.equal(taskName(true,'operator'),'在线示范')
+  assert.equal(taskName(true,'policy'),'LIBERO 评测')
+})

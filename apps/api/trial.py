@@ -126,7 +126,8 @@ def application():
     @app.get("/preparation")
     def prepare(credentials: Credential, include_inputs: bool = False):
         pod = cluster.review(kube, credentials.credentials, config.namespace, "prepare")
-        inputs = job(pod, True)["site"].inputs
+        row = job(pod, True)
+        inputs = row["site"].bundle(CreateRun.model_validate_json(row["request"]))
         # Already dispatched workers require the original two-field response.
         result = {"key": inputs.digest(), "pod": pod.uid}
         if include_inputs:
@@ -139,6 +140,8 @@ def application():
         row = job(pod, False)
         request = CreateRun.model_validate_json(row["request"])
         pinned = row["site"]
+        inputs = pinned.bundle(request)
+        native = pinned.native(request)
         if not request.requirements.gpus and request != inspection(pinned, request.sources[0]):
             raise Denied
         task = Assignment(
@@ -156,8 +159,9 @@ def application():
         return {
             "task": task,
             "retain": pinned.retained(request) if request.requirements.gpus else (),
-            "bundle": pinned.inputs.digest(),
-            "sizes": {f.path: f.size for f in pinned.inputs.files.members},
+            **({"recipe": native.recipe} if native else {}),
+            "bundle": inputs.digest(),
+            "sizes": {f.path: f.size for f in inputs.files.members},
         }
 
     @app.get("/boundary")

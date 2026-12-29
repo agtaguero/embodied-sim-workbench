@@ -1,13 +1,8 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {Production, Recorder} from './production.tsx'
+import {outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import './style.css'
-
-async function read<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, options)
-  if (!response.ok) throw Error('请求未完成（' + response.status + '）')
-  return response.json()
-}
 
 function Results({result}: {result: Run['results'][number]}) {
   const [paths, setPaths] = useState<string[]>([])
@@ -32,9 +27,10 @@ function Results({result}: {result: Run['results'][number]}) {
       const movie = url(name + '.mp4')
       return <article key={name}>
         {movie && <video controls preload="metadata" src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'} />}
-        <div><b>回合 {batch.batch_index+i+1} · {episode.native_result === 'success' ? '成功' : '未成功'}</b>
+        <div><b>回合 {batch.batch_index+i+1} · {outcome(episode.native_result)}</b>
           <p>{episode.steps} 步 · {episode.trajectory ? '已留存轨迹' : '计分与录像'}</p>
           <a href={url(name + '.json')} download={name + '.json'}>计分文件</a>
+          {url(name+'.hdf5') && <a href={url(name+'.hdf5')} download={name+'.hdf5'}>原生 HDF5</a>}
           {episode.trajectory && <a href={url('sidecars/' + name + '.json')} download>轨迹索引</a>}
         </div>
       </article>
@@ -116,7 +112,7 @@ function History({open}: {open: (id: string) => void}) {
     {error ? <p role="alert">暂时无法读取列表，正在重试。</p> :
       !rows.length && <p className="note">还没有任务。提交后可在这里查看进度。</p>}
     {rows.slice(0,10).map(r => <button key={r.seq} className="row" onClick={() => open(r.run_id)}>
-      <b>{r.gpu ? 'LIBERO 评测' : '文件检查'}</b>
+      <b>{taskName(r.gpu, r.action_source)}</b>
       <code>{r.run_id.slice(0,8)}</code>
       <span>{['completed','cancelled','cancelling'].includes(r.state) ? status[r.state] :
         r.failure ? '中断' : r.paused ? '暂停' : status[r.state]} ›</span>
@@ -140,9 +136,12 @@ function DetailPanel({run, info}: {run: Run; info: Detail}) {
   }
   const completed = run.results.reduce((n,r) => n + r.batch.results.length, 0)
   return <section className="detail">
-    <h2>{info.gpu ? 'LIBERO 评测' : '文件检查'} <small role="status">{phase(run.state, info)}</small></h2>
+    <h2>{taskName(info.gpu, run.request.config.action_source)} <small role="status">{phase(run.state, info)}</small></h2>
     <p>已提交 {completed} / {run.request.config.work.length} 个工作项</p>
     <code className="run">{run.run_id}</code>
+    {info.gpu && run.request.config.action_source !== 'policy' && <p>{run.request.config.work[0].instruction}</p>}
+    {run.state==='running' && run.request.config.action_source==='operator' && !info.failure && active &&
+      <Recorder key={run.run_id} runId={run.run_id} yielding={!!(info.yielding || info.paused || info.window || info.mode!=='open')}/>}
     {run.request.sources.map(v => <p key={v.version_id}>输入版本 <code>{v.version_id}</code></p>)}
     {info.failure && <p role="alert">{info.failure} · {info.uploads.length ?
       '请先核对暂存和提交记录。' : '检查下方日志和运行环境，恢复后可从已提交位置重试。'}</p>}
@@ -175,7 +174,7 @@ function Report({url}: {url: string}) {
 
 function App() {
   const [info, setInfo] = useState<Detail>()
-  const [view, setView] = useState<'gpu'|'cpu'|'list'>('gpu')
+  const [view, setView] = useState<'gpu'|'produce'|'cpu'|'list'>('gpu')
   const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
   const [keep, setKeep] = useState(false)
@@ -238,12 +237,12 @@ function App() {
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
       <span className="site">开发环境</span></div></header>
     <main>
-      {trial?.scheduled && <nav>{(['gpu','cpu','list'] as const).map((v,i) =>
+      {trial?.scheduled && <nav>{(['gpu','produce','cpu','list'] as const).map((v,i) =>
         <button key={v} aria-pressed={!id && view===v} onClick={() => {show(''); setView(v)}}>
-          {['新建评测','文件检查','任务列表'][i]}</button>)}</nav>}
+          {['新建评测','数据生产','文件检查','任务列表'][i]}</button>)}</nav>}
       {error && <p role="alert">{error}</p>}
       {id && trial?.scheduled ? info && run ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
-       view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
+       view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
        <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>

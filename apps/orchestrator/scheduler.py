@@ -108,18 +108,25 @@ class Scheduler:
                 i for i, w in enumerate(request.config.work) if w.work_id == cursor["next_work_id"]
             )
             attempt = uuid4().hex
+            production = site.native(request)
             body = specification(
-                site, key[1], attempt, preparation, data=not row["gpu"], start=start
+                site,
+                key[1],
+                attempt,
+                preparation,
+                data=not row["gpu"],
+                start=start,
+                production=production,
             )
             job = cluster.Job(self.kube, body)
             info = {
-                "input": site.inputs.digest(),
+                "input": site.bundle(request).digest(),
                 "queue_seconds": row["waited"].total_seconds() if row["waited"] else None,
                 "cursor": start,
             }
             if self.budget:
                 try:
-                    self.budget.reserve(attempt, lane, site)
+                    self.budget.reserve(attempt, lane, production or site)
                 except Full:
                     return
             db.execute(

@@ -8,10 +8,14 @@ ROLES = {"benchmark": "workers.benchmarks.libero", "policy": "workers.policies.p
 PYTHON = "/opt/python/bin/python3"
 
 
-def specification(trial: Trial, run_id, attempt, preparation, *, data=False, start=None):
+def specification(
+    trial: Trial, run_id, attempt, preparation, *, data=False, start=None, production=None
+):
     if data and preparation:
         raise ValueError("CPU execution is not input preparation")
-    inputs = trial.inputs
+    if production and (data or production not in trial.production or start not in (None, 0)):
+        raise ValueError("unexpected native recipe or cursor")
+    inputs = production.inputs if production else trial.inputs
     name = ("prepare-" if preparation else "trial-") + attempt
     labels = {"workbench-attempt": attempt}
     volumes = [
@@ -72,7 +76,7 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
         }
         limits = {"cpu": str(cpu), "memory": f"{ram}Gi"}
         resources = {"requests": limits, "limits": limits}
-        if not preparation and not data:
+        if not preparation and not data and role != "data":
             resources["claims"] = [{"name": "gpu"}]
         pod["containers"].append(
             dict(
@@ -104,7 +108,7 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
                     "import glob,sys; sys.exit(bool(glob.glob('/dev/nvidia[0-9]*')))",
                 ],
             )
-            for role in ROLES
+            for role in (("benchmark",) if production else ROLES)
         ]
         container(
             "data",
@@ -134,15 +138,32 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
         key = "ready/" + inputs.digest()
         volume("verified", key)
         base.append(dict(mount("verified", "/bundle-key"), subPath="ready"))
-        volume("benchmark", key + "/libero")
-        volume("policy", key + "/input")
+        provider = production.recipe.benchmark if production else "libero"
+        volume("benchmark", key + "/" + provider)
+        if not production:
+            volume("policy", key + "/input")
         common = {
             "MINIMUM_MIB": str(trial.minimum_mib),
-            "BUNDLE_KEY": trial.inputs.digest(),
+            "BUNDLE_KEY": inputs.digest(),
             "TOKENIZERS_PARALLELISM": "false",
         }
-        for role, module in ROLES.items():
+        modules = (
+            {"benchmark": "workers.benchmarks.produce", "data": "workers.data.production"}
+            if production
+            else ROLES
+        )
+        for role, module in modules.items():
             path = "/code:/app:/app/packages/openpi-client/src:"
+            if role == "data":
+                container(
+                    role,
+                    ["python", "-u", "-m", module],
+                    {"PYTHONPATH": "/code:/opt/lerobot", "ROLE": role, **common},
+                    [],
+                    2,
+                    8,
+                )
+                continue
             if role == "policy":
                 env = dict(
                     PYTHONPATH=path + "/app/src",
@@ -153,9 +174,9 @@ def specification(trial: Trial, run_id, attempt, preparation, *, data=False, sta
                 target = "/inputs"
                 cpu, ram = 5, 32
             else:
-                target = "/app/third_party/libero"
+                target = "/app/third_party/libero" if provider == "libero" else "/materials"
                 env = dict(PYTHONPATH=path + target)
-                cpu, ram = 2, 8
+                cpu, ram = (4, 16) if production else (2, 8)
             container(
                 role,
                 [PYTHON, "-u", "-m", module],

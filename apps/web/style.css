@@ -72,3 +72,16 @@ input[type=file] {font:inherit; width:100%; height:auto}
 .mode[aria-pressed=false] {background:#edf4f3; color:#325654}
 textarea {resize:vertical; border:1px solid #c7d7d5; border-radius:6px; padding:12px; font:inherit; font-weight:400; width:100%}
 textarea:focus {outline:2px solid #00786b}
+.recipes, .recorder {display:grid; gap:20px; grid-template-columns:1fr 1fr; margin-top:26px}
+.recipes {align-items:start}
+.recipes dl {margin:16px 0}
+.recipes dd, .task-title {overflow-wrap:anywhere}
+.recorder {grid-template-columns:minmax(240px,360px) 1fr; align-items:center; margin-bottom:22px}
+.recorder figure {max-width:100%; margin:auto}
+.recorder img {width:100%; display:block; aspect-ratio:1; border-radius:10px}
+.recorder figcaption {text-align:center; font-variant-numeric:tabular-nums}
+.axes {display:grid; grid-template-columns:repeat(6,1fr); gap:6px; margin-top:18px}
+.axes button {background:#e5f3ef; color:#21584f; padding:9px 0; margin:0; justify-content:center; touch-action:none; user-select:none}
+.axes button:active:not(:disabled) {background:#006d63; color:white}
+@media(max-width:860px){.recipes, .recorder {grid-template-columns:1fr}.recorder figure {width:300px}}
+@media(max-width:560px){.axes {grid-template-columns:repeat(4,1fr)}nav button{padding:8px 6px;font-size:14px}}

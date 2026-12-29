@@ -7,6 +7,10 @@ def activate(db, site, previous=None):
     """Operator CAS after verification. A failed install cannot silently replace a baseline."""
     if not site.recipe:
         raise ValueError("scheduled template required")
+    from workbench.benchmarks.production import validate
+
+    for item in site.production:
+        validate(item)
     project = site.inputs.project
     template = site.digest()
     with db.transaction():

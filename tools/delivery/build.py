@@ -94,7 +94,9 @@ def scope(changes, settings=()):
                 "web": {"browser"},
                 "control": {"api", "migration", "scheduler", "cpu", "gpu"},
                 "worker-data": {"cpu", "prepare", "readback"},
-                "worker-sim-libero": {"gpu", "simulation"},
+                "worker-sim-libero": {"gpu", "simulation", "browser", "readback"},
+                "worker-sim-robotwin": {"gpu", "simulation", "readback"},
+                "worker-sim-robocasa": {"gpu", "simulation", "readback"},
                 "worker-policy-pi05": {"gpu", "policy", "readback"},
             }[role]
         )

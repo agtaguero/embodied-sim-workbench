@@ -5,11 +5,10 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from apps.api import create_app
 from apps.orchestrator.scheduler import Scheduler
 from apps.orchestrator.trial import bind, release
 from contracts.api import Manifest, Upload
-from contracts.api.trial import Inputs, Trial
+from contracts.api.trial import Trial
 from contracts.artifacts import Member
 from contracts.execution import Assignment, Binding
 from workbench.access import Conflict, Pod
@@ -18,47 +17,6 @@ from workers.data import prepare as preparation
 from workers.data.inspect_file import inspect
 
 from .test_runs import prepare
-
-
-@pytest.fixture
-def enabled(site, request_body):
-    ref = request_body.config.task
-    data = Member(path="data", size=1, sha256=sha256(b"a").hexdigest())
-    roles = {
-        p.role: "local/image@sha256:" + p.image_sha256 for p in request_body.config.participants
-    }
-    inputs = Inputs(
-        project=site.project,
-        node="node",
-        namespace="lab",
-        account="worker",
-        code=ref.sha256,
-        images={**roles, "data": "local/data@sha256:" + ref.sha256},
-        files=Manifest(members=(data,)),
-    )
-    default = request_body.model_copy(
-        update={"requirements": request_body.requirements.model_copy(update={"gpus": 1})}
-    )
-    selected = default.model_copy(
-        update={"config": default.config.model_copy(update={"protocol": default.sources[0]})}
-    )
-    trial = Trial(
-        inputs=inputs,
-        default=default,
-        selected=selected,
-        root="/lab",
-        minimum_mib=14000,
-        control_url="https://test",
-        recipe=ref,
-    )
-    with site.db.session() as db:
-        gates.activate(db, trial)
-    with TestClient(create_app(site.registry, site.tokens.get, site=trial)) as api:
-        site.api = api
-        yield trial
-    with site.db.session() as db:
-        db.execute("UPDATE admission SET mode='open',window_id=NULL,window_until=NULL")
-        db.execute("UPDATE dispatch SET paused=true WHERE project=%s", (site.project,))
 
 
 def registered(site, db, lane):

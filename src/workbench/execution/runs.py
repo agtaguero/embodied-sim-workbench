@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from contracts import Version
 from contracts.api import CreateRun, Manifest, Run, Submission
+from contracts.api.trial import Trial
 from contracts.artifacts import Batch
 from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
@@ -117,6 +118,21 @@ def cancel(db, project, actor, run_id):
     return snapshot(db, project, run_id)
 
 
+def native_recipe(db, binding, request):
+    if not request.requirements.gpus or request.config.action_source not in ("script", "operator"):
+        return None
+    row = db.execute(
+        "SELECT site FROM dispatch WHERE project=%s AND run_id=%s",
+        (binding.project_id, binding.run_id),
+    ).fetchone()
+    if not row:
+        return None
+    native = Trial.model_validate_json(row["site"]).native(request)
+    if not native:
+        raise Conflict("unbound production result")
+    return native.recipe
+
+
 def check_submission(db, project, actor, batch: Batch, upload_id):
     run = instance(db, project, actor, batch.binding)
     if run["state"] != "running":
@@ -132,6 +148,27 @@ def check_submission(db, project, actor, batch: Batch, upload_id):
         raise Conflict(str(exc)) from exc
     if not new:
         raise Conflict("batch already bound to another upload")
+    if recipe := native_recipe(db, batch.binding, request):
+        row = batch.results[0]
+        paths = {m.path for m in batch.attachments if m.size}
+        required = {"demo-0." + ext for ext in ("json", "npz", "mp4", "hdf5")}
+        allowed = {"success"}
+        if recipe.benchmark == "libero":
+            allowed.update(("operator_stop", "step_limit", "time_limit"))
+        else:
+            required.add("generator.log")
+            allowed.add("native_failure")
+        if (
+            len(batch.results) != 1
+            or not row.trajectory
+            or row.source.member.path != "demo-0.hdf5"
+            or not required.issubset(paths)
+            or row.native_result not in allowed
+            or row.steps > recipe.limit
+            or (row.termination == "terminated") != (row.native_result == "success")
+            or (row.native_result == "step_limit" and row.steps != recipe.limit)
+        ):
+            raise Conflict("incomplete native demonstration")
     generated = Manifest.from_batch(batch).version(upload_id)
     offset = sum(len(entry.batch.results) for entry in history)
     for index, result in enumerate(batch.results, offset):
@@ -162,7 +199,8 @@ def check_sidecar(db, batch, result, payload):
         "SELECT request FROM runs WHERE project=%s AND id=%s",
         (batch.binding.project_id, batch.binding.run_id),
     ).fetchone()
-    layout = CreateRun.model_validate_json(row["request"]).config.layout
+    request = CreateRun.model_validate_json(row["request"])
+    layout = request.config.layout
     try:
         sidecar = Sidecar.model_validate_json(payload)
         sidecar.check_binding(result.trajectory, batch.binding.config_sha256, layout, result.steps)
@@ -170,6 +208,14 @@ def check_sidecar(db, batch, result, payload):
         raise Conflict("invalid trajectory sidecar") from exc
     if result.source.stop_step - result.source.first_step != result.steps:
         raise Conflict("native interval differs from trajectory")
+    recipe = native_recipe(db, batch.binding, request)
+    if recipe and (
+        sidecar.parent_id != recipe.parent
+        or sidecar.split != recipe.split
+        or sidecar.processing_version != recipe.benchmark + "-native-v1"
+        or (recipe.benchmark == "libero") != bool(sidecar.terminal)
+    ):
+        raise Conflict("unexpected production lineage")
     attachments = set(batch.attachments)
     for obs in [sidecar.terminal, *(f.post for f in sidecar.frames)]:
         if obs and (

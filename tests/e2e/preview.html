@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LIBERO 交互计时</title>
+<canvas width="1280" height="720"></canvas>
+<script type="module">
+const canvas = document.querySelector('canvas').getContext('2d')
+const now = () => performance.now()
+const send = (path, data) => fetch('/' + path, {
+  method: 'POST', body:String(data), headers:{'X-Probe':'1'}, signal:AbortSignal.timeout(10000)
+})
+const report = data => send('report', JSON.stringify(data))
+async function measure(route) {
+  const latency = [], ack = []
+  const start = now()
+  let next = start, first, firstAck, bytes = 0, sent = 0
+  for (let i=0; i<6000; i++) {
+    if (next > now()) await new Promise(r => setTimeout(r, next-now()))
+    const input = now()
+    next = Math.max(next+50,input+49)
+    sent++
+    const res = await send(route, i)
+    if (!res.ok || res.headers.get('X-Step') !== String(i)) throw Error('unexpected confirmation')
+    const blob = await res.blob()
+    bytes+=blob.size
+    ack.push(now()-input)
+    firstAck ??= now()-start
+    const frame = await createImageBitmap(blob)
+    if (frame.width!==1280 || frame.height!==720) throw Error('invalid dimensions')
+    await new Promise(r=>requestAnimationFrame(r))
+    canvas.drawImage(frame,0,0)
+    frame.close()
+    latency.push(now()-input)
+    first ??= now()-start
+  }
+  const elapsed=now()-start
+  const stats=xs=>{
+    xs.sort((a,b)=>a-b)
+    return [.5,.95,1].map(p=>xs[Math.ceil(p*xs.length)-1])
+  }
+  await report({route, elapsed, first, firstAck, bytes, fps:1000*latency.length/elapsed,
+    sent, displayed:latency.length, confirmed:ack.length, dropped:sent-latency.length, latency:stats(latency), ack:stats(ack)})
+}
+try {
+  await measure('direct')
+  await measure('relay')
+} catch(e) {
+  await report({error:String(e)})
+}
+</script>

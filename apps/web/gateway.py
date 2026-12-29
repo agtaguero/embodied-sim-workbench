@@ -10,6 +10,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from contracts import Contract, Id, Sha256, Version
@@ -39,7 +40,7 @@ def gateway(client, origin, preview, dist, peer):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
         )
         return response
 
@@ -77,6 +78,35 @@ def gateway(client, origin, preview, dist, peer):
             "requests/" + key,
             params={"interactive": choice.interactive},
             json=template["selected" if choice.keep else "default"],
+        )
+
+    @app.get("/api/production")
+    def production():
+        return proxy("GET", "production")
+
+    @app.put("/api/production/{digest}/{key}")
+    def create_native(digest: Sha256, key: Id):
+        return proxy("PUT", f"production/{digest}/{key}")
+
+    @app.get("/api/runs/{run_id}/preview")
+    def frame(run_id: Id):
+        return proxy("GET", f"runs/{run_id}/preview")
+
+    @app.post("/api/runs/{run_id}/control")
+    async def send(run_id: Id, request: Request):
+        if request.headers.get("content-type") != "application/json":
+            raise HTTPException(415)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 2048:
+                raise HTTPException(413)
+            body.extend(chunk)
+        return await run_in_threadpool(
+            proxy,
+            "POST",
+            f"runs/{run_id}/control",
+            content=bytes(body),
+            headers={"Content-Type": "application/json"},
         )
 
     @app.get("/api/runs")
