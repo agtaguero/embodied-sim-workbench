@@ -100,6 +100,17 @@ API 与编排器独立运行，按需装配同一组模块。控制面共用项�
 - 官方评测固定协议来源与版本、任务集与划分、初始化方式、试验次数、步数上限、重试和聚合规则。保留原始结果、逐回合判定及执行异常，按[轨迹契约](../contracts/trajectory/README.md#存储与读取)留存回合数据。禁止自行筛掉失败样本或以模型作者的示例参数替代基准规则。缺测或协议偏离须单列，不能标为完整官方协议结果。
 - 数据生产按基准公布的入口和参数运行。保留原始示范、生成记录、失败原因与原生判定。按[轨迹契约](../contracts/trajectory/README.md)登记来源。同一父示范的派生样本不得跨训练和评测集。数据质检、筛选与人工标签不改变原生判定。
 
+[原生生产](../src/workbench/benchmarks/production.py)沿用队列、实例租约和批次事务。输入按入队时固定的站点配置准备。基准容器独占一份 GPU 申请。CPU 容器只读已封存的回合，复核尝试、配方和判定，再[转换并核对](../workers/data/production.py)原始文件和[轨迹](../contracts/trajectory/README.md)。两者共享本次 Pod 的暂存目录。封存标记最后原子改名，预览让出只写退出标记。转换或上传失败按原尝试核对，不能以新尝试接着录制半条示范。
+
+| 入口 | 执行与来源核对 |
+| --- | --- |
+| [LIBERO 采集](https://github.com/Lifelong-Robot-Learning/LIBERO/blob/f78abd68ee283de9f9be3c8f7e2a9ad60246e95c/scripts/collect_demonstration.py) | [采集器](../workers/benchmarks/capture.py)用浏览器代替本地输入设备。预热后重置到 Spatial 任务 0 的初态 0。按 20 Hz 仿真步保存双路 256 方图、前状态、指令和终止观测。使用原生成功谓词，首次满足后再连续保持 10 步。经 DataCollectionWrapper 和上游汇总函数写 HDF5，重开核对每步前状态与动作。手动结束和超限分别标记 |
+| [RoboTwin 专家](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/scripts/collect_data.py) | 沿用 demo_clean、ALOHA AgileX、从零搜种子、规划与回放检查。仅改为一条和独立输出目录。保留选中种子、场景、指令与生成日志。按[原生文件布局](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/envs/utils/pkl2hdf5.py)校验，解码头部、左腕、右腕 JPEG。左右臂各 6 关节加夹爪。动作是下一采样点的目标值，检查与下一行状态衔接。频率取文件声明 |
+| [RoboCasa365 扩增](https://robocasa.ai/docs/build/html/use_cases/mimicgen.html) | [离线执行器](../workers/benchmarks/generate.py)仅映射 PickPlaceCounterToSink 到 PnPCounterToSink。对单条训练源运行原生预处理和[单进程生成](https://github.com/robocasa-benchmark/mimicgen/blob/b89c3b5e02927ceb8599401cc01551a8da21fbf8/mimicgen/scripts/generate_dataset_multicore.py)，尝试一次，保留失败。核对时间目录、统计、源子任务索引、左右主相机与腕相机、16 维状态及 12 维动作 |
+| RoboDojo | 当前评测版本没有已接入的原生生产入口，目录显示不可用 |
+
+离线生成按原生帧索引和声明频率换算相对时间，不推算物理耗时。没有独立末帧时记录缺失原因。原生文件和执行日志保留实际来源，预览视频不能回填训练观测。
+
 ## 版本与业务资格
 
 ### 业务版本与对象发布
@@ -243,6 +254,8 @@ API 与编排器独立运行，按需装配同一组模块。控制面共用项�
 - 预览连续 5 分钟无有效操作时关闭并释放设备。站点可调整该时限。心跳、自动刷新和推流不计入用户操作。遇维护或应让出时，在当前控制步结束后释放。
 - 录制前固定并展示单条时限。后台等待超限、预览空闲、验收和维护请求均不得截断当前示范。示范结束或达到时限时记录终止原因并提交。有交接或维护请求时先释放设备，禁止直接开始下一条。
 - 命令带顺序号和有效期，按序确认，拒绝重复或过期动作。预览帧关联最后执行序号，积压时只保留最新画面。失联立即停止施加新动作，重连核对实例与最后确认序号，不重放旧输入。超过断线宽限、用户取消或执行故障时按[任务生命周期](#任务生命周期)回收。未完整提交的录制不能标为有效示范。
+
+采用同源 HTTP 请求与确认帧一一对应的[交互接口](../contracts/README.md#原生生产请求)。单站点仅运行一个 API 进程，[会话](../src/workbench/execution/interaction.py)按项目、运行和尝试区分。仅保留当前画面及一条在途命令。等待画面时不占数据库连接。创建人仍须具有写权限，令牌和实例租约每次核对。浏览器按 50 毫秒周期尝试步进，收到确认才发送下一步，慢客户端降低实际步频。失焦停止发令，重新核对后由操作者继续。断线宽限 5 秒。控制进程丢失录制游标、实例失效或超时则中止本次尝试。单条录制限时 120 秒，在步边界核对时间、配方步数与原生判定。交接期间禁止新开录制。
 
 ## 业务验收
 

@@ -22,6 +22,14 @@
 5. 启用[后台调度](../docs/delivery.md#单节点后台调度)后，创建请求可附带 `interactive=true`。同键重放不得修改优先级。对已上传的单文件材料，可用 `PUT inspections/{key}` 传入 `Version`，由 CPU 统计 1 字节至 1 MiB 的字节分布。用 `GET runs?limit=20` 倒序查询，每页 1 至 100 项，续页传入 `before=<末项 seq>`。`GET runs/{id}/status` 返回暂停意图、维护状态、未决上传和最近 20 次准备或执行记录。`POST runs/{id}/actions/{action}` 支持 `pause`、`resume` 和 `retry`。恢复或重试前须核清在途尝试和未决上传。
 6. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。所有者用 `PUT versions/{id}/collection?discard=false` 登记后台回收，仅在明确放弃未登记上传时设为 `true`。202 表示已入队，后台再次核对权限和引用，受阻原因保存在 `collection.reason`。
 
+### 原生生产请求
+
+启用后台调度后，项目成员用 `GET production` 查询[站点操作](api/production.py)。不可用项返回原因。可用项返回单条示范参数及[整项绑定](api/trial.py)摘要，包含材料、角色镜像和运行请求。用 `PUT production/{digest}/{key}` 提交，沿用项目请求的幂等规则。换配置后先刷新目录。调用方不能传入路径、脚本或镜像。
+
+- 每个请求只有一个工作项 `demo-0`。动作来自 `operator` 或 `script`。角色为 `benchmark` 和 `data`。协议版本取规范编码的 `Recipe` 摘要。扩增使用一个训练父示范，绑定原生内容及规范编码的 `TrainingParent`。无原生生产项时从站点编码省略 `production`，保留已有模板的摘要。
+- 创建人读取 `GET runs/{id}/preview`，按 `POST runs/{id}/control` 依次发送 `start`、`step` 和 `finish`。只有步进带七维有限动作，各分量在闭区间 `[-1,1]`。命令绑定当前尝试、下一序号和 Unix 毫秒失效时间，剩余有效期至多一秒。响应包含当前阶段、已执行步数、上限、已确认序号和 JPEG 画面。409 或响应丢失时先重读，禁止重发旧动作。
+- 仅绑定的存活 Pod 调用 `POST runs/{id}/exchange`。首帧从预览、序号 0、步数 0 开始。重复轮询不改变序号。收到命令后用下一帧确认，只有步进增加步数。最后一帧为 `sealed`。录制结束与发布成功分别判定，未提交批次不能作为数据集输入。
+
 ## 运行与消息
 
 [配置摘要](execution/__init__.py)覆盖任务、环境、协议、各角色镜像和启动规格、控制布局、动作来源、推理设置和有序工作项。形状由通道数、相机尺寸和动作窗口确定。启动时应将生效配置与任务摘要比对。[静态任务](../tests/fixtures/task.json)的版本、镜像和权重引用均为合成标识。
