@@ -14,15 +14,39 @@ class Records:
         self.root = Path(path)
         self.pointer = self.root / "active.json"
 
-    def initialize(self):
+    def initialize(self, *, tool=None):
         self.root.mkdir(mode=0o700)
         (self.root / "site.lock").touch(mode=0o600, exist_ok=False)
-        save(self.pointer, dict(active=None, rollback=None, pending=None))
+        state = dict(active=None, rollback=None, pending=None)
+        if tool:
+            state["tools"] = dict(current=tool, previous=None)
+        save(self.pointer, state)
 
     @contextmanager
-    def exclusive(self, *, reconcile=False):
-        with (self.root / "site.lock").open("r+") as lock:
+    def invocation(self):
+        """Serialize triggers across build and qualification without blocking site snapshots."""
+        fd = os.open(self.root / "delivery.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
+    @contextmanager
+    def exclusive(self, *, reconcile=False, reclaim=False):
+        fd = os.open(self.root / "site.lock", os.O_RDWR | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if reclaim:
+                # A recovery copy retains its inputs beyond the snapshot lock.
+                try:
+                    (self.root / "recovery.json").lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise RuntimeError("a recovery operation holds site resources")
             state = load(self.pointer)
             if state["pending"] and not reconcile:
                 raise RuntimeError("reconcile the pending operation before proceeding")
