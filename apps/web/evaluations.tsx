@@ -408,11 +408,12 @@ function ReportRows({report,other,open}:{report:Report;other?:Report;open:(id:st
 }
 
 function NativeResults({report}:{report:Report}) {
+  const dojo=report.benchmark==='robodojo'
   const versions=new Map(report.runs.map(r=>[r.weights.sha256,r.weights.version_id]))
   return <section className="native">
     <h2>原生协议统计 <small>仅计回合齐全的任务单元</small></h2>
-    <p className="note">{report.benchmark==='robodojo'?
-      '每个任务、种子为一个单元。泛化任务需基础和随机布局各 25 回合，其余需 50 回合。先按任务平均种子，再按组平均任务。':
+    <p className="note">{dojo?
+      '每个任务与种子的组合为一个单元。泛化任务需基础和随机布局各 25 回合，其余需 50 回合。每个能力维度先按种子分别计算已齐全任务的均值，再对有数据的种子取平均。± 表示种子间的总体标准差。':
       '同一任务在每种条件下须完成规定的所有回合，才纳入该组统计。'} 缺测不计零分。</p>
     {report.native?.map(bundle=><div className="bundle" key={bundle.weights.map(w=>w.seed+'-'+w.sha256).join('/')}>
       <h3>{bundle.reference?'参考权重':'其他权重'} · 已齐全 {bundle.filled} / {bundle.required} 个单元
@@ -423,7 +424,13 @@ function NativeResults({report}:{report:Report}) {
         <thead><tr><th>分组</th><th>齐全单元</th><th>成功率</th><th>平均得分</th></tr></thead>
         <tbody>{bundle.groups.map(row=><tr key={row.group}>
           <th scope="row">{groupTitle(row.group)}</th>
-          <td>{row.filled} / {row.required}</td><td>{percent(row.success_rate)}</td><td>{score(row.mean_score)}</td>
+          <td>{row.filled} / {row.required}</td>
+          <td>{percent(row.success_rate)}
+            {dojo && row.success_std!=null && <small> ±{percent(row.success_std)}</small>}
+          </td>
+          <td>{score(row.mean_score)}
+            {dojo && row.score_std!=null && <small> ±{score(row.score_std)}</small>}
+          </td>
         </tr>)}</tbody>
       </table>
       <details>

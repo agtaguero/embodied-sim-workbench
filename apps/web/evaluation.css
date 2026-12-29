@@ -152,6 +152,7 @@
 .bundle .description {margin-block:2px}
 .bundle table {width:100%;border-collapse:collapse;text-align:right;table-layout:fixed;margin-block:12px}
 .bundle th {font-weight:500}
+.bundle td small {display:block;font-size:12px}
 .bundle th, .bundle td {border-block:1px solid var(--stroke);padding:7px 5px}
 .bundle th:first-child {width:36%;text-align:left}
 .bundle thead {color:var(--muted);background:#f4f7f7;font-size:13px}
