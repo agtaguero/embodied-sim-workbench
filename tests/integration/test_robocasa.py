@@ -81,7 +81,11 @@ class Scene:
         self.clock = SimpleNamespace(time=0.5)
         self.unwrapped = SimpleNamespace(
             env=SimpleNamespace(
-                sim=SimpleNamespace(data=self.clock),
+                sim=SimpleNamespace(
+                    data=self.clock,
+                    model=SimpleNamespace(nq=1, nv=1, get_xml=lambda: "<mujoco/>"),
+                    get_state=lambda: np.array([self.clock.time, self.resets, 0.0]),
+                ),
                 control_freq=20,
                 obj_instance_split="pretrain",
                 layout_id=20,
@@ -101,6 +105,25 @@ class Scene:
         return observation(index), 1, True, False, {"success": index == self.stop}
 
 
+def test_reset_digest_is_exact_and_independent_of_machine_endianness():
+    sim = Scene(None).unwrapped.env.sim
+    state = np.array([0.5, 1.0, 0.0], dtype=">f8")
+    sim.get_state = lambda: state
+    first = casa.initial_digest(sim)
+    assert first == "2b8954b4eee300062ce7f6404ceb9e0c099b6722a6912a77393ea54af77740a4"
+    for col in range(3):
+        original = state[col]
+        state[col] = np.nextafter(original, np.inf)
+        assert casa.initial_digest(sim) != first
+        state[col] = original
+    sim.model.get_xml = lambda: '<mujoco model="changed"/>'
+    assert casa.initial_digest(sim) != first
+    for bad in [np.zeros(2), np.array([0.5, 1.0, np.nan]), np.zeros(3, np.float32)]:
+        sim.get_state = lambda values=bad: values
+        with pytest.raises(ValueError, match="initial simulation state"):
+            casa.initial_digest(sim)
+
+
 @pytest.mark.parametrize(
     ("stop", "steps", "success"), [(1, 1, True), (6, 6, True), (None, 7, False)]
 )
@@ -116,6 +139,10 @@ def test_action_boundaries_and_terminal_observation(tmp_path, stop, steps, succe
 
     result = casa.episode(case, env, infer, lambda a: a.copy(), tmp_path, retain=True)
     assert env.resets == 3
+    # This is the third reset at t=0.5, before the first command, even on early success.
+    assert result["initial_state_sha256"] == (
+        "be8029c62b04d704c9a1e33b6ce2ae3485325f380e719eec71907285998a443c"
+    )
     assert result["steps"] == steps and result["success"] is success
     assert result["score"] == int(success) and result["replan_steps"] == 5
     assert result["remaining_actions_discarded"] == (-steps) % 5

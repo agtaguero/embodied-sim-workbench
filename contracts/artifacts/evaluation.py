@@ -34,6 +34,7 @@ def measure(record):
         requests=record["requests"],
         seconds=record["timing"]["seconds"],
         scene_sha256=_scene_sha256(record),
+        initial_state_sha256=record.get("initial_state_sha256"),
         native_seed=record.get("native_seed"),
         next_seed=record.get("next_seed"),
         screened=len(skipped) if skipped is not None else None,
@@ -79,6 +80,8 @@ def _check_native(row, provider, index, steps):
     elif provider == "robocasa":
         if row.get("split") != "pretrain":
             raise ValueError("unexpected RoboCasa365 split")
+        if "initial_state_sha256" in row and row["initial_state_sha256"] is None:
+            raise ValueError("invalid RoboCasa365 initial state fingerprint")
         for field in ("layout_id", "style_id", "initial_simulation_ns"):
             _counter(row, field)
 
@@ -139,6 +142,8 @@ def check_results(config, history, batch):
         m = item.measurement
         if not m or steps > plan.scenario.max_steps:
             raise ValueError("missing native measurement or invalid task horizon")
+        if m.initial_state_sha256 is not None and (provider != "robocasa" or not m.scene_sha256):
+            raise ValueError("unexpected initial simulation state evidence")
         stride = _stride(provider)
         frames = {
             "libero": steps,

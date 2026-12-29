@@ -181,6 +181,24 @@ def test_vector_reports_last_finish_not_summed_slot_durations(staged_evaluation,
     assert full["seconds"] == 4.25 and full["comparison"]
 
 
+def test_robocasa_layout_and_prompt_alone_do_not_establish_equal_resets(staged_evaluation, site):
+    p = staged_evaluation[0](site, "robocasa")
+    _, body = matrix(site, (p,))
+    cfg = p.request(body.cases[0].model_copy(update={"count": 2})).config
+    legacy = result_for_comparison("1" * 64).model_copy(update={"native_seed": None})
+    assert b"initial_state_sha256" not in legacy.canonical_bytes()
+    prior = Measurement.model_validate_json(legacy.canonical_bytes())
+    assert prior.digest() == legacy.digest()
+    [row] = summarize([({"benchmark": "robocasa"}, cfg, [prior])])["runs"]
+    assert row["valid"] == 1 and row["comparison"] is None
+    left = legacy.model_copy(update={"initial_state_sha256": "2" * 64})
+    right = legacy.model_copy(update={"initial_state_sha256": "3" * 64})
+    key = comparison_key(cfg, [left, right])
+    assert key and key != comparison_key(cfg, [right, left])
+    assert comparison_key(cfg, [left, prior]) is None
+    assert key == comparison_key(cfg, [left.model_copy(update={"seconds": 100.0}), right])
+
+
 def test_inventory_corruption_and_model_comparison(staged_evaluation, site, tmp_path):
     install, _, folder = staged_evaluation
     p = install(site)

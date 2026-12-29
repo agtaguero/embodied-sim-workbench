@@ -91,13 +91,15 @@ class Measurement(Contract):
     next_seed: NonNegativeInt | None = None
     screened: NonNegativeInt | None = None
     scene_sha256: Sha256 | None = None
+    initial_state_sha256: Sha256 | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         # Preserve the canonical bytes of published batches without a scene fingerprint.
         values = handler(self)
-        if self.scene_sha256 is None:
-            values.pop("scene_sha256", None)
+        for name in ("scene_sha256", "initial_state_sha256"):
+            if values.get(name) is None:
+                values.pop(name, None)
         return values
 
 
