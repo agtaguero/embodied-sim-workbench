@@ -2,13 +2,13 @@
 * {box-sizing: border-box}
 body, figure, h1, h2, p {margin: 0}
 header {background: #fff; border-bottom: 1px solid #dfe7e7}
-header > div, main {width: min(1060px, 92%); margin: auto}
+header > div, main {width: min(1120px, 93%); margin: auto}
 header > div, .brand, h2, footer, button, article {display: flex; align-items: center; justify-content: space-between}
-header > div {height: 72px}
+header > div {min-height: 64px; gap: 16px}
 .brand {gap: 12px; font-weight: 700; font-size: 18px}
 svg, .overline, a, [role=status] {color: #006d63}
 .site {font-size: 13px; color: #52666a; background: #f1f5f5; padding: 4px 12px; border-radius: 6px}
-main {padding: 44px 0 60px}
+main {padding: 12px 0 52px}
 .overline {font-size: 12px; font-weight: 700; letter-spacing: .11em}
 .overline span {color: #95abaa; margin: 0 7px}
 h1 {margin: 4px 0; font-size: clamp(28px, 3vw, 36px); letter-spacing: -.035em}
@@ -43,16 +43,14 @@ summary {cursor: pointer}
 details a {display: block; width: fit-content; margin-top: 8px}
 @media (max-width: 850px) {
   .grid {grid-template-columns: 1fr}
-  main {padding-top: 26px}
 }
 @media (max-width: 580px) {
   .episodes {grid-template-columns: 1fr}
   video {width: 100%}
   footer {font-size: 12px}
-  header > div {height: 60px}
 }
 nav, .controls {display:flex; gap:10px; flex-wrap:wrap}
-nav {border-bottom:1px solid #dbe5e4; margin-bottom:30px}
+nav {border-bottom:1px solid #dbe5e4; margin-bottom:20px}
 nav button, .controls button, .row {width:auto; margin:0; padding:10px 16px}
 nav button {background:none; border-radius:0; color:#52666a; border-bottom:3px solid transparent}
 nav button[aria-pressed=true], nav button:hover {background:none; color:#006d63; border-bottom-color:currentColor}
@@ -69,6 +67,49 @@ input[type=file] {font:inherit; width:100%; height:auto}
 .history code {color:#52666a}
 .results .episodes:has(> :only-child) {grid-template-columns:1fr}
 @media(max-width:440px){nav {gap:2px} nav button{padding:8px 10px} .history .row {font-size:13px}}
+.site {margin-right:auto}
+.utilities, .subnav {display:flex; align-items:center}
+.utilities {gap:5px}
+.subnav {gap:6px; margin:0 0 18px; flex-wrap:wrap}
+.utilities button, .subnav button, .see-report, .back-report {
+  background:none; color:#52666a; font-size:14px; border-radius:7px; margin:0; padding:7px 12px; width:auto
+}
+.utilities button[aria-pressed=true], .utilities button:hover, .subnav button[aria-pressed=true],
+.subnav button:hover, .back-report:hover, .see-report:hover {background:#e1f1ed;color:#005c52}
+.subnav button {border:1px solid transparent}
+.subnav button[aria-pressed=true] {border-color:#b3dbd0}
+.subnav small {font-size:12px; margin-left:8px; color:inherit; font-weight:500}
+.back-report, .see-report {color:#006d63}
+.back-report {margin-bottom:12px}
+.task-row {display:flex;align-items:center;border-top:1px solid #e1e9e9}
+.task-row .row {border:none;gap:12px}
+.task-row .row b {text-align:left;flex:1;overflow-wrap:anywhere}
+.task-row .row small {display:block}
+.task-row .row code, .task-row .row span, .see-report {flex:none}
+.result-pages {align-items:center}
+.run-plan {background:#f4f7f7;padding:14px 16px;margin-bottom:16px;border-radius:8px;overflow-wrap:anywhere}
+.run-plan p {color:#52666a;font-size:14px}
+.results .episodes article {overflow-wrap:anywhere;min-width:0}
+.results .episodes details {font-size:14px;margin-block:4px}
+.results .episodes a {display:inline-block;font-size:14px}
+.results .episodes video {object-fit:contain;background:#192629}
+button:disabled {cursor:default}
+:focus-visible {outline:2px solid #00786b;outline-offset:2px}
+@media(max-width:700px) {
+  header > div {padding-block:10px;min-height:0;gap:6px 12px;flex-wrap:wrap}
+  .utilities {width:100%;gap:18px}
+  .utilities button {padding:2px;font-size:13px}
+  .site {margin:0}
+  nav {gap:0;flex-wrap:nowrap;justify-content:space-between;margin-bottom:14px;overflow-x:auto}
+  nav button {font-size:clamp(12px,3.55vw,14px);padding:6px 2px;flex:none}
+  .subnav {margin-bottom:12px;gap:3px}
+  .subnav button {font-size:13px;padding:6px 7px}
+  .subnav small {font-size:11px;margin-left:4px}
+  .task-row {align-items:start}
+  .task-row .row {flex-wrap:wrap;padding:12px 2px;gap:4px}
+  .task-row .row b {flex-basis:100%}
+  .see-report {padding:12px 2px 6px 8px;font-size:13px}
+}
 .mode[aria-pressed=false] {background:#edf4f3; color:#325654}
 textarea {resize:vertical; border:1px solid #c7d7d5; border-radius:6px; padding:12px; font:inherit; font-weight:400; width:100%}
 textarea:focus {outline:2px solid #00786b}
@@ -84,7 +125,7 @@ textarea:focus {outline:2px solid #00786b}
 .axes button {background:#e5f3ef; color:#21584f; padding:9px 0; margin:0; justify-content:center; touch-action:none; user-select:none}
 .axes button:active:not(:disabled) {background:#006d63; color:white}
 @media(max-width:860px){.recipes, .recorder {grid-template-columns:1fr}.recorder figure {width:300px}}
-@media(max-width:560px){.axes {grid-template-columns:repeat(4,1fr)}nav button{padding:8px 6px;font-size:14px}}
+@media(max-width:560px){.axes {grid-template-columns:repeat(4,1fr)}}
 
 .library {align-items:start; overflow-wrap:anywhere}
 .library .filters, .library .field {display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:20px 0 8px}
