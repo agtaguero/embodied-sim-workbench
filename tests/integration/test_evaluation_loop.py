@@ -97,11 +97,14 @@ def test_stream_seal_readback_and_resume(
         chunk = request(dict(obs, prompt=prompt))
         assert np.all(chunk == 0.25)
         (folder / (name + ".mp4")).write_bytes(b"fake-video")
+        initial = np.array([0.0, i])
         if retain:
             raw = folder / (name + ".raw")
             raw.mkdir()
             state = np.zeros((3, len(layout.state)), np.float32)
             times = [0, 4_000_000, 20_000_000] if provider == "robotwin" else [0, clock, 2 * clock]
+            if provider == "libero":
+                times = [ns + 250_000_000 for ns in times]
             np.savez(raw / "arrays.npz", ns=times, state=state, actions=chunk[:2])
             for index in range(3):
                 images = {
@@ -110,19 +113,33 @@ def test_stream_seal_readback_and_resume(
                 }
                 np.savez(raw / f"frame-{index}.npz", **images)
                 if not index and provider == "libero":
-                    np.savez(raw / "initial.npz", state=state[0], ns=0, sim_state=[0, 1], **images)
+                    np.savez(raw / "initial.npz", state=state[0], ns=0, sim_state=initial, **images)
+        stride = 50 if provider in ("robotwin", "robodojo") else 5
         row = dict(
             steps=2,
             success=True,
-            score=0.8 if provider == "robodojo" else 1,
+            score=1,
+            replan_steps=stride,
+            remaining_actions_discarded=stride - 2,
             timing={"seconds": 0.75},
             instruction=prompt,
             observation_count=3,
             frame_count=2 if provider in ("libero", "robocasa") else 3,
         )
         if provider == "libero":
-            row["native_seed"] = seed + i
-        if provider == "robotwin":
+            row.update(
+                native_seed=seed + i,
+                initial_sha256=sha256(initial.tobytes()).hexdigest(),
+                first_decision_ns=0,
+                settled_ns=250_000_000,
+                engine_done=False,
+            )
+        elif provider == "robodojo":
+            row.update(layout_id=i, layout_sha256="1" * 64, physics_steps=20)
+        elif provider == "robocasa":
+            row.update(layout_id=20, style_id=26, split="pretrain", initial_simulation_ns=0)
+        elif provider == "robotwin":
+            row["physics_steps"] = 5
             assert case["start_seed"] == 100000 + i * 2
             start = case["start_seed"]
             row.update(native_seed=start + 1, next_seed=start + 2, skipped=[dict(seed=start)])
@@ -150,8 +167,37 @@ def test_stream_seal_readback_and_resume(
         for row in batch.results:
             data = (tmp_path / (row.work_id + ".json")).read_bytes()
             check_record(data, batch, row, cfg)
-            with pytest.raises(ValueError):
-                check_record(canonical(dict(json.loads(data), steps=4)), batch, row, cfg)
+            # Matching shallow scores cannot mask a different raw physical clock,
+            # initial state or command count.
+            record = json.loads(data)
+            changes = [
+                {"steps": 4},
+                {"episode": float(record["episode"])},
+                {"case": dict(record["case"], index=float(record["episode"]))},
+                {"replan_steps": 1},
+                {"remaining_actions_discarded": 0},
+            ]
+            changes.extend(
+                {
+                    "libero": [
+                        {"engine_done": True},
+                        {"settled_ns": 250_000_001},
+                        {"first_decision_ns": -1},
+                        {"initial_sha256": "broken"},
+                    ],
+                    "robotwin": [{"physics_steps": 1}, {"skipped": [dict(seed=100005)]}],
+                    "robocasa": [{"split": "test"}, {"style_id": True}, {"layout_id": -1}],
+                    "robodojo": [
+                        {"layout_id": 1},
+                        {"layout_id": False},
+                        {"physics_steps": 19},
+                        {"layout_sha256": "missing"},
+                    ],
+                }[provider]
+            )
+            for patch in changes:
+                with pytest.raises(ValueError):
+                    check_record(canonical(dict(record, **patch)), batch, row, cfg)
         history.append(batch)
 
     monkeypatch.setattr(
@@ -186,7 +232,8 @@ def test_stream_seal_readback_and_resume(
             assert set(archive.namelist()) == {"arrays.npz", *(f"frame-{i}.npz" for i in range(3))}
     else:
         with np.load(source, allow_pickle=False) as data:
-            assert np.all(data["actions"] == 0.25) and data["ns"][-1] == 2 * clock
+            assert np.all(data["actions"] == 0.25)
+            assert data["ns"][-1] - data["ns"][0] == 2 * clock
 
 
 def test_wire_rejects_wrong_cameras_bad_bytes_and_bad_action(task, staged_evaluation):

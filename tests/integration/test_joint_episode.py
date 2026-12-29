@@ -67,3 +67,35 @@ def test_simulator_cannot_report_a_result_before_failed_shutdown(tmp_path, monke
     assert run(0, False) == {"retained": False}
     with pytest.raises(RuntimeError, match="shutdown"):
         run(4, False)
+
+
+@pytest.mark.parametrize(
+    "header", [{"result": {}, "prompt": "go"}, {"result": []}, {"prompt": " "}, ["go"]]
+)
+def test_only_a_complete_message_can_finish_or_request_inference(header):
+    parent, child = socket.socketpair()
+    with parent, child:
+        send(child, canonical(header))
+        with pytest.raises(ValueError):
+            channel.handle(parent, pytest.fail, (240, 320, 3))
+
+
+def test_nonfinite_state_aborts_before_camera_or_policy_access():
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(1)
+        send(child, canonical({"prompt": "move"}))
+        send(child, np.full(14, np.nan, dtype="<f4").tobytes())
+        with pytest.raises(ValueError, match="non-finite"):
+            channel.handle(parent, pytest.fail, (240, 320, 3))
+
+
+def test_partial_parent_reply_fails_instead_of_applying_actions():
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(1)
+        send(parent, b"broken")
+        obs = {k: np.zeros((2, 2, 3), dtype=np.uint8) for k in channel.CAMERAS}
+        obs.update(state=np.arange(14, dtype=np.float32), prompt="move")
+        with pytest.raises(ValueError):
+            channel.actions(child, obs)

@@ -1,6 +1,7 @@
 """Evaluation evidence rules shared by submission and the CPU publisher."""
 
 import json
+import re
 
 from contracts.artifacts import Measurement
 
@@ -21,6 +22,49 @@ def measure(record):
     )
 
 
+def _counter(row, name):
+    value = row.get(name) if isinstance(row, dict) else None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"invalid native {name}")
+    return value
+
+
+def _stride(provider):
+    return 50 if provider in ("robotwin", "robodojo") else 5
+
+
+def _check_native(row, provider, index, steps):
+    # Every inference supplies a full chunk but only the executed prefix is recorded.
+    stride = _stride(provider)
+    if (
+        _counter(row, "replan_steps") != stride
+        or _counter(row, "remaining_actions_discarded") != (-steps) % stride
+    ):
+        raise ValueError("inconsistent native action chunk")
+    if provider == "libero":
+        if (
+            _counter(row, "settled_ns") - _counter(row, "first_decision_ns") != 250_000_000
+            or row.get("engine_done") is not False
+            or not re.fullmatch("[a-f0-9]{64}", row.get("initial_sha256", ""))
+        ):
+            raise ValueError("invalid LIBERO initial state, settling clock or termination")
+    elif provider == "robotwin":
+        if _counter(row, "physics_steps") < steps:
+            raise ValueError("invalid RoboTwin physics clock")
+    elif provider == "robodojo":
+        if (
+            _counter(row, "layout_id") != index
+            or not re.fullmatch("[a-f0-9]{64}", row.get("layout_sha256", ""))
+            or _counter(row, "physics_steps") != steps * 10
+        ):
+            raise ValueError("invalid RoboDojo layout or physics clock")
+    elif provider == "robocasa":
+        if row.get("split") != "pretrain":
+            raise ValueError("unexpected RoboCasa365 split")
+        for field in ("layout_id", "style_id", "initial_simulation_ns"):
+            _counter(row, field)
+
+
 def check_record(payload, batch, result, config):
     row = json.loads(payload)
     plan = config.evaluation
@@ -31,20 +75,24 @@ def check_record(payload, batch, result, config):
         weights=config.policy.weights.sha256,
     )
     measurement = result.measurement
+    _check_native(row, plan.benchmark, result.source.episode, result.steps)
     if plan.benchmark == "robotwin":
         start = measurement.native_seed - measurement.screened
         expected["start_seed"] = start
-        if [skip["seed"] for skip in row["skipped"]] != list(range(start, measurement.native_seed)):
+        if not isinstance(row["skipped"], list) or any(
+            _counter(skip, "seed") != start + n for n, skip in enumerate(row["skipped"])
+        ):
             raise ValueError("noncontiguous seed screening")
     if (
         measure(row) != measurement
-        or row["steps"] != result.steps
+        or _counter(row, "steps") != result.steps
         or row["binding"] != batch.binding.model_dump(mode="json")
         or row["benchmark"] != plan.benchmark
         or row["vectorized"] is not plan.vectorized
-        or row["episode"] != result.source.episode
+        or _counter(row, "episode") != result.source.episode
         or row["work_id"] != result.work_id
         or row["case"] != expected
+        or any(type(row["case"][k]) is not type(v) for k, v in expected.items())
     ):
         raise ValueError("native document disagrees with the committed result")
 
@@ -57,16 +105,18 @@ def check_results(config, history, batch):
         return
     provider = plan.benchmark
     start = sum(len(entry.results) for entry in history)
-    if len(batch.results) != (len(config.work) if plan.vectorized else 1):
+    count = 20 if plan.vectorized else 1
+    if len(batch.results) != count or start + count > len(config.work):
         raise ValueError("unexpected evaluation boundary")
     attachments = {m.path: m for m in batch.attachments}
+    traces = set()
     previous = history[-1].results[-1].measurement if history else None
     for index, item in enumerate(batch.results, start):
         steps = item.steps
         m = item.measurement
         if not m or steps > plan.scenario.max_steps:
             raise ValueError("missing native measurement or invalid task horizon")
-        stride = 50 if provider in ("robotwin", "robodojo") else 5
+        stride = _stride(provider)
         frames = {
             "libero": steps,
             "robocasa": steps // 2 + 1,
@@ -74,10 +124,12 @@ def check_results(config, history, batch):
             "robodojo": steps + 1,
         }[provider]
         if (
-            m.frame_count != frames
+            item.source.episode != index
+            or m.frame_count != frames
             or m.observation_count != steps + 1
             or m.requests != (steps + stride - 1) // stride
-            or (provider != "robodojo" and m.score != float(m.success))
+            # RoboDojo assigns 1.0 to success. Only failures can earn partial credit.
+            or ((m.success or provider != "robodojo") and m.score != float(m.success))
             or item.native_result != ("success" if m.success else "native_failure")
             or (item.termination == "terminated") != m.success
             or (not m.success and provider != "robodojo" and steps != plan.scenario.max_steps)
@@ -107,14 +159,15 @@ def check_results(config, history, batch):
         paths = {base + ext for ext in (source, ".json", ".mp4")}
         if keep and provider == "libero":
             paths.add(base + "-initial.npz")
+        traces.update(p for p in paths if p.endswith((".npz", ".zip")))
         if (
             not paths.issubset(attachments)
             or any(not attachments[p].size for p in paths)
             or attachments[base + ".json"].size > 2**20
             or item.source.member != attachments[base + source]
             or bool(item.trajectory) != (keep and provider != "robotwin")
-            or not keep
-            and any(base + ext in attachments for ext in (".zip", ".npz", "-initial.npz"))
         ):
             raise ValueError("missing or unexpected evaluation artifacts")
         previous = m
+    if {p for p in attachments if p.endswith((".npz", ".zip"))} != traces:
+        raise ValueError("unexpected native trace attachment")

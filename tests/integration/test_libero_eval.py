@@ -34,7 +34,14 @@ def observation(step):
 
 @pytest.fixture
 def world(monkeypatch):
-    state = SimpleNamespace(closed=False, writers={}, calls=[], clock_error=0)
+    state = SimpleNamespace(
+        closed=False,
+        writers={},
+        calls=[],
+        clock_error=0,
+        finish=list(range(1, 21)),
+        fault=None,
+    )
 
     class Vector:
         def __init__(self, factories):
@@ -61,7 +68,7 @@ def world(monkeypatch):
                 np.testing.assert_array_equal(commands, np.zeros((self.n, 7)))
             else:
                 state.calls.append((slots, commands.copy()))
-            done = [self.t == 6 + i for i in slots]
+            done = [self.t == 5 + state.finish[i] for i in slots]
             infos = [
                 dict(
                     env_id=i,
@@ -72,6 +79,8 @@ def world(monkeypatch):
                 )
                 for i in slots
             ]
+            if state.fault:
+                state.fault(self.t, infos, done)
             return [observation(self.t)] * len(slots), np.zeros(len(slots)), done, infos
 
     class Writer:
@@ -182,3 +191,38 @@ def test_unverified_initial_state_never_reaches_torch_load(tmp_path, monkeypatch
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=pytest.fail))
     with pytest.raises(ValueError, match="modified"):
         native._task("libero_goal", "task")
+
+
+def test_noncontiguous_slots_keep_their_own_action_chunks(tmp_path, world):
+    world.finish = [7 if i % 3 == 0 else 1 if i % 3 == 1 else 2 for i in range(20)]
+
+    def infer(case, obs):
+        return np.full((10, 7), case["index"], dtype=np.float64)
+
+    rows = native.run_vector([item(i) for i in range(20)], infer, tmp_path)
+    assert [r["steps"] for r in rows] == world.finish
+    for step, (slots, commands) in enumerate(world.calls[2:]):
+        assert slots == [i for i, end in enumerate(world.finish) if end > step]
+        np.testing.assert_array_equal(commands[:, 0], slots)
+
+
+@pytest.mark.parametrize("at", [1, 5, 6, 8])
+@pytest.mark.parametrize("change", ["wrong-slot", "missing", "bad-done", "engine"])
+def test_vector_corruption_aborts_all_slots(tmp_path, world, at, change):
+    def fault(tick, infos, done):
+        if tick == at:
+            if change == "wrong-slot":
+                infos[0]["env_id"] = 19
+            elif change == "missing":
+                infos.pop()
+            elif change == "bad-done":
+                done[0] = "false"
+            elif change == "engine":
+                infos[0]["engine_done"] = True
+
+    world.fault = fault
+    infer = pytest.fail if at <= 5 else lambda *_: np.zeros((10, 7))
+    with pytest.raises(ValueError, match="vector environment reply"):
+        native.run_vector([item(i) for i in range(20)], infer, tmp_path)
+    assert world.closed
+    assert all((tmp_path / f"sample-{i}.mp4").exists() for i in range(len(world.writers)))
