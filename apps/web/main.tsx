@@ -4,7 +4,11 @@ import {Production, Recorder} from './production.tsx'
 import {ChangedTemplate, outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
 import {Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
+import {Assets} from './assets.tsx'
+import {Benchmarks, Records, EvaluationReport} from './evaluations.tsx'
+import {groupTitle} from './evaluation.ts'
 import './style.css'
+import './evaluation.css'
 
 function Results({result,open}: {open:(id:string)=>void; result: Run['results'][number]}) {
   const [paths, setPaths] = useState<string[]>([])
@@ -31,10 +35,24 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
       const report = url('summary.json')
       if (report) return <Report key={name} url={report}/>
       const movie = url(name + '.mp4')
+      const measurement = episode.measurement
+      const raw = measurement && url(name + '.zip')
       return <article key={name}>
-        {movie && <video controls preload="metadata" src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'} />}
+        {movie && <video controls preload={measurement?'none':'metadata'} src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'} />}
         <div><b>回合 {batch.batch_index+i+1} · {outcome(episode.native_result)}</b>
-          <p>{episode.steps} 步 · {episode.trajectory ? '已留存轨迹' : '计分与录像'}</p>
+          <p>{episode.steps} 步 · {episode.trajectory ? '已留存轨迹' : raw ? '已留存原生变频记录' : '计分与录像'}</p>
+          {measurement && <>
+            <p>原生得分 {measurement.score} · {measurement.seconds.toFixed(2)} 秒</p>
+            {measurement.native_seed!=null && <p>原生种子 {measurement.native_seed}</p>}
+            <details>
+              <summary>本回合记录</summary>
+              <p>{measurement.instruction}</p>
+              <p>{measurement.frame_count} 帧录像 · {measurement.observation_count} 次观测 · {measurement.requests} 次推理</p>
+              {measurement.screened!=null && <p>筛除 {measurement.screened} 个种子 · 后续种子 {measurement.next_seed}</p>}
+            </details>
+            {raw && <a href={raw} download={name+'.zip'}>原生变频记录</a>}
+            {url(name+'-initial.npz') && <a href={url(name+'-initial.npz')} download>初次决策观测</a>}
+          </>}
           <a href={url(name + '.json')} download={name + '.json'}>计分文件</a>
           {url(name+'.hdf5') && <a href={url(name+'.hdf5')} download={name+'.hdf5'}>原生 HDF5</a>}
           {episode.trajectory && <a href={url('sidecars/' + name + '.json')} download>轨迹索引</a>}
@@ -45,6 +63,20 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
       {paths.map(p => <a key={p} href={url(p)} download={p.split('/').pop()}>{p}</a>)}
     </details>
   </section>
+}
+
+function RunResults({run,open}:{run:Run;open:(id:string)=>void}) {
+  const [page,move]=useState(0)
+  const count=run.results.length
+  const start=page*10
+  return <>
+    {count>10 && <div className="controls result-pages">
+      <button disabled={!page} onClick={()=>move(page-1)}>上一页</button>
+      <small>结果批次 {start+1} – {Math.min(start+10,count)} / {count}</small>
+      <button disabled={start+10>=count} onClick={()=>move(page+1)}>下一页</button>
+    </div>}
+    {run.results.slice(start,start+10).map(r=><Results key={r.version.version_id} result={r} open={open}/>)}
+  </>
 }
 
 function Inspection({open}: {open: (run: Run) => void}) {
@@ -96,7 +128,7 @@ function Inspection({open}: {open: (run: Run) => void}) {
   </section>
 }
 
-function History({open}: {open: (id: string) => void}) {
+function History({open,report}: {open: (id: string) => void; report:(key:string)=>void}) {
   const [rows, setRows] = useState<Row[]>([])
   const [pages, setPages] = useState<number[]>([])
   const [error, setError] = useState(false)
@@ -117,12 +149,17 @@ function History({open}: {open: (id: string) => void}) {
     <h2>最近任务 <small>第 {pages.length+1} 页</small></h2>
     {error ? <p role="alert">暂时无法读取列表，正在重试。</p> :
       !rows.length && <p className="note">还没有任务。提交后可在这里查看进度。</p>}
-    {rows.slice(0,10).map(r => <button key={r.seq} className="row" onClick={() => open(r.run_id)}>
-      <b>{taskName(r.gpu, r.action_source, r.work_id)}</b>
+    {rows.slice(0,10).map(r => <div key={r.seq} className="task-row">
+      <button className="row" onClick={() => open(r.run_id)}>
+      <b>{taskName(r.gpu, r.action_source, r.work_id,r.benchmark)}
+        {r.scenario_task && <small>{groupTitle(r.scenario_group ?? '')} · {r.scenario_task.replaceAll('_',' ')}</small>}
+      </b>
       <code>{r.run_id.slice(0,8)}</code>
       <span>{['completed','cancelled','cancelling'].includes(r.state) ? status[r.state] :
         r.failure ? '中断' : r.paused ? '暂停' : status[r.state]} ›</span>
-    </button>)}
+      </button>
+      {r.evaluation_key && <button className="see-report" onClick={()=>report(r.evaluation_key!)}>评测报告</button>}
+    </div>)}
     {(pages.length>0 || rows.length>10) && <div className="controls">
       <button disabled={!pages.length} onClick={() => setPages(pages.slice(0,-1))}>上一页</button>
       <button disabled={rows.length<=10} onClick={() => setPages([...pages, rows[9].seq])}>下一页</button>
@@ -140,9 +177,19 @@ function DetailPanel({run, info}: {run: Run; info: Detail}) {
     catch {setError('状态已变化或站点正在维护，请核对最新进度。')}
     finally {setBusy(false)}
   }
+  const {evaluation,policy,protocol} = run.request.config
   const completed = run.results.reduce((n,r) => n + r.batch.results.length, 0)
   return <section className="detail">
-    <h2>{taskName(info.gpu, run.request.config.action_source, run.request.config.work[0].work_id)} <small role="status">{phase(run.state, info)}</small></h2>
+    <h2>{taskName(info.gpu, run.request.config.action_source, run.request.config.work[0].work_id, evaluation?.benchmark)} <small role="status">{phase(run.state, info)}</small></h2>
+    {evaluation && <div className="run-plan">
+      <b>{evaluation.scenario.task.replaceAll('_',' ')}</b>
+      <p>{groupTitle(evaluation.scenario.group)} · 种子 {evaluation.scenario.seed} · {evaluation.scenario.max_steps} 步上限</p>
+      <p>{run.request.config.work.length} / {evaluation.scenario.repetitions} 回合
+        {evaluation.vectorized && ' · 向量环境'}
+        {evaluation.retain!==null && ' · 留存第 '+(evaluation.retain+1)+' 回合'}</p>
+      <p>权重 {policy?.weights.version_id} · <code title={policy?.weights.sha256}>{policy?.weights.sha256.slice(0,12)}</code>
+        {' · 协议 '}<code title={protocol.sha256}>{protocol.sha256.slice(0,12)}</code></p>
+    </div>}
     <p>已提交 {completed} / {run.request.config.work.length} 个工作项</p>
     <code className="run">{run.run_id}</code>
     {info.gpu && run.request.config.action_source !== 'policy' && <p>{run.request.config.work[0].instruction}</p>}
@@ -177,9 +224,18 @@ function Report({url}: {url: string}) {
     <a href={url} download="summary.json">下载摘要</a></div>
 }
 
+const tabs = [
+  ['bench','Benchmark'], ['material','资源库'], ['weights','模型库'], ['records','实验与运行'], ['datasets','数据集'],
+] as const
+const tools = [['cpu','文件检查'],['list','任务列表'],['protection','保护与恢复']] as const
+const benchmarkTabs = [['bench','基准评测'],['gpu','新建评测'],['produce','数据生产']] as const
+type View = typeof tabs[number][0] | typeof tools[number][0] | typeof benchmarkTabs[number][0]
+const reportLink = /^#evaluations\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})(?:\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127}))?$/.exec(location.hash)
+
 function App() {
   const [info, setInfo] = useState<Detail>()
-  const [view, setView] = useState<'gpu'|'produce'|'datasets'|'cpu'|'list'|'protection'>('gpu')
+  const [view, setView] = useState<View>(reportLink?'records':'gpu')
+  const [report,setReport]=useState<{key:string;other?:string}|undefined>(reportLink?{key:reportLink[1],other:reportLink[2]}:undefined)
   const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
   const [keep, setKeep] = useState(false)
@@ -187,7 +243,9 @@ function App() {
   const [pending, setPending] = useState<ReturnType<typeof submission>>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [id, setId] = useState(location.hash.slice(1))
+  const [id, setId] = useState(reportLink?'':location.hash.slice(1))
+  const active = id || view==='list' ? 'records' :
+    view==='cpu' ? 'material' : view==='gpu' || view==='produce' ? 'bench' : view
   useEffect(() => {
     read<Trial>('/api/trial').then(setTrial).catch(e => setError(e.message))
   }, [])
@@ -216,9 +274,21 @@ function App() {
     return () => {active = false; clearTimeout(timer)}
   }, [id,trial])
   function show(next: string) {
+    window.scrollTo(0,0)
     history.replaceState(null,'',next ? '#'+next : '/')
     setId(next)
     setError('')
+  }
+
+  function visit(next:View) {
+    show('')
+    setReport(undefined)
+    setView(next)
+  }
+  function openReport(key:string,other?:string) {
+    visit('records')
+    setReport({key,other})
+    history.replaceState(null,'','#evaluations/'+key+(other?'/'+other:''))
   }
 
   async function submit() {
@@ -240,16 +310,33 @@ function App() {
     <header><div><span className="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
       <path d="M16 2 29 9v14l-13 7-13-7V9Z M3 9l13 7 13-7M16 16v14M9 6l13 7v7"
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
-      <span className="site">开发环境</span></div></header>
+      <span className="site">开发环境</span>
+      {trial?.scheduled && <div className="utilities">{tools.map(([v,label])=>
+        <button key={v} aria-pressed={!id && v===view} onClick={()=>visit(v)}>{label}</button>
+      )}</div>}
+    </div></header>
     <main>
-      {trial?.scheduled && <nav>{(['gpu','produce','datasets','cpu','list','protection'] as const).map((v,i) =>
-        <button key={v} aria-pressed={!id && view===v} onClick={() => {show(''); setView(v)}}>
-          {['新建评测','数据生产','数据集','文件检查','任务列表','保护与恢复'][i]}</button>)}</nav>}
-      <ProtectionProvider key={id || 'tab:'+view} active={!!id || ['protection','datasets'].includes(view)}>
+      {trial?.scheduled && <>
+        <nav aria-label="工作台">{tabs.map(([v,label])=>
+          <button key={v} aria-pressed={active===v} onClick={()=>visit(v)}>{label}</button>
+        )}</nav>
+        {active==='bench' && <div className="subnav" role="group" aria-label="基准操作">
+          {benchmarkTabs.map(([v,label])=><button key={v} aria-pressed={view===v} onClick={()=>visit(v)}>
+            {label}{v==='gpu' && <small>OpenPI 示例</small>}
+          </button>)}
+        </div>}
+        {id && report && <button className="back-report" onClick={()=>openReport(report.key,report.other)}>‹ 返回评测报告</button>}
+      </>}
+      <ProtectionProvider key={id || 'tab:'+view} active={!!id || ['protection','datasets','material','weights'].includes(view)}>
       {error && <p role="alert">{error}</p>}
-      {id && trial?.scheduled ? info && run ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
+      {id && trial?.scheduled ? info && run?.run_id===id ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
+       view==='bench' ? <Benchmarks open={openReport} history={()=>visit('records')}/> :
+       view==='material' || view==='weights' ? <Assets key={view} mode={view} open={show}/> :
+       view==='records' ? report ?
+          <EvaluationReport key={report.key} id={report.key} other={report.other} open={show} back={()=>visit('records')}/> :
+          <Records open={openReport} create={()=>visit('bench')}/> :
        view==='protection' ? <Protection/> :
-       view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
+       view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show} report={openReport}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
        <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>
@@ -283,7 +370,7 @@ function App() {
         </section>
       </div>
       <p className="note">采用 OpenPI 示例配置，仅用于开发验证。{trial?.scheduled ? '提交后自动排队。' : '由本机编排器手动派发。'}</p></>}
-      {id && run?.results.map(r => <Results key={r.version.version_id} result={r} open={show}/>)}
+      {id && run?.run_id===id && <RunResults key={id} run={run} open={show}/>}
       </ProtectionProvider>
     </main>
   </>

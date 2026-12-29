@@ -1,8 +1,20 @@
+import {names, type Provider, type Scenario} from './evaluation.ts'
+
 export interface Version {version_id: string; sha256: string}
-export interface Episode {work_id: string; native_result: string; steps: number; trajectory: {trajectory_id: string} | null}
+export interface Episode {
+  work_id: string; native_result: string; steps: number; trajectory: {trajectory_id: string} | null
+  measurement?: {
+    success:boolean; score:number; instruction:string; frame_count:number; observation_count:number
+    requests:number; seconds:number; native_seed:number|null; next_seed:number|null; screened:number|null
+  } | null
+}
 export interface Run {
   run_id: string
-  request: {sources: Version[]; config: {action_source: string; work: {work_id: string; instruction: string}[]}}
+  request: {sources: Version[]; config: {
+    action_source: string; work: {work_id: string; instruction: string}[]
+    evaluation?:{benchmark:Provider; scenario:Scenario; vectorized:boolean; retain:number|null}|null
+    protocol: Version; policy?:{weights:Version}|null
+  }}
   config_sha256: string
   state: 'preparing' | 'running' | 'completed' | 'cancelling' | 'cancelled'
   results: {version: Version; batch: {batch_index: number; results: Episode[]}}[]
@@ -35,7 +47,8 @@ export interface Detail {
   yielding: string | null; attempts: Attempt[]; uploads: string[]; mode: string; window: boolean
 }
 export type Row = Pick<Run, 'run_id' | 'state'> & Pick<Detail, 'gpu' | 'paused' | 'failure'> &
-  {seq: number; phase: string | null; action_source: string; work_id: string}
+  {seq: number; phase: string | null; action_source: string; work_id: string
+   benchmark?:Provider|null; scenario_task?:string|null; scenario_group?:string|null; evaluation_key?:string|null}
 const labels: Record<string,string> = {
   creating: '正在派发', waiting: '等待调度或设备', starting: '正在启动',
   running: '执行中', releasing: '正在释放资源',
@@ -64,7 +77,8 @@ export async function read<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json()
 }
 
-export function taskName(gpu: boolean, source: string, work?: string) {
+export function taskName(gpu: boolean, source: string, work?: string, benchmark?:Provider|null) {
+  if (benchmark) return names[benchmark]+' 评测'
   if (!gpu && work === 'quality') return '轨迹质检'
   if (!gpu && work === 'export') return '数据集交付'
   if (!gpu) return '文件检查'
