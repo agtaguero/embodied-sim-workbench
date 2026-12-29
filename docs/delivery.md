@@ -89,6 +89,24 @@ deploy/images/requests.sh
 3. 在独立控制面进程启动 `python -m apps.orchestrator.scheduler` 和 `python -m apps.orchestrator.collector`。前者使用编排器身份、数据库及预留账本。后者仅使用项目目录、数据库和有权处理目标桶中指定对象的存储身份。按[项目请求](../contracts/README.md#项目请求)操作。回收仅处理显式登记项。一个数据库运行一个调度器，单节点试验一次启用一个项目。不要同时用前台编排器派发。重启时先对照预期 Job、实际 UID 和申请，回收后人工重试中断任务。身份或创建结果不明时保留现场。
 4. 可信运维进程用 `python -m tools.delivery.gate` 访问对应站点的 `PG_DSN`。用 `window --operation ID --seconds N` 申请 1 至 3600 秒窗口，同 ID 查询须等到 `ready`，再复核双方实例、设备申请和宿主占用。窗口到期禁止新验收派发。取消、过期或工具重启后均须先核清在途验收及设备释放，再用 `end --operation ID` 恢复。该操作依赖运维方核验。维护依次使用 `draining` 和 `closed`，已有授权到期前不得强行关闭。核验通过后才用 `open`。切换已验模板用 `activate --binding 文件 --previous 原摘要`，回退也须核对当前值。存量任务继续使用其快照。
 
+### 评测计时与排程
+
+在仓库根运行 `deploy/images/check.sh dev python -m workbench.benchmarks.schedule`，输出 `evaluation-plan/1` JSON。`required` 按[评测排程](architecture.md#评测排程)列必跑项，`openpi_example` 单列。`pending` 说明每组开跑前还需核验的条件。命令离线只读，不派发任务。`official_hours` 中的空值表示缺测。
+
+权重标识采用[文件清单](../contracts/api/__init__.py)摘要。先按独立清单核对文件长度和 SHA-256，再按相对路径排序。LIBERO 从 `weights/pi05/` 选 `libero/` 和 `tokenizer/`，其他三组分别以其下的 `robotwin/`、`robocasa/`、`robodojo/` 为根。RoboDojo 分种子取文件，保留 `seed-N/` 前缀。摘要只标识内容，运行前仍须核对模型入口、动作和环境。
+
+复验单环境 LIBERO 计时使用[单节点闭环](#单节点闭环开发验证)的隔离输入和 GPU 角色，单独运行[采样程序](../tests/e2e/profile_libero.py)。已启用后台调度的节点遵守[验收窗口](#单节点后台调度)。私有输入、输出和日志均留在隔离目录。
+
+1. 按 [RunConfig](../contracts/execution/__init__.py) 提供 `base.json`，去掉由采样程序生成的 `task`、`protocol`、`work`。更新环境文件清单摘要、实际镜像及启动版本。启动版本绑定镜像、角色和挂载的源码清单。锁定 `pi05_libero`、归一化、显存和编译设置。用 `dev` 执行 `python tests/e2e/profile_libero.py manifest base.json /materials > profile.json`。`/materials` 指向所选 LIBERO 仓库的 `libero/libero`，须含四个套件的 BDDL 和初态文件。对照生成顺序和摘要。
+2. 在断网命名空间启动单个不重启的双容器 Pod，共用一份 DRA 申请和空目录 `/shared`。按[执行环境](../src/workbench/execution/jobs.py)设置设备、模块搜索路径、`POD_UID` 和显存下限。只读挂载 `/code` 下的 `workers`、`contracts`、采样程序和 `profile.json`。仿真侧只读挂载 LIBERO 仓库到 `/app/third_party/libero`，独占输出目录 `/out`。推理侧只读挂载权重及分词器到 `/inputs`。两个容器分别用各自解释器执行 `/code/tests/e2e/profile_libero.py benchmark` 和 `/code/tests/e2e/profile_libero.py policy`。不挂载服务令牌，不走业务发布。
+3. 复核 Pod UID，保存该 Pod 的 `.status` 为 `pod.json`，两份原始容器日志为 `benchmark.log` 和 `policy.log`，与输出一同只读提供到 `/probe`。断网用 `readback` 运行 `python tests/e2e/verify_profile.py profile.json /materials /probe > verified.json`，核对[配置、状态、动作请求和录像](../tests/e2e/verify_profile.py)。失败时保全现场，先查退出状态、输入和日志，确认释放设备后只回收本次临时资源。缺件或读回失败不估算。
+4. 将通过读回的文件只读挂载到 `dev` 的 `/verified.json`，执行下例。三个预算参数均需显式提供，分别为每天可用小时数、每轮准备和交接秒数。`serial_libero` 只重复整轮实测样本，每轮含一次冷启动。`seconds_per_pass` 可用于另计协议允许的整轮重试。留存和成绩副本分列，另按[各卷预算](#容量与保留)核算输入、缓存、暂存、额外轨迹及保护空间。
+
+```bash
+python -m workbench.benchmarks.schedule --profile /verified.json \
+  --hours-per-day 8 --preparation-seconds 22.103 --handoff-seconds 10
+```
+
 ### 隔离站点手动操作
 
 使用可信工具副本和明确的完整提交。私有配置从[展示组件样例](../deploy/sites/isolated.example.json)复制到仓库外。此样例只在隔离命名空间提供静态文件，不包含真实端点、检查程序或业务凭据。执行前核对[验收隔离](#验收隔离)、授权、完整材料与容量。通过 `bases` 选择角色并锁定本地运行镜像配置摘要，网页构建另需 `NPM_PACKAGES`。Docker 默认驱动通过 Bake 本地加载和临时归档交给 Skopeo。预算须计入归档和新旧层并存。仅运维端持有站点仓库、Helm 和预留账本的写权限。
