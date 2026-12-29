@@ -49,6 +49,9 @@ gid=$(id -g)
 common=(--pull never --rm --read-only --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges
     --tmpfs /tmp:rw,nosuid,nodev,size=1g)
 services=("${common[@]}" --network "$network")
+# Each test gets a fresh pair of buckets (up to seven volumes each).
+# Leave two extra pairs for isolated retries and multipart growth.
+volume_limit=$(python3 -IB -c 'import runpy; print(14 * (len(runpy.run_path("tools/recovery/rehearsal.py")["CASES"]) + 2))')
 for side in "" 2; do
     mkdir "$nvme/db$side" "$hdd/sea$side"
     openssl rand -hex 32 >"$nvme/fixtures/password$side"
@@ -60,14 +63,13 @@ for side in "" 2; do
         --mount "type=bind,src=$nvme/db$side,dst=/var/lib/postgresql/data" \
         --tmpfs "/var/run/postgresql:rw,uid=$uid,gid=$gid,mode=0700" \
         --mount "type=bind,src=$nvme/fixtures/password$side,dst=/password,readonly" "$pg")")
-    # A fresh stage/final bucket pair can allocate fourteen logical volumes.
     ids+=("$(docker run -d "${services[@]}" --cpus=0.8 --memory=2g --name "$run-sea$side" \
         --network-alias "sea$side" -e HOME=/tmp -e GOMAXPROCS=1 --workdir /data \
         --mount "type=bind,src=$hdd/sea$side,dst=/data" \
         --mount "type=bind,src=$WEED,dst=/weed,readonly" \
         --mount "type=bind,src=$nvme/s3$side.json,dst=/s3.json,readonly" \
         "$python" /weed server -dir=/data -ip="sea$side" -ip.bind=0.0.0.0 -s3 -s3.config=/s3.json \
-        -s3.iam=false -master.volumeSizeLimitMB=32 -volume.max=224)")
+        -s3.iam=false -master.volumeSizeLimitMB=32 -volume.max="$volume_limit")")
 done
 mounts=()
 for dir in apps workers contracts src tests tools; do
