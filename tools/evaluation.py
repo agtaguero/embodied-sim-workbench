@@ -134,7 +134,7 @@ def stage(site, catalog, root, config, item):
     validate_scenes(program, env)
     source = inventory(base / "input")
     files = tuple(m.model_copy(update={"path": "input/" + m.path}) for m in source.members)
-    model, norm = checkpoint(key, files)
+    model, norm = checkpoint(key, files, seed=item.seed)
     if model.digest() != item.weights:
         raise ValueError("different weights")
     folder = base / "input" if key == "libero" else base / "input" / key
