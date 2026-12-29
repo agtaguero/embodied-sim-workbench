@@ -1755,3 +1755,59 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
     assert command.execute("close", "lost-1") == "closed"
     result = inspect(settings)
     assert result["committed"] == 1 and result["consistent"]
+
+
+def test_parallel_scene_copy_retries_only_checked_content(pair):
+    from threading import Barrier, Lock, get_ident
+
+    source = folder(pair.nvme / "scene")
+    rows = []
+    for i in range(47):
+        name = f"room-{i}"
+        (source / name).write_bytes(bytes([i % 45]) * 4096)
+        rows.append(Member.measure(source, name).model_dump())
+    index = dict(groups=[dict(type="inputs", backup="hdd", members=rows)])
+    config = dict(pair.source, inputs=str(source))
+    vault = Vault(config)
+    reader = sources.reader(config, vault)
+    barrier = Barrier(2, timeout=20)
+    seen = set()
+    lock = Lock()
+
+    def interrupted(group, number, item, out):
+        with lock:
+            assert item.sha256 not in seen
+            seen.add(item.sha256)
+        if number < 2:
+            barrier.wait()
+        reader(group, number, item, out)
+        if number == 5:
+            raise OSError("injected local read failure")
+
+    total = 45 * 4096
+    with vault.lease():
+        with pytest.raises(OSError, match="injected local"):
+            vault.copy(index, interrupted, {"hdd": total})
+        assert 2 <= len(seen) < 45
+        path = vault.blob("hdd", Member.model_validate(rows[5]))
+        assert not path.exists()
+        assert not list(path.parent.parent.glob("*/tmp*"))
+        first = vault.blob("hdd", Member.model_validate(rows[0]))
+        assert first.read_bytes() == bytes(4096)
+        first.write_bytes(b"damaged")
+        with pytest.raises(Full):
+            vault.copy(index, reader, {"hdd": 4095})
+        result = vault.copy(index, reader, {"hdd": total})
+        assert result["hdd"] >= 8192 and result["reused"] and sum(result.values()) == total
+        assert vault.copy(index, reader, {"hdd": 0}) == {"reused": total}
+        caller = get_ident()
+
+        def object_reader(group, number, item, out):
+            assert get_ident() == caller
+            out.write(b"other")
+
+        (source / "object").write_bytes(b"other")
+        key = Member.measure(source, "object")
+        objects = dict(groups=[dict(type="object", backup="hdd", members=[key.model_dump()])])
+        assert vault.copy(objects, object_reader, {"hdd": 5}) == {"hdd": 5}
+        assert vault.blob("hdd", key).read_bytes() == b"other"

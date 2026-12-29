@@ -18,6 +18,7 @@ CASES = {
     "test_git_and_oci_closure",
     "test_storage_incident_pending_and_committed",
     "test_reviewed_abandonment_never_reopens_or_publishes",
+    "test_parallel_scene_copy_retries_only_checked_content",
     "test_default_scope_for_native_batches",
     "test_multipart_readback_and_elapsed",
     "test_daily_restore_preserves_consumed_source_checkpoint",
