@@ -66,7 +66,10 @@ def catalog(config):
 def origin(config, entries, group):
     kind = group["type"]
     if kind == "catalog":
-        root, asset = entries[group["project"], group["library"], group["name"]]
+        key = group["project"], group["library"], group["name"]
+        if key not in entries:
+            raise ValueError("missing catalog binding for registered version: " + "/".join(key))
+        root, asset = entries[key]
         if asset.kind != group["kind"] or asset.manifest.digest() != group["manifest"]:
             raise ValueError("catalog binding changed")
         return directory(root)
