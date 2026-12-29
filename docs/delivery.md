@@ -168,6 +168,32 @@ python3 -m tools.delivery "$SITE" release "$COMMIT" --operation "$OP" --qualific
 - 站点提供可信的检查命令数组，按 [required_checks](../tools/delivery/release.py) 补齐适用项，通过 `WB_IMAGES` 和 `WB_TARGET` 接收 JSON。普通检查和现场 `probe` 输出须含布尔 `passed` 和非空 `evidence`。现场探针应核实实际 Pod、镜像摘要、版本绑定与代表请求。`references` 实时返回 `passed` 和所有须保留的角色到摘要引用映射数组 `images`。缺项或不可读须报错。默认由 `maintenance.closed` 负责排空和关闭，`maintenance.open` 负责核实生效绑定和恢复服务。命令成功须返回 `passed: true`。设置 `compatible: true` 跳过排空须提供并通过独立的 `checks.compatibility`。该选择纳入验收摘要，不得在验收后改动。
 - 失败时检查[站点记录](../tools/delivery/records.py)中 `active.json` 的未决阶段和实际 Helm 修订。只在复制阶段且确认现场未变时允许 [reconcile_copy](../tools/delivery/release.py) 清除该未决记录。其他阶段按[故障处置](#故障与应用回退)核实后接管。中断保留预留，用 `python3 -m tools.delivery.reservations "$CAPACITY" list` 核查。独立工具可用 `reserve --operation ID --remaining '{"output":1048576}'` 登记，调整须带 `--previous` 和原有大型操作标记。核清余留、未决项和写入者后才可用 `release --operation ID --confirmed-idle`。上述入口不需要业务数据库。预留记录损坏不得重新初始化。
 
+### 共享运维镜像
+
+按[开发与测试容器](#开发与测试容器)离线导入 Linux amd64 的 Python 与 PostgreSQL 基础镜像，备齐 `WHEELS` 和 `REQUEST_WHEELS`。另用 `OPERATIONS_PACKAGES` 指向只读选材目录，文件名与摘要见[运维锁](../deploy/images/operations.sha256)。该组材料包括 Git 2.39.5 的 Debian 包、Helm 4.3.3 压缩包、Skopeo 1.4.1 的 deb 和配套 `libgpgme.so.11`、Docker CLI 27.5.1、Buildx 0.20.0 和 K3s v1.36.8+k3s1。构建时从 K3s 提取 kubectl，从 PostgreSQL 16.16 提取数据库工具。更换平台、客户端或服务器版本须重核 ABI 与站点兼容性。
+
+在已核验的工程副本中执行 `deploy/images/operations.sh "$COMMIT" "localhost/workbench-ops:$TAG"`。传完整提交和未使用的本地标签。[构建入口](../deploy/images/operations.sh)检查材料和基础镜像身份，导出指定提交中的工具源码并禁用构建缓存。`RUN` 步骤断网，整机断网与流量审计须由验收环境另行保证。缺件应补齐后重试，禁止改写锁绕过校验。核对交付和[恢复](recovery.md#适用范围)两个入口后，按清单摘要保存可独立加载的工具镜像。正式使用前另核对本地配置摘要和完整层，不能用本地标签替代站点摘要。
+
+### 授权自动交付
+
+仅在可信运维节点执行。沿用[手动站点配置](#隔离站点手动操作)，各检查项须由站点提供实际命令。将本地可信裸仓库只读挂为工作目录，使用经确认的 `仓库/路径@sha256:…` 启动运维容器并将同一引用传给 `WB_TOOL_IMAGE`。以下命令在容器内运行，`SITE` 为挂载后的私有 JSON 路径，`MAIN` 是已批准的本地 `refs/heads/main` 完整提交，`UNTIL` 为授权截至时间的 Unix 秒数。
+
+```bash
+# 仅全新站点使用带工具摘要的 init，与手动示例二选一
+python -m tools.delivery "$SITE" init --tool "$WB_TOOL_IMAGE"
+python -m tools.delivery "$SITE" status
+# ACTIVE 为刚核对的现役 Release 键，首装使用 none
+python -m tools.delivery "$SITE" authorize "$MAIN" --active "$ACTIVE" --until "$UNTIL"
+python -m tools.delivery "$SITE" auto
+```
+
+- **授权范围。** 单次 `auto` 不联网更新 Git。有效期内只跟踪已准主线及其快进提交。复查配置摘要、工具、现场修订及现役基线，同时触发只执行一份，已完成的相同提交不再部署。验收中主线推进、授权过期或私有配置变更会阻止继续晋升。可用 `pause` 暂停，恢复需重新授权。不得用 `init` 覆盖旧记录、丢失的账本或在途操作。
+- **已锁定的候选。** 站点可选 `staged_builds`。其中 `source` 为 40 位小写十六进制提交，`builds` 为全部启用角色到本站 [BuildResult](#交付记录) 键的映射。只有主线提交匹配时才采用这批记录，复核角色输入、基础镜像、平台、构建工具、候选仓库、清单和配置摘要，拒绝用重新构建的近似产物替换指定摘要。其他提交按现役构建记录增量处理。仍须运行软件回归和适用的变更检查。运维方须保护候选记录、站点配置、检查命令及独占锁，禁止候选自行写入。
+- **检查与维护。** 检查命令在原有输入外从 `WB_CONTEXT` 读取操作、提交、阶段和配置摘要，维护命令还接收 `action` 和上次 Helm 值 `previous`。核对通过后返回布尔 `passed` 和非空 `evidence`。可将 `probe` 配成 `python -m tools.delivery.probe NAMESPACE NAME --web-port PORT` 的参数数组，以独占回环端口转发到所核 Pod，复核页面、任务与任务列表。无网关时省略端口。各服务可在 `services` 中显式指定非 root 的 `runAsUser`、`runAsGroup`、`fsGroup`、`readOnlyRootFilesystem`、`resources` 和 `recreate`。
+- **业务准入。** 配置 `PG_DSN` 后，`references` 和 `maintenance` 中的 `closed`、`migrate`、`rollback`、`open` 可分别调用 `python -m tools.delivery.admission 操作名`。`closed --seconds N` 超时仅在确认原应用可继续工作后延后，无法确认时保留待办。首装空库由 `migrate` 在关闭状态初始化，升级只执行摘要与本次控制面一致的迁移。启用工作角色时 `rollback` 和 `open` 另给 `--bindings 目录`，按 `runtime.template` 读取同名摘要加 `.json` 的 [Trial](../contracts/api/trial.py)，要求打包模式、命名空间和角色引用完全一致，核对旧绑定后原子切换。模板现仅支持单项目。业务兼容性和原生任务续跑还须按[验收隔离](#验收隔离)独立举证。
+- **中断与恢复。** 查 `status` 的 `delivery.operation`、`pending`、站点锁、实际 Helm 修订及未释放资源。配置 `maintenance.idle` 独立确认构建、验收、资源和写入已停止后，按[故障处置](#故障与应用回退)执行 `python -m tools.delivery "$SITE" reconcile --operation "$OP" --decision "$DECISION"`。现场已成功时用 `resume` 补确认或清理，变更未落地用 `withdraw`，已确认失败且有基线用 `rollback`。首装仅对可识别的失败修订使用 `retry-install`。状态不明、回退失败、检查未通过时保留现场和容量预留，不盲目重放。撤回或回退后重新授权。
+- **定时调用。** [服务](../deploy/sites/workbench-delivery.service)与[定时器](../deploy/sites/workbench-delivery.timer)仅为模板。经站点另行授权后才可安装。[启动脚本](../deploy/images/auto.sh)从私有环境文件读取 `WB_BOOTSTRAP` 引导摘要、`WB_MAIN` 裸仓库、`WB_SITE` 配置文件、`WB_RECORDS` 站点记录目录和 `WB_OPTIONS` 参数文件。预载引导与当前镜像，保持记录路径容器内外一致，配置文件独占父目录以便观察原子替换。参数文件按行提供单个 `--选项=值`，显式指定隔离网络、临时目录、资源、构建目录、账本、只读材料及最小权限凭据。经批准的 Docker 访问只给可信运维进程。启动器不会隐式挂载 Docker 套接字或拉取镜像。
+
 ## 模块职责
 
 `deploy/images/` 用 [Bake 目标](https://docs.docker.com/build/bake/reference/)定义角色、构建上下文、Dockerfile 阶段、依赖与平台参数。`deploy/chart/` 维护应用 Helm 模板。`deploy/sites/` 仅保存脱敏的[站点配置](architecture.md#运行拓扑)模板，包含[卷映射与挂载约束](architecture.md#工作站存储布局)。
@@ -278,6 +304,14 @@ python3 -m tools.delivery "$SITE" release "$COMMIT" --operation "$OP" --qualific
 2. **停止。** 终止前核查元数据日志写回状态。固定等待时长不能证明写回完成。无法确认时保全记录，延期或按异常恢复预案执行。按[专项方案](m0.1-validation.md#seaweedfs-停机专项)复验主进程退出耗时，设置[终止宽限期](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/#hook-handler-execution)时另计 `preStop` 耗时。记录信号、退出码、各组件关闭及日志写回结果。超时停止自动操作，未确认旧实例停止前不得另启写实例。
 3. **重启与开放。** 包括故障自启，均须保持业务写入关闭。核对卷身份、实例、配置和启动日志。通过 S3 读回受保护样本并校验长度和摘要，复核授权、分段、版本和绑定。用隔离样本验证写入与拒绝路径。异常退出、写回未完成、需要重放或结果不明时，转入[异常恢复](recovery.md#对象存储异常恢复)。核验通过、未决项处理完毕并确认维护结束后才恢复业务。
 
+#### 值守命令
+
+[存储维护入口](../tools/delivery/storage.py)只控制准入和审计，不发起存储停启。私有站点 JSON 使用同一 `site` 与 `records`。在 `storage` 中登记原实例 UID `instance`、已核实的服务配置摘要 `service`、`volume.path` 和 `volume.identity`、`endpoint`、暂存桶 `stage`、正式桶 `bucket`、观测命令数组 `observe`。用 `sample` 固定受保护版本的 `project`、`version`、清单摘要 `manifest` 和成员下标 `index`。设置 `PG_DSN`，复查时 `WB_STORAGE_READER` 指向只含 `accessKey` 与 `secretKey` 的受限文件，须能列举和读取两桶及相关分段。
+
+1. 用唯一 ID 依次执行 `python -m tools.delivery.storage "$SITE" drain --operation "$OP"` 和同形式的 `close`。暂停自动发布，持久记录维护归属。恢复点占用、尚有实例、未释放任务、分段、未决对象、回收或授权未到期时不能交接。只在交接前且原实例健康时允许 `defer` 撤回。
+2. 由独立的站点观测命令核对实际卷、唯一实例、就绪和可写性，返回原样的 `target` 与 `context`、实测 `instance` 和证据。交接还要求请求和分段均已排空、元数据写回已确认。缺证据则 `handoff --attended` 拒绝交接。人工维护后 `reopen --attended` 要求不同的新实例、旧实例确已停止、正常关闭及无重放证据、绑定核对、隔离写入和越权拒绝均通过。核对字段见[维护测试](../tests/integration/requests/test_site_storage.py)，测试夹具不能作为现场观测。
+3. 异常情况保持关闭。按[对象存储异常恢复](recovery.md#对象存储异常恢复)独立执行 `python -m tools.recovery inspect --config "$RECOVERY" > "$AUDIT"`，核对引用、日志、摘要、授权和未决差异。观测方将审计文件 SHA-256 作为 `review` 绑定到此次操作与实例。使用原 ID 执行 `recover --attended --audit "$AUDIT"`，工具在锁内重新盘点业务表和对象，核对边界并完整读回样本，确认后才开放。中断时保留同一配置、操作和决定，按 `pending.phase` 复核后续办。完成后审计记录保存在 `storage-*.json`，下一次维护另取 ID 并更新原实例。
+
 ### 数据库迁移
 
 迁移随控制面版本交付。首装从空库初始化。升级前在隔离副本核对结构版本、迁移耗时及新旧应用读写。优先增加兼容结构，再切换读写，退出回退期且无旧任务依赖后才移除旧结构。由发布者在站点锁内单次执行并记录结果。
@@ -287,6 +321,8 @@ python3 -m tools.delivery "$SITE" release "$COMMIT" --operation "$OP" --qualific
 ### 工具自身更新
 
 由已确认的工具版本构建候选。首次安装使用离线介质内固定摘要的引导版本。在隔离副本上用受影响的历史记录核对读取、目标操作、中断恢复及旧版接管。无未决操作时单独切换运维节点的工具摘要，保留上一可用摘要。更新失败恢复原引用。无法读取待办时保留现场，停止自动交付。候选不能自行批准晋升，恢复工具须能在应用不可用时启动。
+
+在已确认的版本中运行 `python -m tools.delivery "$SITE" switch-tool --tool "$NEXT"`。站点的 `tool_check` 接收 `WB_TARGET` 中的新旧工具摘要、接管标记与现役、回退键。在独立副本验证两个入口、中断与旧版接管，原样返回 `tested` 和对应的布尔 `delivery`、`recovery`、`interruption`、`fallback`，附非空证据。未决交付或恢复点操作期间禁止切换。新版无法启动时，由上次已确认的旧版运行 `takeover --tool "$PREVIOUS"`，只允许切回保留的前任摘要，核对工具与站点后再授权。
 
 ## 发布事务
 
