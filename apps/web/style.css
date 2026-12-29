@@ -112,6 +112,11 @@ textarea:focus {outline:2px solid #00786b}
 .library .record em {display:inline-block}
 
 .safeguards .grid {grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr))}
+.coverage {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px}
+.coverage button {display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:4px 8px; padding:12px; font-size:14px; background:#f5f8f8; border:1px solid transparent; margin:0}
+.coverage button[aria-pressed=true], .coverage button:hover {border-color:currentColor; background:#fff}
+.coverage b {font-size:20px; font-variant-numeric:tabular-nums}
+@media(max-width:800px){.coverage {grid-template-columns:repeat(2,minmax(0,1fr))}}
 .receipt-row {display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); align-items:center; gap:16px; padding:16px 0; border-top:1px solid #e1e9e9}
 .receipt-row code {display:block; font-size:12px; color:#5b7074; margin-top:4px}
 .receipt {display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; margin-block:6px; font-size:14px}
