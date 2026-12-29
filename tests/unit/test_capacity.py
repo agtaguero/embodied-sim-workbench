@@ -63,3 +63,33 @@ def test_one_filesystem_serializes_reservations_and_survives_restart(tmp_path, m
         store.reserve("prepare", {"cache": 2})
     with pytest.raises(FileExistsError):
         store.initialize()
+
+
+def test_dataset_scratch_is_reserved_on_top_of_fixed_cpu_peak(tmp_path, monkeypatch):
+    from workbench.storage.capacity import DispatchBudget
+
+    tmp_path.chmod(0o700)
+    budget = DispatchBudget(
+        dict(
+            root=tmp_path,
+            volumes=dict(
+                output=dict(
+                    path=str(tmp_path),
+                    identity=identity(tmp_path),
+                    reserve=10,
+                    runtime=0,
+                    eviction=0,
+                )
+            ),
+            peaks={"cpu": {"output": 20}},
+        )
+    )
+    budget.store.initialize()
+    monkeypatch.setattr("os.statvfs", lambda p: SimpleNamespace(f_flag=0, f_frsize=1, f_bavail=100))
+    with pytest.raises(Full):
+        budget.reserve("too-big", "cpu", None, 71)
+    budget.reserve("delivery", "cpu", None, 70)
+    with pytest.raises(Full):
+        budget.reserve("another", "cpu", None)
+    budget.release("delivery")
+    assert budget.peaks == {"cpu": {"output": 20}}

@@ -233,6 +233,10 @@ def test_cancellation_during_copy_preserves_committed_prefix(site, running, monk
 
 @pytest.mark.parametrize("omit_picture", [True, False])
 def test_snapshot_round_trip(site, running, omit_picture):
+    publish_snapshots(site, running, omit_picture)
+
+
+def publish_snapshots(site, running, omit_picture=False):
     from zipfile import ZipFile
 
     restored = {}

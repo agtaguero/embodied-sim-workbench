@@ -20,8 +20,9 @@ from contracts.api import CreateRun, Upload
 from contracts.api.trial import Trial
 from contracts.execution import Assignment, Binding
 from workbench.access import Denied, User, member
+from workbench.datasets.service import for_run
 from workbench.execution import cluster
-from workbench.execution.inspection import inspection
+from workbench.execution.inspection import inspection, valid_cpu
 from workbench.resources.versions import Registry
 from workbench.storage.content import Entry
 from workbench.storage.database import Database
@@ -142,8 +143,12 @@ def application():
         pinned = row["site"]
         inputs = pinned.bundle(request)
         native = pinned.native(request)
-        if not request.requirements.gpus and request != inspection(pinned, request.sources[0]):
-            raise Denied
+        plan = None
+        if not request.requirements.gpus:
+            with db.session() as conn:
+                plan = for_run(conn, config.project, row["run_id"])
+            if not valid_cpu(pinned, request, plan):
+                raise Denied
         task = Assignment(
             schema_version="execution/1",
             kind="task",
@@ -160,6 +165,7 @@ def application():
             "task": task,
             "retain": pinned.retained(request) if request.requirements.gpus else (),
             **({"recipe": native.recipe} if native else {}),
+            **({"dataset": plan} if plan else {}),
             "bundle": inputs.digest(),
             "sizes": {f.path: f.size for f in inputs.files.members},
         }

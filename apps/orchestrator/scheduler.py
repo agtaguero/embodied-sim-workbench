@@ -13,8 +13,9 @@ from apps.orchestrator.device import Device
 from apps.orchestrator.trial import authorize, release, watch
 from contracts.api.trial import Trial
 from workbench.access import Denied
+from workbench.datasets.service import for_run
 from workbench.execution import cluster, queue
-from workbench.execution.inspection import inspection
+from workbench.execution.inspection import valid_cpu
 from workbench.execution.jobs import Startup, specification
 from workbench.storage.capacity import DispatchBudget, Full
 from workbench.storage.database import Database
@@ -91,9 +92,10 @@ class Scheduler:
                     return
             try:
                 request = authorize(db, key)
+                dataset = None if row["gpu"] else for_run(db, *key)
                 if row["gpu"]:
                     site.retained(request)
-                elif request != inspection(site, request.sources[0]):
+                elif not valid_cpu(site, request, dataset):
                     raise ValueError("invalid CPU recipe")
             except (Denied, ValueError):
                 queue.finish(db, key, preparation, "input-withdrawn")
@@ -115,6 +117,7 @@ class Scheduler:
                 attempt,
                 preparation,
                 data=not row["gpu"],
+                dataset=bool(dataset),
                 start=start,
                 production=production,
             )
@@ -126,7 +129,8 @@ class Scheduler:
             }
             if self.budget:
                 try:
-                    self.budget.reserve(attempt, lane, production or site)
+                    extra = dataset.workspace_bytes() if dataset else 0
+                    self.budget.reserve(attempt, lane, production or site, extra)
                 except Full:
                     return
             db.execute(

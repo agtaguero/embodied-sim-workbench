@@ -8,8 +8,9 @@ from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -92,21 +93,43 @@ def gateway(client, origin, preview, dist, peer):
     def frame(run_id: Id):
         return proxy("GET", f"runs/{run_id}/preview")
 
-    @app.post("/api/runs/{run_id}/control")
-    async def send(run_id: Id, request: Request):
+    async def limited_json(request, limit):
         if request.headers.get("content-type") != "application/json":
             raise HTTPException(415)
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > 2048:
+            if len(body) + len(chunk) > limit:
                 raise HTTPException(413)
             body.extend(chunk)
+        return dict(content=bytes(body), headers={"Content-Type": "application/json"})
+
+    @app.post("/api/runs/{run_id}/control")
+    async def send(run_id: Id, request: Request):
         return await run_in_threadpool(
-            proxy,
-            "POST",
-            f"runs/{run_id}/control",
-            content=bytes(body),
-            headers={"Content-Type": "application/json"},
+            proxy, "POST", f"runs/{run_id}/control", **await limited_json(request, 2048)
+        )
+
+    @app.get("/api/datasets")
+    def datasets():
+        return proxy("GET", "datasets")
+
+    @app.get("/api/datasets/{version}")
+    def dataset(version: Id, sha256: Sha256):
+        return proxy("GET", "datasets/" + version, params={"sha256": sha256})
+
+    @app.put("/api/datasets/{kind}/{key}")
+    async def compose(kind: Literal["quality", "export"], key: Id, request: Request):
+        return await run_in_threadpool(
+            proxy, "PUT", f"datasets/{kind}/{key}", **await limited_json(request, 65536)
+        )
+
+    @app.put("/api/datasets/{version}/protection/selection")
+    def protection(version: Id, sha256: Sha256, enabled: bool):
+        result = client.get(f"/v1/projects/{project}/datasets/{version}", params={"sha256": sha256})
+        if not result.is_success or not result.json()["export"]:
+            raise HTTPException(404)
+        return proxy(
+            "PUT", f"versions/{version}/protection", params={"sha256": sha256, "enabled": enabled}
         )
 
     @app.get("/api/runs")
@@ -178,11 +201,27 @@ def gateway(client, origin, preview, dist, peer):
         members = data["manifest"]["members"]
         if not 0 <= index < len(members) or sha256 != data["version"]["sha256"]:
             raise HTTPException(404)
-        video = members[index]["path"].endswith(".mp4")
+        path = members[index]["path"]
+        if path == "dataset.zip":
+            request = client.build_request(
+                "GET",
+                f"/v1/projects/{project}/versions/{version}/members/{index}",
+                params={"sha256": sha256},
+            )
+            response = client.send(request, stream=True)
+            if not response.is_success:
+                response.close()
+                raise HTTPException(response.status_code)
+            return StreamingResponse(
+                response.iter_bytes(1024**2),
+                media_type="application/zip",
+                background=BackgroundTask(response.close),
+                headers={"Content-Length": str(members[index]["size"])},
+            )
         return proxy(
             "GET",
             f"versions/{version}/members/{index}",
-            "video/mp4" if video else "application/octet-stream",
+            "video/mp4" if path.endswith(".mp4") else "application/octet-stream",
             params={"sha256": sha256},
         )
 

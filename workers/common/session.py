@@ -34,7 +34,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(path, method="GET", body=None):
+def _open(path, method, body):
     # Projected tokens rotate. Never forward the bearer to a returned object URL.
     headers = {
         "Authorization": "Bearer " + TOKEN.read_text().strip(),
@@ -47,7 +47,17 @@ def request(path, method="GET", body=None):
         urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile="/trust/api.crt")),
         NoRedirect(),
     )
-    with opener.open(req, timeout=90) as response:
+    return opener.open(req, timeout=90)
+
+
+def download(path, output):
+    with _open(path, "GET", None) as response:
+        while chunk := response.read(1024 * 1024):
+            output.write(chunk)
+
+
+def request(path, method="GET", body=None):
+    with _open(path, method, body) as response:
         return json.load(response)
 
 

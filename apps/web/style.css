@@ -85,3 +85,26 @@ textarea:focus {outline:2px solid #00786b}
 .axes button:active:not(:disabled) {background:#006d63; color:white}
 @media(max-width:860px){.recipes, .recorder {grid-template-columns:1fr}.recorder figure {width:300px}}
 @media(max-width:560px){.axes {grid-template-columns:repeat(4,1fr)}nav button{padding:8px 6px;font-size:14px}}
+
+.library {align-items:start; overflow-wrap:anywhere}
+.library .filters, .library .field {display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:20px 0 8px}
+.library input:not([type=checkbox]), .library select {color:inherit; font:inherit; font-weight:400; width:auto; max-width:100%; min-width:0; height:auto; border:1px solid #c7d7d5; border-radius:8px; padding:9px 12px; background:white}
+.library input:not([type=checkbox]) {flex:1 1 200px}
+.library .records {max-height:440px; overflow-y:auto; margin-top:16px; border-block:1px solid #e1e9e9}
+.library .record {margin:0; padding:14px 8px; font-weight:400; align-items:flex-start; gap:14px}
+.library .record input {flex:none; margin-top:3px}
+.library .record + .record {border-top:1px solid #e1e9e9}
+.library .record:has(:checked), .library .protection {background:#eef8f5}
+.library .record span, .library .record small {display:block}
+.library .record small, .library .history code {font-size:12px; margin-top:4px}
+.library .evidence, .library .warning, .library em {font-size:14px; margin-top:5px; color:#006d63}
+.library em {margin-left:10px; font-style:normal; font-weight:600}
+.library .warning {color:#a33a25}
+.library .controls {align-items:center}
+.library .row {flex-wrap:wrap; gap:6px; text-align:left}
+.library .row code {width:100%}
+.library .protection {margin-top:20px; padding:20px; border-radius:12px}
+.library .protection button {width:auto; margin-top:12px}
+.library h2 {flex-wrap:wrap; gap:6px}
+.results.library > a, .library details {display:inline-block; margin-block:12px}
+.library details {display:block}

@@ -46,3 +46,24 @@ test('distinguish native demonstrations from inspection and scoring', () => {
   assert.equal(taskName(true,'operator'),'在线示范')
   assert.equal(taskName(true,'policy'),'LIBERO 评测')
 })
+
+import {blocked} from './run.ts'
+test('quality, delivery and inspection have distinct labels', () => {
+  assert.equal(taskName(false,'script','quality'),'轨迹质检')
+  assert.equal(taskName(false,'script','export'),'数据集交付')
+  assert.equal(taskName(true,'script','export'),'原生生成')
+})
+test('only a single copy may be exported and split, layout and checks must agree', () => {
+  const rows = ['A','B','C'].map(trajectory_id=>({trajectory_id,layout:'common'}))
+  const checks = ['a','a','b'].map(fingerprint=>({fingerprint,split:'train',issues:[]}))
+  assert.ok(blocked(rows,checks,[]))
+  assert.match(blocked(rows,checks,[1,0]),/重复/)
+  assert.equal(blocked(rows,checks,[2,1]),'')
+  checks[1].split='eval'
+  assert.match(blocked(rows,checks,[2,1]),/划分/)
+  checks[1].split='train'
+  rows[2].layout='other'
+  assert.match(blocked(rows,checks,[2,1]),/频率/)
+  checks[0].issues=['alignment']
+  assert.match(blocked(rows,checks,[0]),/异常/)
+})

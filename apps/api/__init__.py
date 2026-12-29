@@ -14,12 +14,14 @@ from pydantic import BeforeValidator
 
 from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
+from contracts.api.datasets import Export, Inspect
 from contracts.api.production import Control, Preview
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
 from workbench.benchmarks.production import catalog
+from workbench.datasets import service as datasets
 from workbench.execution import queue, retention, runs
-from workbench.execution.inspection import inspection
+from workbench.execution.inspection import dataset_request, inspection
 from workbench.execution.interaction import Sessions
 from workbench.resources.versions import Registry
 from workbench.storage.content import Mismatch
@@ -122,8 +124,10 @@ def create_app(
         return {"queued": version_id}
 
     @router.put("/versions/{version_id}/protection")
-    def protect(project: Id, version_id: Id, enabled: bool, auth: Auth) -> Inventory:
-        return registry.change(project, auth(), version_id, protect=enabled)
+    def protect(
+        project: Id, version_id: Id, enabled: bool, auth: Auth, sha256: Sha256 | None = None
+    ) -> Inventory:
+        return registry.change(project, auth(), version_id, protect=enabled, expected=sha256)
 
     @router.put("/uploads/{upload_id}")
     def reserve(
@@ -202,6 +206,44 @@ def create_app(
                 db, (project, run_id), auth(), body.attempt, worker=True
             )
         return channel.exchange(body, reason)
+
+    @router.get("/datasets")
+    def library(project: Id, auth: Auth):
+        with registry.database.session() as db, db.transaction():
+            return datasets.catalog(db, project, auth())
+
+    @router.get("/datasets/{version_id}")
+    def dataset_version(project: Id, version_id: Id, sha256: Sha256, auth: Auth):
+        with registry.database.session() as db, db.transaction():
+            return datasets.details(
+                db, project, auth(), Version(version_id=version_id, sha256=sha256)
+            )
+
+    def submit_dataset(project, key, auth, resolve, body):
+        if not site or not site.recipe or site.inputs.project != project:
+            raise Missing
+        actor = auth()
+        with registry.database.session() as db, db.transaction():
+            member(db, project, actor, "write")
+            plan = resolve(db, project, body)
+            return queue.enqueue(
+                db, project, actor, key, dataset_request(site, plan), site, dataset=plan
+            )
+
+    @router.put("/datasets/quality/{key}")
+    def quality(project: Id, key: Id, body: Annotated[Inspect, wire(Inspect)], auth: Auth) -> Run:
+        return submit_dataset(project, key, auth, datasets.inspect_plan, body)
+
+    @router.put("/datasets/export/{key}")
+    def export(project: Id, key: Id, body: Annotated[Export, wire(Export)], auth: Auth) -> Run:
+        return submit_dataset(project, key, auth, datasets.export_plan, body)
+
+    @router.get("/dataset-inputs/{index}/{part}", response_class=StreamingResponse)
+    def dataset_member(
+        project: Id, index: int, part: int, auth: Auth, stream: Annotated[BinaryIO, Depends(buffer)]
+    ):
+        datasets.input_member(registry, project, auth, index, part, stream)
+        return StreamingResponse(chunks(stream), media_type="application/octet-stream")
 
     @router.put("/inspections/{key}")
     def inspect_file(project: Id, key: Id, body: Version, auth: Auth) -> Run:
