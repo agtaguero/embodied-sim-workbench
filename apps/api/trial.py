@@ -177,6 +177,7 @@ def application():
             **({"dataset": plan} if plan else {}),
             "bundle": inputs.digest(),
             "sizes": {f.path: f.size for f in inputs.files.members},
+            **({"inventory": inputs.inventory} if inputs.inventory else {}),
         }
 
     @app.get("/boundary")

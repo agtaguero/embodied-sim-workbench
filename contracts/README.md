@@ -79,7 +79,8 @@
 [固定闭环试验](api/trial.py)从 `GET /trial` 取得 `default` 和 `selected` 两种样例模板。准备和执行 Pod 均由[服务端](../apps/api/trial.py)复查投射令牌，等待绑定时返回 425。
 
 - 准备 Pod 用 `GET /preparation?include_inputs=true` 取得 Pod UID（`pod`）、输入摘要（`key`）和 [Inputs](api/trial.py) 快照（`inputs`）。后台任务使用入队时保存的模板，前台单次试验使用该次站点模板。访问原件或缓存前，须核对 Pod UID，且快照摘要、`key` 与 Job 固定的 `BUNDLE_KEY` 三者一致。省略参数时仅返回 `pod` 和 `key`，兼容已派发的旧准备进程。
-- 执行 Pod 从 `GET /instance` 取得绑定、留存项和本地核对信息，按任务另取 `recipe`、`dataset` 或 RoboTwin 评测的 `start_seed`。仿真与策略间的[本机连接](../workers/common/session.py)按段发送，每段以四字节大端长度开头，长度为 1 字节至 1 MiB。提前断开时结束会话。
+- 执行 Pod 从 `GET /instance` 取得绑定、留存项和本地核对信息，按任务另取 `recipe`、`dataset` 或 RoboTwin 评测的 `start_seed`。使用[环境索引](api/trial.py)时，响应另含 `inventory`，仅给出索引文件记录和成员总字节数。`sizes` 仍只列直接成员。先更新 API，再启用新版仿真角色，才能按绑定的环境摘要核验本地索引，逐项检查路径、类型和长度。CPU 准备时校验所有文件内容。执行时发现缺件以 44 退出，后台调度对每个运行的输入或镜像缺失合计最多自动重备一次。
+- 仿真与策略间的[本机连接](../workers/common/session.py)按段发送，每段以四字节大端长度开头，长度为 1 字节至 1 MiB。提前断开时结束会话。
 - [LIBERO 固定闭环](../workers/benchmarks/libero.py)的观测头后跟 OpenPI 客户端编码的载荷，动作响应沿用同一游标。按回合发送 `batch` 或整次发送 `finish`。
 - [原生评测](../workers/common/evaluation.py)使用独立报文。JSON 头含实例绑定、回合索引、控制步、指令和逐段摘要。按基准形状发送小端浮点状态与 RGB8 图像。JSON 响应回传观测头摘要和动作矩阵。[策略端](../workers/policies/evaluate.py)按协议种子、回合索引和控制步初始化 PCG64 噪声，按槽检查指令和游标。[仿真端](../workers/benchmarks/evaluate.py)按批发送 `seal` 及有序的原生 JSON 摘要，策略端核对后启动 CPU 发布进程。发布后还有工作时经 `GET /boundary` 核对下一工作项，可继续则回复 `continue`。本次实例结束时回复 `committed`，由仿真端发送 `stop`。
 - [原生生产](../workers/benchmarks/produce.py)由仿真端写入共享目录，最后原子改名生成 `sealed`。[数据端](../workers/data/production.py)收到 `yield` 时退出，否则核对原生 JSON 的摘要、实例和配方再转换发布。封口标记只用于实例内交接。
