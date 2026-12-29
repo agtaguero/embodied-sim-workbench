@@ -10,6 +10,8 @@ from workers.common.session import canonical, digest, receive, send
 def case_for(task, index, start_seed=None):
     cfg = task["config"]
     plan = cfg["evaluation"]
+    if type(index) is not int or not 0 <= index < len(cfg["work"]):
+        raise ValueError("invalid native episode index")
     item = cfg["work"][index]
     case = dict(
         plan["scenario"],
@@ -18,8 +20,12 @@ def case_for(task, index, start_seed=None):
         weights=cfg["policy"]["weights"]["sha256"],
     )
     if plan["benchmark"] == "robotwin":
-        if start_seed is None:
-            raise ValueError("missing RoboTwin seed cursor")
+        if (
+            type(start_seed) is not int
+            or not 100000 + index <= start_seed < 105000
+            or (index == 0 and start_seed != 100000)
+        ):
+            raise ValueError("invalid RoboTwin seed cursor")
         case["start_seed"] = start_seed
     return case
 
@@ -40,7 +46,7 @@ def shape(key):
     }
 
 
-def query(stream, task, index, step, obs):
+def query(stream, task, index, step, obs, *, on_ready=None):
     cfg = task["config"]
     provider = cfg["evaluation"]["benchmark"]
     layout = shape(provider)
@@ -76,13 +82,20 @@ def query(stream, task, index, step, obs):
     )
     if len(header) > 65536:
         raise ValueError("oversize observation header")
+    # Report this role's readiness only once there is a complete native input,
+    # before waiting on the peer's model load or its first compiled inference.
+    if on_ready is not None:
+        on_ready()
     send(stream, header)
     for data in frames:
         send(stream, data)
     reply = json.loads(receive(stream))
-    actions = np.asarray(reply.pop("actions"), dtype=np.float64)
+    if not isinstance(reply, dict) or set(reply) != {"observation", "actions"}:
+        raise ValueError("malformed policy response")
+    actions = np.asarray(reply["actions"])
     if (
-        reply != {"observation": digest(header)}
+        reply["observation"] != digest(header)
+        or actions.dtype.kind != "f"
         or actions.shape != (cfg["policy"]["horizon"], len(cfg["layout"]["actions"]))
         or not np.isfinite(actions).all()
     ):
@@ -93,7 +106,12 @@ def query(stream, task, index, step, obs):
 def decode(stream, provider, header):
     fields = shape(provider)
     prompt = header["prompt"]
-    if not isinstance(prompt, str) or not prompt.strip() or len(header["frames"]) != len(fields):
+    if (
+        not isinstance(prompt, str)
+        or not prompt.strip()
+        or not isinstance(header["frames"], list)
+        or len(header["frames"]) != len(fields)
+    ):
         raise ValueError("invalid native input")
     obs = {"prompt": prompt}
     for i, (key, dims) in enumerate(fields.items()):

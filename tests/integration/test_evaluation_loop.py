@@ -67,10 +67,16 @@ def test_stream_seal_readback_and_resume(
     layout = cfg.layout
     retained = [cfg.work[keep].work_id]
     history = []
+    simulator_events = []
+    monkeypatch.setattr(
+        "workers.benchmarks.evaluate.event",
+        lambda name, **fields: simulator_events.append(name),
+    )
     events = []
     clock = 1_000_000_000 // layout.fps
 
     def infer(obs, *, noise):
+        assert simulator_events.count("ready") == 1
         expected = np.random.Generator(np.random.PCG64([seed, len(events), 0])).standard_normal(
             (cfg.policy.horizon, 32), dtype=np.float32
         )
@@ -82,6 +88,8 @@ def test_stream_seal_readback_and_resume(
         i = case["index"]
         name = case["work_id"]
         prompt = "native prompt " + str(i)
+        if not i:
+            assert not simulator_events
         obs = {
             name: np.ones(dims, dtype=np.float32 if len(dims) == 1 else np.uint8)
             for name, dims in shape(provider).items()
@@ -166,6 +174,7 @@ def test_stream_seal_readback_and_resume(
             right.close()
             thread.result(timeout=20)
     results = [row for batch in history for row in batch.results]
+    assert simulator_events == ["ready"] + ["episode"] * count
     assert len(results) == count and history[-1].next_work_id is None
     assert events == [r.measurement.instruction for r in results]
     assert len(history) == (1 if count == 20 else count)
@@ -187,7 +196,7 @@ def test_wire_rejects_wrong_cameras_bad_bytes_and_bad_action(task, staged_evalua
         a.settimeout(1)
         b.settimeout(1)
         with pytest.raises(ValueError, match="incomplete"):
-            query(a, task, 0, 0, {"prompt": "go"})
+            query(a, task, 0, 0, {"prompt": "go"}, on_ready=pytest.fail)
         send(a, b"changed")
         with pytest.raises(ValueError, match="changed"):
             decode(b, "libero", {"prompt": "go", "frames": [sha256(b"x").hexdigest()] * 3})
