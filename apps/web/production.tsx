@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
+import {receipts} from './receipts.ts'
 import {control, read, releaseAxis, type Frame, type Run} from './run.ts'
 
 type Option = {
@@ -6,21 +7,31 @@ type Option = {
   recipe: {task: string; revision: string; seed: number; limit: number; recording_seconds: number|null; parent: string|null} | null
 }
 
-export function Production({open}: {open: (run: string)=>void}) {
+export function Production({open,revision}: {open: (run: string)=>void; revision:string}) {
   const [options,setOptions] = useState<Option[]>()
-  const [pending,setPending] = useState<{digest: string; key: string}>()
+  const [book] = useState(()=>receipts('production:'+revision))
+  const [pending,setPending] = useState(book.read)
+  const mounted=useRef(false)
   const [error,setError] = useState('')
   const [busy,setBusy] = useState(false)
   useEffect(()=>{
+    mounted.current=true
     read<Option[]>('/api/production').then(setOptions).catch(()=>setError('暂时无法加载站点配置。'))
+    return ()=>{mounted.current=false}
   },[])
   async function create(digest: string) {
-    const request=pending ?? {digest,key:crypto.randomUUID()}
+    if (busy || pending && pending.body!==digest) return
+    const request=pending ?? {body:digest,key:crypto.randomUUID()}
+    book.remember(request)
     setBusy(true)
     setError('')
     setPending(request)
     try {
-      const run=await read<Run>('/api/production/'+request.digest+'/'+request.key,{method:'PUT'})
+      const run=await read<Run>('/api/production/'+digest+'/'+request.key,{method:'PUT'})
+      if (!mounted.current) return
+      if (!/^[0-9a-f]{32}$/.test(run.run_id)) throw Error()
+      book.clear(request.key)
+      setPending(undefined)
       open(run.run_id)
     } catch {
       setError('尚未确认提交，请核对站点状态并重试原请求。')
@@ -31,6 +42,10 @@ export function Production({open}: {open: (run: string)=>void}) {
     <h1>数据生产</h1>
     <p className="instruction">每次生成一条训练示范。保留原生文件、判定和转换后的轨迹。</p>
     {error && <p role="alert">{error}</p>}
+    {pending && !busy && <div className="note">
+      <p>上次请求 <code>{pending.key}</code> 可能已受理。重试会沿用原编号，清除编号不会取消任务。</p>
+      <button className="mode" onClick={()=>{book.clear(pending.key);setPending(undefined);setError('')}}>已核对任务列表，清除编号</button>
+    </div>}
     {!options && !error && <p>正在查询可用任务…</p>}
     <div className="recipes">{options?.map(({id,name,operation,recipe,digest,reason})=>
       <section key={id}>
@@ -45,8 +60,8 @@ export function Production({open}: {open: (run: string)=>void}) {
             <dt>单条上限</dt><dd>{recipe.limit} 步{id==='libero' && ' · 仿真 '+recipe.limit/20+' 秒'}</dd>
           </dl>
           <p className="note">{id==='libero' ? '进入预览后开始录制。空闲 5 分钟将释放设备。' : '后台运行，可在任务列表查看进度。'}</p>
-          <button disabled={busy || !!pending && pending.digest!==digest} onClick={()=>create(digest)}>
-            {pending?.digest===digest ? busy ? '正在提交…' : '重试原请求' : id==='libero' ? '申请预览' : '提交生成'} <span>→</span>
+          <button disabled={busy || !!pending && pending.body!==digest} onClick={()=>create(digest)}>
+            {pending?.body===digest ? busy ? '正在提交…' : '重试原请求' : id==='libero' ? '申请预览' : '提交生成'} <span>→</span>
           </button>
         </> : <p className="note">{reason}</p>}
       </section>

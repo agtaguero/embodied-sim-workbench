@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
+import {receipts} from './receipts.ts'
 import {read, status} from './run.ts'
 import {
   comparisonRows, conditions, coverage, elapsed, groupTitle, initial, names, plan, prepare, scenarioKey, submitEvaluation,
@@ -148,21 +149,27 @@ function Scenarios({bench,draft,change,result}:Configure) {
   </section>
 }
 
-function Review({result,selection,request,close,open}:{
+function Review({result,selection,request,book,close,open}:{
+  book:ReturnType<typeof receipts>
   result:Plan; selection:Selection; request:ReturnType<typeof prepare>; close:()=>void; open:OpenReport
 }) {
   const dialog=useRef<HTMLDialogElement>(null)
   const {key}=request
   const [busy,setBusy]=useState(false)
-  const [error,setError]=useState('')
+  const [error,setError]=useState(()=>book.read()?.key===key?'上次提交结果未确认，请核对原编号或重试原请求。':'')
   const [blocked,block]=useState(false)
   useEffect(()=>{dialog.current?.showModal()},[])
   async function submit() {
     setBusy(true)
     setError('')
+    book.remember(request)
     const reply=await submitEvaluation(request)
+    if (!dialog.current) return
     setBusy(false)
-    if (reply.accepted) return open(key)
+    if (reply.accepted) {
+      book.clear(key)
+      return open(key)
+    }
     block(reply.blocked)
     setError(reply.blocked
       ? '本次提交受阻。请先按编号核对是否已受理，再检查权限、站点状态和可用配置。'
@@ -189,7 +196,9 @@ function Review({result,selection,request,close,open}:{
   </dialog>
 }
 
-function Settings({bench,draft,change,result,open}:Configure & {open:OpenReport}) {
+function Settings({bench,binding,draft,change,result,open}:Configure & {binding:string|null;open:OpenReport}) {
+  const [book]=useState(()=>receipts('evaluation:'+binding+':'+bench.id))
+  const [pending,update]=useState(book.read)
   const [review,verify]=useState(false)
   const [request,setRequest]=useState<ReturnType<typeof prepare>>()
   const {selected,programs,profiles,max,selection,reason}=result
@@ -198,7 +207,7 @@ function Settings({bench,draft,change,result,open}:Configure & {open:OpenReport}
   const limit=draft.scope==='all'?target?.repetitions ?? max:Number(draft.count)
   function check() {
     if (!selection) return
-    setRequest(prepare(selection,request))
+    setRequest(prepare(selection,pending ?? request))
     verify(true)
   }
   return <section className="settings">
@@ -247,10 +256,17 @@ function Settings({bench,draft,change,result,open}:Configure & {open:OpenReport}
         <p className="warning">{reason===bench.reason?'所选条件暂不可运行':reason}</p>}
     </div>
     <p className="note">所有回合均保留原生计分与录像。</p>
-    <button className="primary" disabled={!selection} onClick={check}>
+    {pending && <div className="note">
+      <p>上次提交结果未确认。原编号 <code>{pending.key}</code> 仅用于相同设置。清除编号不会取消任务。</p>
+      <div className="controls">
+        <button className="quiet" onClick={()=>open(pending.key)}>按编号核对</button>
+        <button className="quiet" onClick={()=>{book.clear(pending.key);update(undefined);setRequest(undefined)}}>已核对，清除编号</button>
+      </div>
+    </div>}
+    <button className="primary" disabled={!selection || !!pending && pending.body!==JSON.stringify(selection)} onClick={check}>
       {result.full?'核对完整协议':'核对评测'}<span aria-hidden="true">→</span>
     </button>
-    {review && request && selection && <Review request={request} result={result} selection={selection} open={open} close={()=>verify(false)}/>}
+    {review && request && selection && <Review request={request} book={book} result={result} selection={selection} open={open} close={()=>{update(book.read());verify(false)}}/>}
   </section>
 }
 
@@ -262,7 +278,7 @@ function Planner({bench,binding,open}:{bench:Benchmark;binding:string|null;open:
     {bench.reason && <p className="warning">{bench.reason}</p>}
     <div className="planner">
       <Scenarios {...settings}/>
-      <Settings {...settings} open={open}/>
+      <Settings {...settings} binding={binding} open={open}/>
     </div>
   </>
 }
