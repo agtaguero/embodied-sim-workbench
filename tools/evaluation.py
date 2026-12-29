@@ -2,13 +2,14 @@
 
 import argparse
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 
 from pydantic import Field
 
 from contracts import Contract, Id, Sha256
-from contracts.api import Manifest, Upload
+from contracts.api import External, Manifest, Upload
 from contracts.api.evaluation import Provider
 from contracts.api.trial import DigestImage, Inputs, Inventory, Profile, Trial
 from contracts.artifacts import Member
@@ -55,6 +56,14 @@ def seal(path, payload):
         with path.open("xb") as stream:
             stream.write(payload)
     return path
+
+
+class Launch(Contract):
+    role: Id
+    image: DigestImage
+    code: Sha256
+    protocol: Sha256
+    materials: Sha256
 
 
 def stage(site, catalog, root, config, item):
@@ -116,14 +125,6 @@ def stage(site, catalog, root, config, item):
     )
     launches = {}
     for role in ("policy", "benchmark"):
-
-        class Launch(Contract):
-            role: Id
-            image: DigestImage
-            code: Sha256
-            protocol: Sha256
-            materials: Sha256
-
         launches[role] = spec(
             role,
             Launch(
@@ -149,6 +150,61 @@ def stage(site, catalog, root, config, item):
     return profile
 
 
+def register(db, candidate, catalog, *, owner, origin, active):
+    """Register only the checked evaluation inputs. Retries revalidate previous entries."""
+    from workbench.access import Conflict, User, member
+    from workbench.resources.versions import Registry
+    from workbench.storage.content import Entry
+
+    project = candidate.inputs.project
+    entries = {}
+    versions = {}
+    for profile in candidate.evaluations:
+        validate(profile)
+        for ref in (
+            profile.protocol,
+            profile.environment,
+            profile.policy.weights,
+            profile.policy.normalization,
+            *profile.launches.values(),
+        ):
+            name = ref.version_id
+            row = catalog[name]
+            asset = Upload.model_validate_json(json.dumps(row["asset"]))
+            if (
+                ref != asset.manifest.version(name)
+                or row["project"] != project
+                or asset.kind != ("weights" if ref == profile.policy.weights else "material")
+                or not name.startswith("eval-")
+                or versions.get(name, ref) != ref
+            ):
+                raise ValueError("catalogue differs from evaluation binding")
+            entries[project, "trial", name] = Entry(Path(row["root"]), asset)
+            versions[name] = ref
+    if not entries:
+        raise ValueError("missing evaluated installation")
+    registry = Registry(db, entries, None)
+    actor = User(owner)
+
+    def identify():
+        with db.session() as session, session.transaction():
+            member(session, project, actor, "manage")
+            state = session.execute(
+                """SELECT origin::text, template FROM recovery_state
+              CROSS JOIN active_bindings WHERE project=%s AND hold IS NULL AND operation IS NULL""",
+                (project,),
+            ).fetchone()
+            if not state or (state["origin"], state["template"]) != (origin, active):
+                raise Conflict("unexpected database or active installation")
+        return actor
+
+    for name, ref in versions.items():
+        registry.register(
+            project, identify, name, External(library="trial", entry=name, sha256=ref.sha256)
+        )
+    return len(entries)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -156,7 +212,16 @@ def main():
     )
     parser.add_argument("--config", type=Path, default=Path("/config"))
     parser.add_argument("--inputs", type=Path, default=Path("/original"))
+    parser.add_argument(
+        "--register-as",
+        help="register candidate versions as an existing project owner, without switching the active template",
+    )
+    parser.add_argument("--origin", help="approved source database origin UUID")
+    parser.add_argument("--active", help="expected current site binding SHA-256")
     args = parser.parse_args()
+    guard = (args.register_as, args.origin, args.active)
+    if any(x is not None for x in guard) and not all(guard):
+        parser.error("registration requires --register-as, --origin and --active")
     config = args.config
     site = Trial.model_validate_json((config / "trial.json").read_bytes())
     catalog = json.loads((config / "catalog.json").read_bytes())
@@ -171,10 +236,23 @@ def main():
     )
     seal(config / "catalog.candidate.json", json.dumps(catalog, sort_keys=True).encode())
     seal(config / "trial.candidate.json", candidate.canonical_bytes())
+    registered = 0
+    if args.register_as:
+        from workbench.storage.database import Database
+
+        registered = register(
+            Database(os.environ["PG_DSN"]),
+            candidate,
+            catalog,
+            owner=args.register_as,
+            origin=args.origin,
+            active=args.active,
+        )
     print(
         json.dumps(
             dict(
                 previous=site.digest(),
+                registered=registered,
                 template=candidate.digest(),
                 profiles=[p.digest() for p in profiles],
             )
