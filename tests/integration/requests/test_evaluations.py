@@ -1,6 +1,7 @@
 """Exercise the public selection API and its scheduler and publication boundaries."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -36,6 +37,12 @@ from .test_scheduler import free, registered, trial_api
 def installed(site, enabled, staged_evaluation):
     install, records, _ = staged_evaluation
     profiles = tuple(install(enabled, name=name) for name in ("first", "second"))
+    with evaluation_api(site, enabled, profiles, records) as candidate:
+        yield candidate
+
+
+@contextmanager
+def evaluation_api(site, enabled, profiles, records):
     for name, row in records.items():
         asset = (
             Upload.model_validate(row["asset"])
@@ -211,6 +218,56 @@ def test_matrix_preserves_selected_task_and_weight_order_across_pages(site, inst
         (c.task, p.policy.weights.sha256, c.count) for c in cases for p in profiles
     ]
     assert len(report["native"]) == 2 and all(t["filled"] == 0 for t in report["native"])
+
+
+def test_schedule_full_protocols_from_public_catalog_without_dispatch(
+    site, enabled, staged_evaluation
+):
+    install, records, _ = staged_evaluation
+    seeds = {"libero": (7,), "robotwin": (0,), "robocasa": (7,), "robodojo": (0, 1, 2)}
+    profiles = tuple(
+        install(enabled, key, seed, f"{key}-{seed}")
+        for key, values in seeds.items()
+        for seed in values
+    )
+    with evaluation_api(site, enabled, profiles, records):
+        catalog = site.call("GET", "benchmarks")
+        assert {b["id"] for b in catalog["benchmarks"]} == set(seeds)
+        jobs = set()
+        for benchmark in catalog["benchmarks"]:
+            assert benchmark["reason"] is None
+            programs = benchmark["programs"]
+            body = Selection(
+                benchmark=benchmark["id"],
+                binding=catalog["binding"],
+                profiles=tuple(p["profiles"][0]["digest"] for p in reversed(programs)),
+                cases=tuple(
+                    Choice(group=s["group"], task=s["task"], seed=s["seed"], count=s["repetitions"])
+                    for p in programs
+                    for s in p["program"]["scenarios"]
+                ),
+            )
+            path = "evaluations/full-" + benchmark["id"]
+            receipt = site.call("PUT", path, body)
+            assert site.call("PUT", path, body) == receipt
+            jobs.update(receipt["runs"])
+            report = site.call("GET", path)
+            assert [r["run_id"] for r in report["runs"]] == receipt["runs"]
+            assert [(r["group"], r["task"], r["seed"]) for r in report["runs"]] == [
+                (c.group, c.task, c.seed) for c in body.cases
+            ]
+            assert sum(g["missing"] for g in report["groups"]) == benchmark["episodes"]
+            assert all(
+                row["missing"] == row["requested"] == row["maximum"]
+                and row["native_failures"] == 0
+                and row["success_rate"] is None
+                for row in report["runs"]
+            )
+            assert report["native"] and not any(t["filled"] for t in report["native"])
+        assert len(jobs) == sum(e["jobs"] for e in site.call("GET", "evaluations")) == 352
+    with site.db.session() as db:
+        assert db.execute("SELECT FROM native_jobs LIMIT 1").fetchone() is None
+        assert db.execute("SELECT FROM batches LIMIT 1").fetchone() is None
 
 
 def live(site, installed, db, *, count=1):
