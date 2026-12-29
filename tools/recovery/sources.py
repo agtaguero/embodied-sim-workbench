@@ -99,6 +99,11 @@ def check_profiles(site, business):
         ):
             raise ValueError(f"missing or changed {installation} version")
 
+    if site.recipe:
+        require(site.recipe, "material", "CPU recipe")
+    for request in (site.default, site.selected):
+        for ref, kind in run_inputs(request):
+            require(ref, kind, "base trial")
     for item in site.production:
         for ref, kind in run_inputs(item.request):
             require(ref, kind, "production")

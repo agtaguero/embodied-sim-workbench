@@ -697,6 +697,48 @@ def test_damage_capacity_and_missing_object(site, pair):
         backup.verify(pair.target, "one", first)
 
 
+def test_active_trial_requires_cpu_and_example_inputs(site, pair, enabled, monkeypatch):
+    """A current installation must accept new jobs even when no task has used it yet."""
+    from tools.recovery import restore
+    from workbench.execution import gates
+
+    row = enabled.model_dump(mode="json")
+    row["recipe"] = send(site, "recipe", b"cpu")
+    for slot in ("default", "selected"):
+        row[slot]["config"]["protocol"] = send(site, slot, slot.encode())
+    active = Trial.model_validate_json(json.dumps(row))
+    with site.db.session() as db:
+        gates.activate(db, active, enabled.digest())
+    pair.configure(site, active)
+    anchor = pair.capture("installed")
+    index = Vault(pair.source).index("installed", anchor)
+    business = index["business"]
+    assert not business["runs"]
+    for key in ("recipe", "default", "selected"):
+        for change in (dict(available=False), dict(sha256="0" * 64), dict(kind="weights")):
+            versions = [dict(v, **change) if v["id"] == key else v for v in business["versions"]]
+            with pytest.raises(ValueError, match="CPU recipe|base trial"):
+                restore.trial({}, dict(index, business=dict(business, versions=versions)))
+    sources.check_profiles(active.model_copy(update={"recipe": None}), business)
+
+    site.call("DELETE", "versions/recipe")
+    with pytest.raises(ValueError, match="CPU recipe"):
+        backup.snapshot(pair.source, "withdrawn", "data")
+    backup.abandon(pair.source, "withdrawn")
+    later = pair.capture("daily", "daily")
+    assert states(site)["recipe"] == "protected"
+    assert not Vault(pair.source).index("daily", later).get("trial")
+
+    recovery = pair.recover("installed", anchor, monkeypatch)
+    recovery.exercise()
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get, site=recovery.trial)) as api:
+        target = Site(api, registry, site.project, site.tokens)
+        assert target.call("PUT", "inspections/cpu", row["default"]["config"]["protocol"])["run_id"]
+        for slot in ("default", "selected"):
+            assert target.call("PUT", "requests/" + slot, row[slot])["run_id"]
+
+
 def test_paused_run_restore_resume(site, pair, enabled, monkeypatch):
     pair.configure(site, enabled)
     request = site.call("PUT", "requests/one", enabled.default)
