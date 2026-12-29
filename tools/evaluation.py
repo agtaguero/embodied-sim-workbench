@@ -22,6 +22,7 @@ from workbench.benchmarks.evaluation import (
     policy,
     programs,
     validate,
+    validate_scenes,
 )
 from workbench.storage.content import BoundCatalog, read_catalog
 
@@ -130,6 +131,7 @@ def stage(site, catalog, root, config, item):
     env = Manifest(members=members)
     if not members or env.digest() != item.environment:
         raise ValueError("unexpected simulation assets")
+    validate_scenes(program, env)
     source = inventory(base / "input")
     files = tuple(m.model_copy(update={"path": "input/" + m.path}) for m in source.members)
     model, norm = checkpoint(key, files)
