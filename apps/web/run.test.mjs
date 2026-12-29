@@ -56,7 +56,18 @@ test('links require fresh matching metadata and an available ready version', asy
   await assert.rejects(load(),/503/)
 })
 
-import {phase} from './run.ts'
+import {attemptFailure, phase} from './run.ts'
+test('attempt diagnostics only suggest retry while a run accepts it', () => {
+  const info = {failure:'interrupted',uploads:[]}
+  assert.match(attemptFailure('preparing',info),/重试/)
+  for (const state of ['cancelled','cancelling','completed']) {
+    const message=attemptFailure(state,info)
+    assert.match(message,/interrupted/)
+    assert.doesNotMatch(message,/重试/)
+    assert.match(attemptFailure(state,{...info, uploads:['sealed']}),/核对暂存/)
+  }
+})
+
 test('pending work and maintenance do not hide explicit pause or cancellation', () => {
   const info = {attempts: [], gpu:true, mode:'open', uploads:[]}
   assert.equal(phase('preparing', info), 'GPU 排队中')

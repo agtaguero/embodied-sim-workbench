@@ -92,6 +92,15 @@ export function phase(state: Run['state'], info: Detail) {
   return info.gpu ? 'GPU 排队中' : 'CPU 排队中'
 }
 
+export function attemptFailure(state:Run['state'], info:Detail) {
+  if (!info.failure) return ''
+  if (info.uploads.length) return info.failure+' · 请先核对暂存和提交记录。'
+  if (state==='preparing' || state==='running') {
+    return info.failure+' · 检查下方日志和运行环境，恢复后可从已提交位置重试。'
+  }
+  return '任务'+status[state]+'。最近一次尝试出现异常（'+info.failure+'），请核对日志。'
+}
+
 export class ChangedTemplate extends Error {}
 
 export async function read<T>(url: string, options?: RequestInit): Promise<T> {

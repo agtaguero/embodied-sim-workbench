@@ -469,6 +469,30 @@ def test_serial_evaluation_preserves_the_committed_prefix(
         assert len(site.call("GET", path)["results"]) == 2
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_terminal_evaluation_preserves_attempt_error_without_double_counting(
+    site, installed, tmp_path, cancel
+):
+    with site.db.session() as db:
+        job, binding, cfg = live(site, installed, db, count=2 if cancel else 1)
+        path = "runs/" + binding.run_id
+        submit(site, tmp_path, native(tmp_path, binding, cfg), "sealed")
+        free(db, job, "interrupted")
+        if cancel:
+            [pending] = site.call("GET", "evaluations")
+            assert pending["failed"] == 1
+            site.call("POST", path + "/cancel")
+        [entry] = site.call("GET", "evaluations")
+        assert entry["jobs"] == 1 and entry["failed"] == 0
+        assert entry["cancelled"] == int(cancel)
+        assert entry["completed"] == int(not cancel)
+        [run] = site.call("GET", "evaluations/session")["runs"]
+        assert run["state"] == ("cancelled" if cancel else "completed")
+        assert run["valid"] == 1 and run["native_failures"] == 1
+        assert site.call("GET", path + "/status")["failure"] == "interrupted"
+        site.call("POST", path + "/actions/retry", code=409)
+
+
 def test_migrate_v8_with_existing_dispatch_and_rollback_an_unsafe_attempt(site, enabled):
     schema = "assessment_" + uuid4().hex
     with site.db.session() as db:
