@@ -97,9 +97,11 @@ class Scheduler:
                 queue.finish(db, key, preparation, "input-withdrawn")
                 return
             profile = site.profile(request)
+            vectorized = bool(profile and request.config.evaluation.vectorized)
             if device and self.device:
                 available = self.device.available(idle=True)
-                if available is None or available < (profile or site).minimum_mib:
+                minimum = profile.required_mib(vectorized) if profile else site.minimum_mib
+                if available is None or available < minimum:
                     return
             if db.execute(queue.PENDING, key).fetchone():
                 queue.finish(db, key, preparation, "pending-upload")
@@ -122,7 +124,7 @@ class Scheduler:
                 start=start,
                 production=production,
                 evaluation=profile,
-                vectorized=bool(profile and request.config.evaluation.vectorized),
+                vectorized=vectorized,
             )
             job = cluster.Job(self.kube, body)
             info = {

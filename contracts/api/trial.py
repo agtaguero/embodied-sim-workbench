@@ -170,6 +170,16 @@ class Profile(Contract):
             raise ValueError("missing evaluation protocol or role")
         return self
 
+    def required_mib(self, vectorized=False):
+        # Workstation floors for this workload include headroom. Preserve a stricter
+        # site binding without rewriting historical serialized templates.
+        if vectorized:
+            if self.program.benchmark != "libero":
+                raise ValueError("only LIBERO supports a vectorized run")
+            return max(self.minimum_mib, 24048)
+        floor = {"libero": 13824, "robotwin": 18944}.get(self.program.benchmark, 0)
+        return max(self.minimum_mib, floor)
+
     def simulator_gib(self, vectorized):
         if vectorized and self.program.benchmark != "libero":
             raise ValueError("only LIBERO supports a vectorized run")

@@ -6,7 +6,7 @@ export const names = {
 export type Provider = keyof typeof names
 export type Scenario = {group:string; task:string; seed:number; repetitions:number; max_steps:number}
 export type Profile = {
-  digest:string; weights:Version; environment:Version; reference:boolean; minimum_mib:number
+  digest:string; weights:Version; environment:Version; reference:boolean; minimum_mib:number; vectorized_mib:number|null
 }
 export type Program = {
   digest:string; profiles:Profile[]
@@ -68,6 +68,7 @@ export function plan(b:Benchmark, binding:string|null, draft:Draft) {
   const cases=selected.map(({group,task,seed,repetitions,key})=>({
     group, task, seed, count:all?repetitions:count, retain:targets(key)?Number(keep?.episode)-1:null,
   }))
+  const vectorized=b.id==='libero' && cases.some(c=>c.count===20)
   const full=cases.length===rows.length && cases.every((c,i)=>c.count===rows[i].repetitions)
   let jobs=0, episodes=0, retained=0
   selected.forEach((r,i)=>{
@@ -90,7 +91,7 @@ export function plan(b:Benchmark, binding:string|null, draft:Draft) {
     benchmark:b.id, binding, profiles:profiles.map(p=>p.digest), cases,
     interactive:episodes===1 && draft.interactive,
   }
-  return {selection,reason,programs,selected,profiles,full,max,jobs,episodes,retained}
+  return {selection,reason,programs,selected,profiles,full,max,jobs,episodes,retained,vectorized}
 }
 
 export function prepare(selection:Selection, pending?:{key:string;body:string}) {

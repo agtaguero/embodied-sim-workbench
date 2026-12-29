@@ -166,7 +166,9 @@ def specification(
         if not production:
             volume("policy", key + "/input")
         common = {
-            "MINIMUM_MIB": str((evaluation or trial).minimum_mib),
+            "MINIMUM_MIB": str(
+                evaluation.required_mib(vectorized) if evaluation else trial.minimum_mib
+            ),
             "BUNDLE_KEY": inputs.digest(),
             "TOKENIZERS_PARALLELISM": "false",
         }

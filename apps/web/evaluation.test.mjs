@@ -17,6 +17,16 @@ const weights={...suite,episodes:100,programs:[program(0,[model('alt'),model('m0
 const request=(b,patch={})=>plan(b,'binding',{...initial(b),...patch})
 const keys=conditions(suite).map(r=>r.key)
 
+test('only a full LIBERO condition requires vector memory, including the full suite',()=>{
+  const env=program(7,[model('m7')])
+  for(const s of env.program.scenarios) s.repetitions=20
+  const bench={id:'libero',programs:[env]}
+  assert.equal(request(bench,{count:'19'}).vectorized,false)
+  assert.equal(request(bench,{count:'20'}).vectorized,true)
+  assert.equal(request(bench,{scope:'all'}).vectorized,true)
+  assert.equal(request(suite,{count:'20'}).vectorized,false)
+})
+
 test('default is one condition, one episode and reference model, with no client launch fields',()=>{
   assert.deepEqual(request(weights).selection,{
     benchmark:'robodojo',binding:'binding',profiles:['m0'],interactive:false,

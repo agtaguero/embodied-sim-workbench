@@ -11,6 +11,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from apps.api import create_app
+from apps.orchestrator.scheduler import Scheduler
 from apps.orchestrator.trial import bind
 from contracts.api import Manifest, Upload
 from contracts.api.evaluation import Choice, Selection
@@ -366,6 +367,35 @@ def submit(site, tmp, batch, upload):
         site.stage(upload, (tmp / member.path).read_bytes(), i, who="worker")
     for _ in range(2):
         assert site.call("POST", f"uploads/{upload}/commit", who="worker") == expected
+
+
+@pytest.mark.parametrize(("count", "minimum"), [(19, 13824), (20, 24048)])
+def test_workload_memory_threshold_is_enforced_before_and_after_allocation(
+    site, installed, count, minimum
+):
+    class Card:
+        remaining = minimum - 1
+
+        def available(self, *, idle):
+            assert idle
+            return self.remaining
+
+    profile = site.call("GET", "benchmarks")["benchmarks"][0]["programs"][0]["profiles"][0]
+    assert profile["minimum_mib"] == 13824 and profile["vectorized_mib"] == 24048
+    body = selection(installed)
+    choice = body.cases[0].model_copy(update={"count": count})
+    site.call("PUT", "evaluations/budget", body.model_copy(update={"cases": (choice,)}))
+    with site.db.session() as db:
+        free(db, registered(site, db, "prepare"), "succeeded")
+        card = Card()
+        scheduler = Scheduler(db, None, device=card)
+        assert scheduler.register("device") is None
+        card.remaining = minimum
+        job = scheduler.register("device")
+        for container in job.job.body["spec"]["template"]["spec"]["containers"]:
+            env = {v["name"]: v.get("value") for v in container["env"]}
+            assert int(env["MINIMUM_MIB"]) == minimum
+        free(db, job, "interrupted")
 
 
 def test_full_libero_vector_commits_once_and_cannot_yield_a_partial_prefix(
