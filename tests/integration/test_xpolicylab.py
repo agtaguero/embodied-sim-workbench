@@ -8,7 +8,8 @@ import pytest
 from contracts.api import Manifest
 from contracts.artifacts import Member
 from workers.policies import robodojo, robotwin
-from workers.policies.xpolicylab import checkpoint, checked_output, policy_input
+from workers.policies.inputs import checkpoint, tokenizer
+from workers.policies.xpolicylab import checked_output, policy_input
 
 
 @pytest.mark.parametrize(
@@ -54,6 +55,26 @@ def test_checkpoint_digest_binds_path_and_content(tmp_path):
     (model / "shadow").symlink_to(model / "params")
     with pytest.raises(ValueError, match="symlink"):
         checkpoint(tmp_path, path, weights)
+
+
+def test_whole_checkpoint_and_offline_tokenizer(tmp_path, monkeypatch):
+    root = tmp_path / "inputs"
+    model = root / "robocasa"
+    model.mkdir(parents=True)
+    (model / "params").write_bytes(b"model")
+    weights = Manifest(members=(Member.measure(model, "params"),)).digest()
+    assert checkpoint(model, ".", weights) == model
+    with pytest.raises(ValueError, match="relative"):
+        checkpoint(root, "../inputs/robocasa", weights)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("OPENPI_DATA_HOME", str(cache))
+    source = root / "tokenizer/paligemma_tokenizer.model"
+    source.parent.mkdir()
+    with pytest.raises(ValueError, match="tokenizer"):
+        tokenizer(root)
+    source.write_bytes(b"tokenizer")
+    tokenizer(root)
+    assert (cache / "big_vision" / source.name).read_bytes() == source.read_bytes()
 
 
 def test_joint_profile_preserves_three_rgb_views_and_state():
