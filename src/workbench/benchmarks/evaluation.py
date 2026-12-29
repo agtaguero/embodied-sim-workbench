@@ -219,14 +219,20 @@ def validate(profile):
             or env.version("environment").sha256 != profile.environment.sha256
         ):
             raise ValueError("invalid scene binding")
-        if key == "libero":
-            paths = {m.path for m in env.members}
-            for s in profile.program.scenarios:
-                if (
-                    f"libero/libero/init_files/{s.group}/{s.task}.pruned_init" not in paths
-                    or f"libero/libero/bddl_files/{s.group}/{s.task}.bddl" not in paths
-                ):
-                    raise ValueError("incomplete LIBERO scenes")
+        validate_scenes(profile.program, env)
+
+
+def validate_scenes(program, environment):
+    """Check direct and indexed LIBERO manifests before offering the whole suite."""
+    if program.benchmark != "libero":
+        return
+    paths = {m.path for m in environment.members}
+    for s in program.scenarios:
+        if (
+            f"libero/libero/init_files/{s.group}/{s.task}.pruned_init" not in paths
+            or f"libero/libero/bddl_files/{s.group}/{s.task}.bddl" not in paths
+        ):
+            raise ValueError("incomplete LIBERO scenes")
 
 
 def catalog(site):

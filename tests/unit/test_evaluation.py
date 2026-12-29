@@ -490,3 +490,13 @@ def test_production_rejects_scene_or_parent_from_another_recipe(
     with pytest.raises(ValueError, match="training provenance"):
         install(plan.model_copy(update={"recipe": recipe}))
     assert not catalog
+
+
+@pytest.mark.parametrize("suffix", ["bddl", "pruned_init"])
+def test_staging_checks_the_last_libero_scene_before_sealing(site, staged_evaluation, suffix):
+    install, catalog, folder = staged_evaluation
+    last = evaluation.programs("libero")[0].scenarios[-1]
+    # The installer supplies a matching digest for this incomplete tree.
+    with pytest.raises(ValueError, match="incomplete LIBERO scenes"):
+        install(site, omit=f"{last.task}.{suffix}")
+    assert not catalog and not (folder / "candidate/libero/wb-inventory.json").exists()

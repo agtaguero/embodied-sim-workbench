@@ -26,11 +26,25 @@ def staged_evaluation(tmp_path, monkeypatch):
     config.mkdir()
     records = {}
 
-    def install(site, key="libero", seed=7, name="candidate"):
+    def install(site, key="libero", seed=7, name="candidate", *, omit=None):
         base = original / name
         provider = base / key
         provider.mkdir(parents=True)
         (provider / "tiny.xml").write_bytes(b"scene")
+        if key == "libero":
+            for scenario in evaluation.programs(key)[0].scenarios:
+                for kind, suffix in (("init_files", "pruned_init"), ("bddl_files", "bddl")):
+                    path = (
+                        provider
+                        / "libero/libero"
+                        / kind
+                        / scenario.group
+                        / f"{scenario.task}.{suffix}"
+                    )
+                    if path.name == omit:
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"fixture")
         weights = base / "input" / key
         sub = {
             "robotwin": "RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999",
