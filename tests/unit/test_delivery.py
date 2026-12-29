@@ -72,6 +72,14 @@ def test_only_effective_dependencies_change_role_and_test_scope(tmp_path):
     assert plan("policy") != base[0] and plan("data") == base[1]
     write("workers/common/x.py", "v2")
     assert plan("data") != base[1]
+    for provider in ("robotwin", "robocasa"):
+        assert set(scope(["worker-sim-" + provider])) == {
+            "gpu",
+            "simulation",
+            "software",
+            "readback",
+        }
+    assert "browser" in scope(["worker-sim-libero"])
     assert set(scope(["web"])) == {"browser", "software"}
     assert {"gpu", "policy", "memory"} <= set(scope([], ["compilation"]))
 

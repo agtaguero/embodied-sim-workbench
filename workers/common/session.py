@@ -157,3 +157,45 @@ def exchange(stream, task, cursor, payload):
     if response != expected or len(actions) != task["config"]["policy"]["horizon"]:
         raise ValueError("stale or incomplete action response")
     return actions
+
+
+def native_assignment(role):
+    data = authorized("/instance")
+    task = data["task"]
+    recipe = data["recipe"]
+    config = task["config"]
+    binding = task["binding"]
+    if (
+        binding["run_id"] != os.environ["RUN_ID"]
+        or binding["pod_uid"] != os.environ["POD_UID"]
+        or digest(canonical(config)) != binding["config_sha256"]
+        or digest(canonical(recipe)) != config["protocol"]["sha256"]
+        or config["policy"] is not None
+        or len(config["work"]) != 1
+        or {p["role"] for p in config["participants"]} != {"benchmark", "data"}
+        or data["bundle"] != os.environ["BUNDLE_KEY"]
+        or Path("/bundle-key").read_text() != data["bundle"]
+    ):
+        raise ValueError("unbound production request")
+    if role == "benchmark":
+        key = recipe["benchmark"]
+        root = Path("/app/third_party/libero") if key == "libero" else Path("/materials")
+        try:
+            if not data["sizes"]:
+                raise ValueError("empty inputs")
+            for path, size in data["sizes"].items():
+                scope, _, name = path.partition("/")
+                target = root / name
+                if (
+                    scope != key
+                    or not name
+                    or name.startswith("/")
+                    or target.resolve() != target
+                    or not target.is_file()
+                    or target.stat().st_size != size
+                ):
+                    raise ValueError("incomplete production inputs")
+        except (OSError, ValueError) as exc:
+            event("missing-input")
+            raise SystemExit(44) from exc
+    return task, recipe

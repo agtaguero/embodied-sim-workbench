@@ -14,10 +14,13 @@ from pydantic import BeforeValidator
 
 from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
+from contracts.api.production import Control, Preview
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
+from workbench.benchmarks.production import catalog
 from workbench.execution import queue, retention, runs
 from workbench.execution.inspection import inspection
+from workbench.execution.interaction import Sessions
 from workbench.resources.versions import Registry
 from workbench.storage.content import Mismatch
 
@@ -155,6 +158,50 @@ def create_app(
             if site:
                 return queue.enqueue(db, project, actor, key, body, site, interactive)
             return runs.create(db, project, actor, key, body)
+
+    sessions = Sessions()
+
+    @router.get("/production")
+    def production(project: Id, auth: Auth):
+        with registry.database.session() as db:
+            member(db, project, auth())
+            return catalog(site if site and site.inputs.project == project else None)
+
+    @router.put("/production/{recipe}/{key}")
+    def produce(project: Id, recipe: Id, key: Id, auth: Auth) -> Run:
+        actor = auth()
+        if not site or project != site.inputs.project:
+            raise Missing
+        with registry.database.session() as db, db.transaction():
+            member(db, project, actor, "write")
+            item = next((i for i in site.production if i.digest() == recipe), None)
+            if not item:
+                raise Conflict("native production unavailable")
+            return queue.enqueue(db, project, actor, key, item.request, site)
+
+    @router.get("/runs/{run_id}/preview")
+    def preview(project: Id, run_id: Id, auth: Auth) -> Preview:
+        with registry.database.session() as db:
+            channel, _ = sessions.active(db, (project, run_id), auth())
+        return channel.read()
+
+    @router.post("/runs/{run_id}/control")
+    def command(
+        project: Id, run_id: Id, body: Annotated[Control, wire(Control)], auth: Auth
+    ) -> Preview:
+        with registry.database.session() as db:
+            channel, reason = sessions.active(db, (project, run_id), auth(), body.attempt)
+        if reason and body.kind == "start":
+            raise Conflict("device release pending")
+        return channel.send(body)
+
+    @router.post("/runs/{run_id}/exchange")
+    def exchange(project: Id, run_id: Id, body: Preview, auth: Auth):
+        with registry.database.session() as db:
+            channel, reason = sessions.active(
+                db, (project, run_id), auth(), body.attempt, worker=True
+            )
+        return channel.exchange(body, reason)
 
     @router.put("/inspections/{key}")
     def inspect_file(project: Id, key: Id, body: Version, auth: Auth) -> Run:

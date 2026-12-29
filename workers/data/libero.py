@@ -17,15 +17,16 @@ from workers.common.session import assignment
 from workers.data.trajectory import META, features, verify_snapshot
 
 
-def convert(root, task, episode, record, writer, dataset_idx):
+def convert(root, task, episode, record, writer, dataset_idx, recipe=None):
     layout = task.config.layout
     item = task.config.work[episode]
     name = item.work_id
     count = record["steps"]
+    provider = recipe.benchmark if recipe else "libero"
     with np.load(root / (name + ".npz"), allow_pickle=False) as trace:
         ns = trace["ns"].tolist()
         commands = trace["actions"]
-    if len(ns) != count + 1 or commands.shape != (count, 7):
+    if len(ns) != count + 1 or commands.shape != (count, len(layout.actions)):
         raise ValueError("incomplete native trace")
     origin = ns[0]
     frames = []
@@ -33,8 +34,7 @@ def convert(root, task, episode, record, writer, dataset_idx):
         with np.load(root / f"frame-{episode}-{i}.npz", allow_pickle=False) as f:
             writer.add_frame(
                 {
-                    "image": f["image"],
-                    "wrist_image": f["wrist_image"],
+                    **{c.name: f[c.name] for c in layout.cameras},
                     "state": f["state"].astype(np.float32),
                     "actions": commands[i].astype(np.float32),
                     "task": item.instruction,
@@ -56,38 +56,45 @@ def convert(root, task, episode, record, writer, dataset_idx):
     writer.save_episode()
     images = []
     (root / "sidecars").mkdir(exist_ok=True)
-    with np.load(root / f"frame-{episode}-{count}.npz", allow_pickle=False) as f:
-        for camera in layout.cameras:
-            path = f"sidecars/{name}-{camera.name}.png"
-            Image.fromarray(f[camera.name]).save(root / path, compress_level=6)
-            images.append(Member.measure(root, path))
-        terminal = Observation(
-            raw_ns=ns[-1],
-            relative_ns=ns[-1] - origin,
-            state=tuple(f["state"].tolist()),
-            images=tuple(images),
-        )
+    terminal = None
+    if provider == "libero":
+        with np.load(root / f"frame-{episode}-{count}.npz", allow_pickle=False) as f:
+            for camera in layout.cameras:
+                path = f"sidecars/{name}-{camera.name}.png"
+                Image.fromarray(f[camera.name]).save(root / path, compress_level=6)
+                images.append(Member.measure(root, path))
+            terminal = Observation(
+                raw_ns=ns[-1],
+                relative_ns=ns[-1] - origin,
+                state=tuple(f["state"].tolist()),
+                images=tuple(images),
+            )
     tid = f"trace-{task.binding.run_id}-{episode}"
     sidecar = Sidecar(
         schema_version="trajectory/1",
         trajectory_id=tid,
         episode_index=dataset_idx,
         config_sha256=task.binding.config_sha256,
-        parent_id=None,
-        processing_version="libero-v1",
-        split="eval",
+        parent_id=recipe.parent if recipe else None,
+        processing_version=provider + "-native-v1" if recipe else "libero-v1",
+        split=recipe.split if recipe else "eval",
         cameras=tuple(
             CameraSource(
-                name=c.name, calibration="LIBERO native camera", encoding="RGB8", prior_loss="none"
+                name=c.name,
+                calibration=provider + " native camera" if recipe else "LIBERO native camera",
+                encoding="RGB8",
+                prior_loss="native JPEG" if provider == "robotwin" else "none",
             )
             for c in layout.cameras
         ),
-        clock="MuJoCo simulation time in ns",
+        clock="MuJoCo simulation time in ns"
+        if provider == "libero"
+        else "native frame index at declared Hz, converted to ns",
         origin_ns=origin,
         alignment="native-fixed-rate",
         frames=tuple(frames),
         terminal=terminal,
-        terminal_missing=None,
+        terminal_missing=None if terminal else "native file contains pre-action observations only",
     )
     path = f"sidecars/{name}.json"
     (root / path).write_bytes(sidecar.canonical_bytes())
@@ -100,7 +107,7 @@ def convert(root, task, episode, record, writer, dataset_idx):
     ), images
 
 
-def build(root, task, retain, upload, episode=None):
+def build(root, task, retain, upload, episode=None, *, recipe=None):
     work = task.config.work
     start = 0 if episode is None else episode
     stop = len(work) if episode is None else episode + 1
@@ -111,7 +118,7 @@ def build(root, task, retain, upload, episode=None):
     writer = None
     if retain:
         writer = LeRobotDataset.create(
-            repo_id="workbench/libero",
+            repo_id="workbench/" + (recipe.benchmark if recipe else "libero"),
             root=root / "lerobot",
             robot_type=layout.robot,
             fps=layout.fps,
@@ -133,7 +140,12 @@ def build(root, task, retain, upload, episode=None):
         if name in retain:
             source = Member.measure(root, f"{name}.npz")
             files.append(source)
-            ref, images = convert(root, task, i, record, writer, traces)
+            if recipe:
+                source = Member.measure(root, name + ".hdf5")
+                files.append(source)
+                if recipe.benchmark != "libero":
+                    files.append(Member.measure(root, "generator.log"))
+            ref, images = convert(root, task, i, record, writer, traces, recipe)
             files.extend(images)
             traces += 1
         rows.append((record, source, ref))
@@ -148,7 +160,9 @@ def build(root, task, retain, upload, episode=None):
             work_id=row["work_id"],
             steps=row["steps"],
             termination="terminated" if row["success"] else "truncated",
-            native_result="success"
+            native_result=row["reason"]
+            if recipe
+            else "success"
             if row["success"]
             else ("engine_limit" if row["engine_done"] else "step_limit"),
             source=Source(

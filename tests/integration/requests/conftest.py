@@ -1,6 +1,7 @@
 import json
 import time
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +14,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 from fastapi.testclient import TestClient
 
 from apps.api import create_app
+from contracts.api import Manifest
+from contracts.api.trial import Inputs, Trial
+from contracts.artifacts import Member
 from workbench.access import Pod, User
+from workbench.execution import gates
 from workbench.resources.versions import Registry
 from workbench.storage.database import Database
 from workbench.storage.objects import Objects
@@ -125,8 +130,7 @@ def site(services):
 
 @pytest.fixture
 def request_body(site, task):
-    from contracts.api import Manifest, Upload
-    from contracts.artifacts import Member
+    from contracts.api import Upload
     from workbench.storage.content import Entry
 
     from ..scenario import NATIVE, request_for
@@ -174,3 +178,44 @@ def running(site, request_body):
             (site.project, binding.run_id, binding.attempt_id, binding.pod_uid),
         )
     return binding
+
+
+@pytest.fixture
+def enabled(site, request_body):
+    ref = request_body.config.task
+    data = Member(path="data", size=1, sha256=sha256(b"a").hexdigest())
+    roles = {
+        p.role: "local/image@sha256:" + p.image_sha256 for p in request_body.config.participants
+    }
+    inputs = Inputs(
+        project=site.project,
+        node="node",
+        namespace="lab",
+        account="worker",
+        code=ref.sha256,
+        images={**roles, "data": "local/data@sha256:" + ref.sha256},
+        files=Manifest(members=(data,)),
+    )
+    default = request_body.model_copy(
+        update={"requirements": request_body.requirements.model_copy(update={"gpus": 1})}
+    )
+    selected = default.model_copy(
+        update={"config": default.config.model_copy(update={"protocol": default.sources[0]})}
+    )
+    trial = Trial(
+        inputs=inputs,
+        default=default,
+        selected=selected,
+        root="/lab",
+        minimum_mib=14000,
+        control_url="https://test",
+        recipe=ref,
+    )
+    with site.db.session() as db:
+        gates.activate(db, trial)
+    with TestClient(create_app(site.registry, site.tokens.get, site=trial)) as api:
+        site.api = api
+        yield trial
+    with site.db.session() as db:
+        db.execute("UPDATE admission SET mode='open',window_id=NULL,window_until=NULL")
+        db.execute("UPDATE dispatch SET paused=true WHERE project=%s", (site.project,))

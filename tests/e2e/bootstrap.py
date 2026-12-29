@@ -5,10 +5,13 @@ from pathlib import Path
 
 from apps.api.trial import database, make_registry, s3
 from contracts.api import External, Manifest, Upload
+from contracts.api.production import Recipe
 from contracts.api.trial import Inputs, Trial
 from contracts.artifacts import Member
+from contracts.execution import Layout
 from workbench.access import User
-from workbench.benchmarks.libero import SUITE, TASK, WORK, plan
+from workbench.benchmarks.libero import SUITE, TASK, WORK, layout, plan
+from workbench.benchmarks.production import bind
 
 ROOT = Path("/original")
 CONFIG = Path("/config")
@@ -80,6 +83,70 @@ def prepare():
         filename = f"{name}.json"
         (CONFIG / filename).write_text(json.dumps(record, sort_keys=True))
         catalog[name] = (CONFIG, (Member.measure(CONFIG, filename),))
+    native = []
+    for entry in site.get("production", []):
+        recipe = Recipe.model_validate(entry["recipe"])
+        key = recipe.benchmark
+        folder = ROOT / key
+        files = measure(folder)
+        manifest = Manifest(
+            members=tuple(m.model_copy(update={"path": key + "/" + m.path}) for m in files)
+        )
+        if not scheduled or manifest.digest() != entry["expected"]:
+            raise ValueError("production requires verified materials and scheduling")
+        bundle = Inputs(
+            project=project,
+            node=inputs.node,
+            namespace=inputs.namespace,
+            account=inputs.account,
+            code=inputs.code,
+            images=entry["images"],
+            files=manifest,
+        )
+        names = {k: k for k in ("task", "environment", "initial")}
+        if key == "libero":
+            channels = layout()
+            instruction = TASK.replace("_", " ")
+        else:
+            channels = Layout.model_validate_json(json.dumps(entry["layout"]))
+            instruction = entry["instruction"]
+            task = json.loads((folder / "task.json").read_bytes())
+            if task != dict(
+                task=recipe.task,
+                revision=recipe.revision,
+                instruction=instruction,
+                layout_sha256=channels.digest(),
+            ):
+                raise ValueError("unexpected task, instruction or native channel mapping")
+            for role, filename in (
+                ("environment", None),
+                ("task", "task.json"),
+                ("initial", "source.hdf5" if recipe.parent else "demo_clean.yml"),
+            ):
+                names[role] = key + "-" + role
+                catalog[names[role]] = (
+                    folder,
+                    files if not filename else (Member.measure(folder, filename),),
+                )
+        for role in ("protocol", "benchmark", "data"):
+            names[role] = key + "-" + role
+            filename = names[role] + ".json"
+            payload = (
+                recipe.canonical_bytes()
+                if role == "protocol"
+                else json.dumps(
+                    {
+                        "role": role,
+                        "image": bundle.images[role],
+                        "code": bundle.code,
+                        "input": bundle.digest(),
+                    },
+                    sort_keys=True,
+                ).encode()
+            )
+            (CONFIG / filename).write_bytes(payload)
+            catalog[names[role]] = (CONFIG, (Member.measure(CONFIG, filename),))
+        native.append((recipe, bundle, names, channels, instruction))
     rows = {}
     for name, (root, members) in catalog.items():
         asset = Upload(
@@ -98,6 +165,10 @@ def prepare():
         selected=plan(versions, inputs.images, True, resumable=scheduled),
         recipe=versions["data"] if scheduled else None,
         packaged=site.get("packaged", False),
+        production=tuple(
+            bind(recipe, bundle, {k: versions[v] for k, v in names.items()}, channels, instruction)
+            for recipe, bundle, names, channels, instruction in native
+        ),
     )
     (CONFIG / "trial.json").write_bytes(trial.canonical_bytes())
     db = database()
