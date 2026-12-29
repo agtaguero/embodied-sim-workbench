@@ -92,7 +92,7 @@ def convert(extra):
     )
 
 
-def serve(stream, task, infer, retain):
+def rollout(stream, task, infer):
     from openpi_client import msgpack_numpy
 
     from contracts.execution import ActionChunk, Assignment, Observation
@@ -181,7 +181,11 @@ def serve(stream, task, infer, retain):
         index += 5
     if not item or (not split and next(work, None) is not None):
         raise ValueError("missing episodes")
-    if not split:
+
+
+def serve(stream, task, infer):
+    rollout(stream, task, infer)
+    if "WORK_INDEX" not in os.environ:
         convert({})
         send(stream, b"committed")
     if receive(stream) != b"stop":
@@ -190,7 +194,7 @@ def serve(stream, task, infer, retain):
 
 
 def main():
-    task, retain = assignment()
+    task, _ = assignment()
     admit(False)
     event("loading")
     predict = load()
@@ -202,7 +206,7 @@ def main():
         channel, _ = listener.accept()
         with channel:
             channel.settimeout(180)
-            serve(channel, task, predict, retain)
+            serve(channel, task, predict)
 
 
 if __name__ == "__main__":
