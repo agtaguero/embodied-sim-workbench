@@ -106,7 +106,7 @@ API 与编排器独立运行，按需装配同一组模块。控制面共用项�
 | --- | --- |
 | [LIBERO 采集](https://github.com/Lifelong-Robot-Learning/LIBERO/blob/f78abd68ee283de9f9be3c8f7e2a9ad60246e95c/scripts/collect_demonstration.py) | [采集器](../workers/benchmarks/capture.py)用浏览器代替本地输入设备。预热后重置到 Spatial 任务 0 的初态 0。按 20 Hz 仿真步保存双路 256 方图、前状态、指令和终止观测。使用原生成功谓词，首次满足后再连续保持 10 步。经 DataCollectionWrapper 和上游汇总函数写 HDF5，重开核对每步前状态与动作。手动结束和超限分别标记 |
 | [RoboTwin 专家](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/scripts/collect_data.py) | 沿用 demo_clean、ALOHA AgileX、从零搜种子、规划与回放检查。仅改为一条和独立输出目录。保留选中种子、场景、指令与生成日志。按[原生文件布局](https://github.com/RoboTwin-Platform/RoboTwin/blob/11702113eb0ef07d57222e2de88770d020b925c5/envs/utils/pkl2hdf5.py)校验，解码头部、左腕、右腕 JPEG。左右臂各 6 关节加夹爪。动作是下一采样点的目标值，检查与下一行状态衔接。频率取文件声明 |
-| [RoboCasa365 扩增](https://robocasa.ai/docs/build/html/use_cases/mimicgen.html) | [离线执行器](../workers/benchmarks/generate.py)仅映射 PickPlaceCounterToSink 到 PnPCounterToSink。对单条训练源运行原生预处理和[单进程生成](https://github.com/robocasa-benchmark/mimicgen/blob/b89c3b5e02927ceb8599401cc01551a8da21fbf8/mimicgen/scripts/generate_dataset_multicore.py)，尝试一次，保留失败。核对时间目录、统计、源子任务索引、左右主相机与腕相机、16 维状态及 12 维动作 |
+| [RoboCasa365 扩增](https://robocasa.ai/docs/build/html/use_cases/mimicgen.html) | [离线执行器](../workers/benchmarks/generate.py)仅映射 PickPlaceCounterToSink 到 PnPCounterToSink。按[配套版本](delivery.md#生成角色的离线复验)校验父示范和产物的任务、场景划分与物体划分。对单条训练源运行原生预处理和[单进程生成](https://github.com/robocasa-benchmark/mimicgen/blob/b89c3b5e02927ceb8599401cc01551a8da21fbf8/mimicgen/scripts/generate_dataset_multicore.py)，尝试一次，保留失败。核对时间目录、统计、两个子任务和每步的父索引、左右主相机与腕相机、16 维状态及 12 维动作 |
 | RoboDojo | 当前评测版本没有已接入的原生生产入口，目录显示不可用 |
 
 离线生成按原生帧索引和声明频率换算相对时间，不推算物理耗时。没有独立末帧时记录缺失原因。原生文件和执行日志保留实际来源，预览视频不能回填训练观测。
