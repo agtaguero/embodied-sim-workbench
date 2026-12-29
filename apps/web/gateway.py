@@ -1,5 +1,6 @@
 """Loopback gateway for an isolated single-operator trial. Never proxy arbitrary URLs."""
 
+import json
 import os
 import ssl
 import time
@@ -21,6 +22,11 @@ from contracts import Contract, Id, Sha256, Version
 class Choice(Contract):
     keep: bool
     interactive: bool = False
+    revision: Sha256 | None = None
+
+
+def revision(template):
+    return checksum(json.dumps(template, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def startup_template(client):
@@ -34,9 +40,8 @@ def startup_template(client):
 
 
 def gateway(client, origin, preview, dist, peer):
-    template = startup_template(client)
-    project = template["project"]
-    config = template["default"]["config"]
+    initial = startup_template(client)
+    project = initial["project"]
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
 
@@ -68,10 +73,20 @@ def gateway(client, origin, preview, dist, peer):
             media_type=media if response.is_success else "application/json",
         )
 
+    def current():
+        # The old control pod can still be serving when a new gateway starts.
+        template = client.get("/trial").raise_for_status().json()
+        if template["project"] != project:
+            raise HTTPException(503, "project binding changed")
+        return template
+
     @app.get("/api/trial")
     def trial():
+        template = current()
+        config = template["default"]["config"]
         first = config["work"][0]
         return dict(
+            revision=revision(template),
             scheduled=template.get("scheduled", False),
             instruction=first["instruction"],
             seed=first["seed"],
@@ -85,6 +100,9 @@ def gateway(client, origin, preview, dist, peer):
 
     @app.put("/api/requests/{key}")
     def submit(key: Id, choice: Choice):
+        template = current()
+        if revision(template) != (choice.revision or revision(initial)):
+            raise HTTPException(412, "reload the changed evaluation template")
         return proxy(
             "PUT",
             "requests/" + key,
