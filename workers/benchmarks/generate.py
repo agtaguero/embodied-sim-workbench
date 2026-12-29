@@ -23,6 +23,10 @@ POSE = (
     "robot0_base_quat",
     "robot0_gripper_qpos",
 )
+EXPERT_FILE = "data/episode_0000000.hdf5"
+PRETRAIN = dict(
+    layout_ids=-2, style_ids=-2, layout_and_style_ids=None, obj_instance_split="pretrain"
+)
 
 
 def collect_expert(root, task):
@@ -42,6 +46,9 @@ def collect_expert(root, task):
     collect_data.run = single
     try:
         collect_data.main(task, "demo_clean")
+        # Importing envs reads ./assets. Keep the upstream check in its own cwd.
+        if not collect_data.is_valid_xpolicylab_hdf5(str(root / EXPERT_FILE)):
+            raise ValueError("invalid expert replay")
     finally:
         collect_data.run = original
 
@@ -68,21 +75,12 @@ def expert(root, recipe):
     work = root / "expert"
     work.mkdir()
     execute(root, ["-m", "workers.benchmarks.generate", str(work), task], "/app/robotwin", 360)
-    path = work / "data/episode_0000000.hdf5"
-    sys.path.insert(0, "/app/robotwin")
-    from envs.utils.pkl2hdf5 import is_valid_xpolicylab_hdf5
-
     seeds = (work / "seed.txt").read_text().split()
     scene = json.loads((work / "scene_info.json").read_text())
     instructions = json.loads((work / "instruction/episode_0000000.json").read_text())
-    if (
-        len(seeds) != 1
-        or int(seeds[0]) != instructions["seed"]
-        or "episode_0" not in scene
-        or not is_valid_xpolicylab_hdf5(str(path))
-    ):
+    if len(seeds) != 1 or int(seeds[0]) != instructions["seed"] or "episode_0" not in scene:
         raise ValueError("incomplete expert replay")
-    return path, dict(
+    return work / EXPERT_FILE, dict(
         success=True,
         seed=int(seeds[0]),
         instructions=instructions,
@@ -96,6 +94,8 @@ def generation_config(template, recipe, cameras):
         raise ValueError("wrong generation template")
     experiment = template["experiment"]
     experiment.update(name="single", render_video=False, seed=recipe["seed"])
+    # The pinned generator defaults to the pre-365 object split "train".
+    experiment["task"] = {"kwargs": {"obj_instance_split": PRETRAIN["obj_instance_split"]}}
     experiment["source"].update(filter_key=None, n=1)
     experiment["generation"].update(guarantee=False, keep_failed=True, num_trials=1)
     if len({(c["height"], c["width"]) for c in cameras}) != 1:
@@ -109,16 +109,22 @@ def generation_config(template, recipe, cameras):
     return template
 
 
+def check_pretrain(data, task):
+    env = json.loads(data.attrs["env_args"])
+    if (
+        list(data) != ["demo_0"]
+        or env["env_name"] != task
+        or not PRETRAIN.items() <= env["env_kwargs"].items()
+    ):
+        raise ValueError("expected a single pretrain trajectory for the bound task")
+
+
 def augment(root, recipe, cameras):
     import h5py
 
     source = Path("/materials/source.hdf5")
     with h5py.File(source, "r") as f:
-        if (
-            list(f["data"]) != ["demo_0"]
-            or json.loads(f["data"].attrs["env_args"])["env_name"] != recipe["task"]
-        ):
-            raise ValueError("expected the bound single parent")
+        check_pretrain(f["data"], recipe["task"])
     base = Path("/app/mimicgen")
     template = (
         base / "mimicgen/exps/templates/robocasa/single_stage/kitchen_pnp/PnPCounterToSink.json"
@@ -130,9 +136,13 @@ def augment(root, recipe, cameras):
     execute(
         root,
         [
-            "mimicgen/scripts/prepare_src_dataset.py",
+            "-m",
+            "mimicgen.scripts.prepare_src_dataset",
             "--dataset",
             str(source),
+            # RoboCasa365 names the task PickPlace*, but this fork registers MG_PnP*.
+            "--env_interface",
+            "MG_" + config["name"],
             "--output",
             str(prepared),
         ],
@@ -142,7 +152,8 @@ def augment(root, recipe, cameras):
     execute(
         root,
         [
-            "mimicgen/scripts/generate_dataset_multicore.py",
+            "-m",
+            "mimicgen.scripts.generate_dataset_multicore",
             "--config",
             str(spec),
             "--source",
@@ -177,6 +188,7 @@ def generated_output(parent, reader):
     path, result = found[0]
     if (
         stats["num_attempts"] != 1
+        or stats["num_problematic"] != 0
         or stats["num_success"] != int(result["success"])
         or stats["num_failures"] != int(not result["success"])
     ):
@@ -201,14 +213,18 @@ def twin_frames(file, layout, decode):
 def casa_frames(file):
     import numpy as np
 
-    if list(file["data"]) != ["demo_0"]:
-        raise ValueError("expected one generated trajectory")
     group = file["data/demo_0"]
     parents = group["src_demo_inds"][:]
-    if not parents.size or np.any(parents != 0):
+    labels = group["src_demo_labels"][:]
+    n = len(group["actions"])
+    if (
+        parents.shape != (2,)
+        or np.any(parents != 0)
+        or labels.shape != (n, 1)
+        or np.any(labels != 0)
+    ):
         raise ValueError("unexpected parent")
     obs = group["obs"]
-    n = len(group["actions"])
     if any(len(obs[name]) != n for name in (*POSE, *(c + "_image" for c in CASA_CAMERAS))):
         raise ValueError("observation and action lengths differ")
     for i, action in enumerate(group["actions"]):
@@ -240,10 +256,12 @@ def generate(root, task, recipe):
         ) as video,
     ):
         if twin:
+            sys.path.insert(0, "/app/robotwin")
             from data.decode_image_bit import decode_image_bit
 
             frames = twin_frames(f, layout, decode_image_bit)
         else:
+            check_pretrain(f["data"], recipe["task"])
             frames = casa_frames(f)
         for i, (state, action, images) in enumerate(frames):
             if (

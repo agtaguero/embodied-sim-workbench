@@ -1,8 +1,10 @@
 """Exercise the two native file layouts independently of the simulation engines."""
 
 import json
+import sys
 from contextlib import nullcontext
 from hashlib import sha256
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -16,6 +18,35 @@ from workbench.benchmarks.libero import layout
 from workers.benchmarks import generate
 from workers.common.session import canonical
 from workers.data.production import convert
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_expert_validates_in_the_collectors_working_directory(tmp_path, monkeypatch, valid):
+    import torch.multiprocessing as mp
+
+    calls = []
+
+    def collect(env, settings):
+        calls.append((env, settings["save_path"], settings["episode_num"]))
+
+    def main(task, policy):
+        assert policy == "demo_clean"
+        collector.run(task, dict(use_seed=False, collect_data=True, embodiment=["aloha-agilex"]))
+
+    def check(path):
+        calls.append(path)
+        return valid
+
+    collector = SimpleNamespace(main=main, run=collect, is_valid_xpolicylab_hdf5=check)
+    monkeypatch.setitem(sys.modules, "scripts", SimpleNamespace(collect_data=collector))
+    monkeypatch.setattr(mp, "set_start_method", lambda *args, **kwargs: None)
+    with nullcontext() if valid else pytest.raises(ValueError, match="invalid expert"):
+        generate.collect_expert(tmp_path, "beat_block_hammer")
+    assert collector.run is collect
+    assert calls == [
+        ("beat_block_hammer", str(tmp_path), 1),
+        str(tmp_path / "data/episode_0000000.hdf5"),
+    ]
 
 
 def test_expert_uses_pre_state_next_target_and_native_image_channels():
@@ -47,7 +78,12 @@ def test_single_training_parent_required_and_all_cameras_aligned():
         for name, width in zip(generate.POSE, (3, 4, 3, 4, 2), strict=True)
     }
     obs.update({c + "_image": np.arange(3) for c in generate.CASA_CAMERAS})
-    demo = {"actions": np.zeros((3, 12)), "src_demo_inds": np.array([0, 0]), "obs": obs}
+    demo = {
+        "actions": np.zeros((3, 12)),
+        "src_demo_inds": np.array([0, 0]),
+        "src_demo_labels": np.zeros((3, 1), dtype=int),
+        "obs": obs,
+    }
     file = {"data": {"demo_0": demo}, "data/demo_0": demo}
     rows = list(generate.casa_frames(file))
     assert len(rows) == 3 and rows[0][0].shape == (16,) and rows[-1][2] == [2] * 3
@@ -55,9 +91,59 @@ def test_single_training_parent_required_and_all_cameras_aligned():
     with pytest.raises(ValueError, match="parent"):
         list(generate.casa_frames(file))
     demo["src_demo_inds"][1] = 0
+    demo["src_demo_labels"][1] = 1
+    with pytest.raises(ValueError, match="parent"):
+        list(generate.casa_frames(file))
+    demo["src_demo_labels"][1] = 0
     obs[generate.POSE[0]] = np.ones((4, 3))
     with pytest.raises(ValueError, match="lengths"):
         list(generate.casa_frames(file))
+
+
+def test_casa_explicit_interface_and_pretrain_split(tmp_path, monkeypatch):
+    task = "PickPlaceCounterToSink"
+    recipe = dict(task=task, template="PnPCounterToSink", seed=3)
+    env = dict(
+        layout_ids=-2, style_ids=-2, layout_and_style_ids=None, obj_instance_split="pretrain"
+    )
+
+    class Data(dict):
+        @property
+        def attrs(self):
+            return dict(env_args=json.dumps(dict(env_name=task, env_kwargs=env)))
+
+    data = Data(demo_0={})
+    monkeypatch.setitem(
+        sys.modules, "h5py", SimpleNamespace(File=lambda *args: nullcontext({"data": data}))
+    )
+    template = dict(
+        type="robosuite", name=recipe["template"], experiment=dict(source={}, generation={})
+    )
+    monkeypatch.setattr(generate.Path, "read_bytes", lambda path: json.dumps(template).encode())
+    commands = []
+    monkeypatch.setattr(generate, "execute", lambda root, cmd, cwd, timeout: commands.append(cmd))
+    monkeypatch.setattr(generate, "generated_output", lambda *args: None)
+    generate.augment(tmp_path, recipe, [dict(width=128, height=128)] * 3)
+    prep, run = commands
+    assert prep[:2] == ["-m", "mimicgen.scripts.prepare_src_dataset"]
+    assert prep[prep.index("--env_interface") + 1] == "MG_PnPCounterToSink"
+    assert run[run.index("--source") + 1] == prep[prep.index("--output") + 1]
+    cfg = json.loads((tmp_path / "generation.json").read_text())
+    assert cfg["experiment"]["task"]["kwargs"]["obj_instance_split"] == "pretrain"
+    for key, bad in (
+        ("obj_instance_split", "target"),
+        ("layout_ids", -3),
+        ("layout_and_style_ids", [[1, 1]]),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(env, key, bad)
+            with pytest.raises(ValueError, match="pretrain"):
+                generate.check_pretrain(data, task)
+    with pytest.raises(ValueError, match="pretrain"):
+        generate.check_pretrain(data, "Other")
+    data["demo_1"] = {}
+    with pytest.raises(ValueError, match="pretrain"):
+        generate.check_pretrain(data, task)
 
 
 def test_one_trial_keeps_failure_and_requires_matching_statistics(tmp_path):
@@ -70,7 +156,8 @@ def test_one_trial_keeps_failure_and_requires_matching_statistics(tmp_path):
     root = tmp_path / "2026-12-29-12-12-12"
     root.mkdir()
     stats = root / "important_stats.json"
-    stats.write_text(json.dumps(dict(num_attempts=1, num_success=0, num_failures=1)))
+    counts = dict(num_attempts=1, num_success=0, num_failures=1, num_problematic=0)
+    stats.write_text(json.dumps(counts))
     failed = root / "demo_failed.hdf5"
     failed.touch()
 
@@ -79,6 +166,10 @@ def test_one_trial_keeps_failure_and_requires_matching_statistics(tmp_path):
 
     assert generate.generated_output(tmp_path, read)[0] == failed
     assert generate.generated_output(tmp_path, read)[1]["success"] is False
+    stats.write_text(json.dumps(counts | dict(num_problematic=1)))
+    with pytest.raises(ValueError, match="statistics"):
+        generate.generated_output(tmp_path, read)
+    stats.write_text(json.dumps(counts))
     failed.rename(root / "demo.hdf5")
     with pytest.raises(ValueError, match="statistics"):
         generate.generated_output(tmp_path, read)
