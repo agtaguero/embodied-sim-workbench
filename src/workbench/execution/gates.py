@@ -36,9 +36,15 @@ def maintenance(db, mode):
         if mode == "closed":
             if gate["mode"] == "open" or gate["window_id"]:
                 raise Conflict("drain first")
+            # A collector can still be deleting S3 objects outside its transaction.
+            # New collectors must pass the admission check after this lock is released.
+            if not db.execute("SELECT pg_try_advisory_xact_lock(581672) AS idle").fetchone()[
+                "idle"
+            ]:
+                raise Conflict("waiting for in-flight collection")
             busy = db.execute("""SELECT 1 WHERE EXISTS(SELECT FROM native_jobs WHERE released IS NULL)
                 OR EXISTS(SELECT FROM instances) OR EXISTS(SELECT FROM transfers)
-                OR EXISTS(SELECT FROM versions WHERE state IN ('pending','discarding')
+                OR EXISTS(SELECT FROM versions WHERE state IN ('pending','discarding','deleting')
                           OR grant_until>clock_timestamp())""").fetchone()
             if busy:
                 raise Conflict("waiting for attempts, uploads or grants")
