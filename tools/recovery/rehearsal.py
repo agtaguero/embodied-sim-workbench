@@ -61,7 +61,10 @@ def software():
         (
             "contracts/api/trial.py",
             "contracts/api/evaluation.py",
+            "contracts/api/production.py",
+            "tools/evaluation.py",
             "src/workbench/benchmarks/evaluation.py",
+            "src/workbench/benchmarks/production.py",
             "src/workbench/execution/runs.py",
         )
     )
@@ -104,13 +107,17 @@ def validate(data):
             for row in observations[case]
         ):
             raise ValueError("missing rehearsal restore receipt")
+    benchmarks = {"libero", "robotwin", "robocasa"}
     if not any(
-        set(row.get("restored_profiles", {})) >= {"libero", "robotwin", "robocasa"}
+        set(row.get("restored_profiles", {})) >= benchmarks
+        and set(row.get("restored_production", {})) >= benchmarks
+        and row.get("resumed_production")
+        and row["restored_production"]["robocasa"] == row["resumed_production"]
         and row["history"] >= 3
         and row["prepared"] >= 3
         for row in observations["test_recover_evaluation_installations_and_history"]
     ):
-        raise ValueError("missing restored evaluation history")
+        raise ValueError("missing restored production or evaluation history")
     if not any(
         row.get("bytes", 0) > 8 * 1024**2
         and row.get("boundary")

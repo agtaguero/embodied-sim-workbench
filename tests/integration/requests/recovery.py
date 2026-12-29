@@ -19,6 +19,7 @@ from apps.api import create_app
 from apps.api.trial import make_registry
 from apps.orchestrator.trial import bind
 from contracts.api import External, Manifest, Run, Upload
+from contracts.api.trial import Trial
 from contracts.artifacts import Member
 from contracts.execution import Binding
 from tools.delivery.records import Records
@@ -29,6 +30,7 @@ from tools.recovery.restore import Recovery
 from workbench.access import Conflict, Pod, User
 from workbench.execution import queue
 from workbench.execution.retention import collect
+from workbench.execution.runs import inputs as run_inputs
 from workbench.resources.protection import summary
 from workbench.resources.versions import Registry
 from workbench.storage.capacity import Capacity, Full, identity, load, save
@@ -1258,12 +1260,12 @@ def test_recover_evaluation_installations_and_history(
     site,
     enabled,
     staged_evaluation,
+    staged_demonstration,
     tmp_path,
     monkeypatch,
 ):
-    """Three real programs on tiny fixture files. No engine or device work is attested."""
+    """Use the real installers on tiny files. No engine or device work is attested."""
     from contracts.api.evaluation import Choice, Selection
-    from contracts.api.trial import Trial
     from tools.delivery.admission import roles
     from tools.recovery import postgres
     from workbench.execution import gates
@@ -1282,6 +1284,7 @@ def test_recover_evaluation_installations_and_history(
         site.call("POST", f"runs/{older}/actions/pause")
 
     profiles = []
+    demonstrations = []
     expected = {"libero": 7, "robotwin": 0, "robocasa": 7}
     for key, seed in expected.items():
         simulation = (
@@ -1293,16 +1296,23 @@ def test_recover_evaluation_installations_and_history(
             update={"images": dict(base.inputs.images, benchmark=simulation)}
         )
         directory = {"libero": "pi05-libero", "robotwin": "pi05-twin", "robocasa": "pi05-casa"}[key]
-        profiles.append(install(base.model_copy(update={"inputs": inputs}), key, seed, directory))
+        template = base.model_copy(update={"inputs": inputs})
+        profiles.append(install(template, key, seed, directory))
+        _, stage_demo = staged_demonstration(template, key)
+        demonstrations.append(stage_demo())
     candidate = Trial.model_validate_json(
-        base.model_copy(update={"evaluations": tuple(profiles)}).canonical_bytes()
+        base.model_copy(
+            update={"evaluations": tuple(profiles), "production": tuple(demonstrations)}
+        ).canonical_bytes()
     )
     # Keep registration and worker inputs on opposite physical disks.
     material = pair.nvme / "staged"
     shutil.copytree(tmp_path, material)
+    manifests = {}
     for key, record in entries.items():
         root = material / Path(record["root"]).relative_to(tmp_path)
         asset = Upload.model_validate_json(json.dumps(record["asset"]))
+        manifests[key] = asset.manifest
         site.registry.catalog["lab", "trial", key] = Entry(root, asset)
         site.call(
             "PUT",
@@ -1315,8 +1325,17 @@ def test_recover_evaluation_installations_and_history(
     scene = profiles[0].environment.model_dump()
     site.call("PUT", "assets/source", note(weights, scene, family="pi05", training="fixture"))
     assert site.call("POST", path(weights, "check"))["valid"]
+    # The paused MimicGen request predates all evaluations and the other two recipes.
+    mimic = next(p for p in demonstrations if p.recipe.benchmark == "robocasa")
+    previous = base.model_copy(update={"production": (mimic,)})
     with site.db.session() as db:
-        gates.activate(db, candidate, base.digest())
+        gates.activate(db, previous, base.digest())
+    with TestClient(create_app(site.registry, site.tokens.get, site=previous)) as api:
+        site.api = api
+        paused = site.call("PUT", f"production/{mimic.digest()}/pending")["run_id"]
+        site.call("POST", f"runs/{paused}/actions/pause")
+    with site.db.session() as db:
+        gates.activate(db, candidate, previous.digest())
 
     def choose(profile):
         case = profile.program.scenarios[0]
@@ -1355,10 +1374,28 @@ def test_recover_evaluation_installations_and_history(
         assert reports["session"]["groups"][0]["valid"] == 1
         assert reports["twin"]["runs"][0]["paused"]
 
-    anchor = pair.capture("matrix")
+        anchor = pair.capture("matrix")
+        # No request has used this production recipe yet.
+        unused = next(p for p in demonstrations if p.recipe.benchmark == "robotwin")
+        site.call("DELETE", f"versions/{unused.request.config.protocol.version_id}")
+        site.call("PUT", f"production/{unused.digest()}/revoked", code=409)
+        with pytest.raises(ValueError, match="production version"):
+            backup.snapshot(pair.source, "revoked", "data")
+        backup.abandon(pair.source, "revoked")
+
     index = Vault(pair.source).index("matrix", anchor)
     business = index["business"]
     assert len(business["evaluation_runs"]) == 3
+    sources.check_profiles(previous, business)
+    for ref, _ in run_inputs(mimic.request):
+        revoked = [
+            dict(r, state="hidden") if r["id"] == ref.version_id else r
+            for r in business["versions"]
+        ]
+        with pytest.raises(ValueError, match="production version"):
+            sources.check_profiles(previous, dict(business, versions=revoked))
+        with pytest.raises(ValueError, match="queued version"):
+            sources.check_profiles(base, dict(business, versions=revoked))
     missing = [r for r in business["versions"] if r["id"] != weights["version_id"]]
     with pytest.raises(ValueError, match="evaluation version"):
         sources.check_profiles(candidate, dict(business, versions=missing))
@@ -1375,6 +1412,12 @@ def test_recover_evaluation_installations_and_history(
     assert all(
         p.inputs.directory + "/" + p.program.benchmark + "/tiny.xml" in members for p in profiles
     )
+    assert {
+        "sample-robotwin/robotwin/assets/scene.xml",
+        "sample-robocasa/robocasa/objects/scene.xml",
+        "sample-robocasa/robocasa/parent.json",
+        "sample-robocasa/robocasa/source.hdf5",
+    } <= set(members)
     material.rename(pair.nvme / "offline")
     Path(pair.source["inputs"]).rename(pair.hdd / "offline")
     with monkeypatch.context() as patch:
@@ -1391,7 +1434,7 @@ def test_recover_evaluation_installations_and_history(
     restored = {p.program.benchmark: p.program.scenarios[0].seed for p in trial.evaluations}
     assert restored == expected
     cache = folder(pair.nvme / "cache")
-    for profile in trial.evaluations:
+    for profile in (*trial.evaluations, *trial.production):
         assert prepare_inputs(profile.inputs, target.output / "original", cache) == "prepared"
         assert prepare_inputs(profile.inputs, target.output / "original", cache) == "reused"
 
@@ -1412,6 +1455,7 @@ def test_recover_evaluation_installations_and_history(
             dict(weights, kind="weights", state="ready")
         ]
         assert recovered.call("GET", f"runs/{twin}/status")["paused"]
+        assert recovered.call("GET", f"runs/{paused}/status")["paused"]
         assert recovered.call("PUT", "evaluations/session", selection(candidate))["runs"] == [
             binding.run_id
         ]
@@ -1421,7 +1465,9 @@ def test_recover_evaluation_installations_and_history(
             pinned = Trial.model_validate_json(
                 db.execute("SELECT site FROM dispatch WHERE run_id=%s", (older,)).fetchone()["site"]
             )
-            assert not pinned.evaluations and pinned.inputs == trial.inputs
+            assert (
+                not pinned.evaluations and not pinned.production and pinned.inputs == trial.inputs
+            )
             assert db.execute(
                 "SELECT pending FROM preparations WHERE run_id=%s", (twin,)
             ).fetchone()["pending"]
@@ -1438,13 +1484,64 @@ def test_recover_evaluation_installations_and_history(
                 and item.details["input"] == trial.evaluations[1].inputs.digest()
             )
             free(db, item, "succeeded")
+            for run in (casa, twin):
+                recovered.call("POST", f"runs/{run}/actions/pause")
+            catalog, resumed = check_production(
+                recovered, db, trial, paused, demonstrations, manifests
+            )
         assert recovered.call("PUT", "evaluations/next", selection(trial))["runs"]
         print(
             json.dumps(
                 dict(
                     restored_profiles=restored,
+                    restored_production=catalog,
+                    resumed_production=resumed,
                     history=len(reports),
                     prepared=len(trial.evaluations),
                 )
             )
         )
+
+
+def check_production(site, db, trial, paused, demonstrations, manifests):
+    """Read the registered bytes and check the Job specs without starting a cluster."""
+
+    def dispatch(job, demo):
+        item = registered(site, db, "prepare")
+        assert item.key == (site.project, job) and item.details["input"] == demo.inputs.digest()
+        free(db, item, "succeeded")
+        item = registered(site, db, "device")
+        assert item.key == (site.project, job)
+        containers = item.job.body["spec"]["template"]["spec"]["containers"]
+        assert {c["name"]: c["image"] for c in containers} == demo.inputs.images
+        site.call("POST", f"runs/{job}/actions/pause")
+        free(db, item, "paused")
+
+    production = {p.recipe.benchmark: p for p in trial.production}
+    catalog = {
+        row["id"]: row["digest"] for row in site.call("GET", "production") if not row["reason"]
+    }
+    assert catalog == {key: p.digest() for key, p in production.items()}
+    resumed = production["robocasa"]
+    pinned = Trial.model_validate_json(
+        db.execute("SELECT site FROM dispatch WHERE run_id=%s", (paused,)).fetchone()["site"]
+    )
+    assert pinned.production == (resumed,) and not pinned.evaluations
+    site.call("POST", f"runs/{paused}/actions/resume")
+    dispatch(paused, resumed)
+    for demo in demonstrations:
+        key = demo.recipe.benchmark
+        for ref, _ in run_inputs(demo.request):
+            manifest = manifests[ref.version_id]
+            assert manifest.version(ref.version_id) == ref
+            for i, member in enumerate(manifest.members):
+                data = site.call(
+                    "GET",
+                    f"versions/{ref.version_id}/members/{i}?sha256={ref.sha256}",
+                    who="reader",
+                )
+                assert sha256(data).hexdigest() == member.sha256
+        run = site.call("PUT", f"production/{catalog[key]}/demo-{key}")
+        assert run["config_sha256"] == demo.request.config.digest()
+        dispatch(run["run_id"], production[key])
+    return catalog, resumed.digest()

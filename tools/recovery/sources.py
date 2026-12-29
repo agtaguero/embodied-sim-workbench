@@ -13,6 +13,7 @@ from contracts.api.trial import Trial
 from tools.recovery import dependencies
 from tools.recovery.media import directory, name, read
 from workbench.benchmarks.evaluation import resolve
+from workbench.execution.runs import inputs as run_inputs
 from workbench.storage.capacity import digest
 from workbench.storage.content import Mismatch, ObjectLocation, read_catalog
 from workbench.storage.objects import Objects, object_key
@@ -80,9 +81,25 @@ def origin(config, entries, group):
 
 def check_profiles(site, business):
     """Installed choices must still name registered, readable, project-local versions."""
-    if not site or not site.evaluations:
+    if not site:
         return
     versions = {v["id"]: v for v in business["versions"] if v["project"] == site.inputs.project}
+
+    def require(ref, kind, installation):
+        row = versions.get(ref.version_id)
+        if (
+            not row
+            or row["sha256"] != ref.sha256
+            or row["kind"] != kind
+            or row["state"] != "ready"
+            or not row["available"]
+        ):
+            raise ValueError(f"missing or changed {installation} version")
+
+    for item in site.production:
+        for ref, kind in run_inputs(item.request):
+            require(ref, kind, "production")
+
     for profile in site.evaluations:
         materials = (
             profile.environment,
@@ -90,19 +107,22 @@ def check_profiles(site, business):
             profile.policy.normalization,
             *profile.launches.values(),
         )
-        references = [(ref, "material") for ref in materials]
-        references.append((profile.policy.weights, "weights"))
-        for ref, kind in references:
-            row = versions.get(ref.version_id)
-            if (
-                not row
-                or row["sha256"] != ref.sha256
-                or row["kind"] != kind
-                or row["state"] != "ready"
-                or not row["available"]
-            ):
-                raise ValueError("missing or changed evaluation version")
+        for ref in materials:
+            require(ref, "material", "evaluation")
+        require(profile.policy.weights, "weights", "evaluation")
 
+    # A queued GPU job can outlive its installed recipe. The dispatcher still
+    # requires ready versions when resuming it, even if the user paused it.
+    for row in business["runs"]:
+        if row["project"] != site.inputs.project or row["state"] != "preparing":
+            continue
+        request = CreateRun.model_validate_json(row["request"])
+        if request.requirements.gpus:
+            for ref, kind in run_inputs(request):
+                require(ref, kind, "queued")
+
+    if not site.evaluations:
+        return
     # Resolve only selections made against this exact template. Older completed
     # runs retain their submitted identities and may predate this installation.
     binding = site.digest()
