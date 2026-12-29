@@ -2,7 +2,8 @@
 
 import fcntl
 import os
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -211,20 +212,41 @@ class Vault:
 
     def copy(self, index, fetch, remaining):
         """Use only independently verified bytes. Repair through a fresh inode."""
+        # Queue only immutable, file-backed inputs. Leave S3 requests serial.
+        # The main thread owns deduplication, directory creation and the budget.
+        limit = 16
+        pending = deque()
         transfer = Counter()
-        for group, number, member in unique(index):
-            label = group["backup"]
-            path = self.blob(label, member, create=True)
-            if path.exists():
-                try:
-                    read(path, member)
-                except Mismatch:
-                    pass
+
+        def finish():
+            while pending:
+                pending.popleft().result()
+
+        with ThreadPoolExecutor(max_workers=limit) as pool:
+            for group, number, member in unique(index):
+                label = group["backup"]
+                path = self.blob(label, member, create=True)
+                if path.exists():
+                    try:
+                        read(path, member)
+                    except Mismatch:
+                        pass
+                    else:
+                        transfer["reused"] += member.size
+                        continue
+                if transfer[label] + member.size > remaining[label]:
+                    raise Full("increase the approved backup peak")
+                transfer[label] += member.size
+
+                def write(out, g=group, i=number, m=member):
+                    fetch(g, i, m, out)
+
+                if group["type"] == "inputs" and member.size <= 8 * 1024**2:
+                    if len(pending) == limit:
+                        pending.popleft().result()
+                    pending.append(pool.submit(atomic, path, write))
                 else:
-                    transfer["reused"] += member.size
-                    continue
-            if transfer[label] + member.size > remaining[label]:
-                raise Full("increase the approved backup peak")
-            atomic(path, lambda out, g=group, i=number, m=member: fetch(g, i, m, out))
-            transfer[label] += member.size
+                    finish()
+                    atomic(path, write)
+            finish()
         return dict(transfer)
