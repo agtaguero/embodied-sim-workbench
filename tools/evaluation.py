@@ -20,6 +20,7 @@ from workbench.benchmarks.evaluation import (
     programs,
     validate,
 )
+from workbench.storage.content import BoundCatalog, read_catalog
 
 
 class Installation(Contract):
@@ -174,6 +175,7 @@ def register(db, candidate, catalog, *, owner, origin, active):
             if (
                 ref != asset.manifest.version(name)
                 or row["project"] != project
+                or row.get("library", "trial") != "trial"
                 or asset.kind != ("weights" if ref == profile.policy.weights else "material")
                 or not name.startswith("eval-")
                 or versions.get(name, ref) != ref
@@ -224,7 +226,7 @@ def main():
         parser.error("registration requires --register-as, --origin and --active")
     config = args.config
     site = Trial.model_validate_json((config / "trial.json").read_bytes())
-    catalog = json.loads((config / "catalog.json").read_bytes())
+    catalog, objects = read_catalog(config / "catalog.json")
     selections = [
         Installation.model_validate(x) for x in json.loads(args.installation.read_bytes())
     ]
@@ -234,7 +236,14 @@ def main():
     candidate = Trial.model_validate_json(
         site.model_copy(update={"evaluations": profiles}).canonical_bytes()
     )
-    seal(config / "catalog.candidate.json", json.dumps(catalog, sort_keys=True).encode())
+    document = (
+        BoundCatalog(
+            format="workbench-catalog/1", objects=objects, entries=catalog
+        ).canonical_bytes()
+        if objects
+        else json.dumps(catalog, sort_keys=True).encode()
+    )
+    seal(config / "catalog.candidate.json", document)
     seal(config / "trial.candidate.json", candidate.canonical_bytes())
     registered = 0
     if args.register_as:
