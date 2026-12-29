@@ -205,7 +205,7 @@ def specification(
                 target = "/app/third_party/libero" if provider == "libero" else "/materials"
                 env = dict(PYTHONPATH=path + target)
                 cpu, ram = (4, 16) if production else (2, 8)
-            if evaluation:
+            if evaluation or production:
                 env.update(
                     OPENPI_DATA_HOME="/tmp/openpi",
                     NUMBA_CACHE_DIR="/tmp/numba",
@@ -217,7 +217,8 @@ def specification(
                     TMPDIR="/tmp",
                 )
                 if role == "benchmark":
-                    cpu, ram = 9, evaluation.simulator_gib(vectorized)
+                    if evaluation:
+                        cpu, ram = 9, evaluation.simulator_gib(vectorized)
                     if provider == "robotwin":
                         env.update(
                             PYTHONPATH="/code:/app/robotwin:/app:/opt/deps",

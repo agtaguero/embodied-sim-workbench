@@ -116,6 +116,13 @@ class Production(Contract):
             != {role: image.split("@sha256:")[1] for role, image in self.inputs.images.items()}
             or c.action_source != ("operator" if r.benchmark == "libero" else "script")
             or c.protocol.sha256 != r.digest()
+            or (
+                self.inputs.inventory
+                and (
+                    r.benchmark == "libero"
+                    or self.inputs.inventory.index.sha256 != c.environment.sha256
+                )
+            )
             or self.request.requirements.gpus != 1
             or self.request.sources
             or len(c.work) != 1
@@ -269,12 +276,8 @@ class Trial(Contract):
 
     @model_validator(mode="after")
     def coherent(self) -> Self:
-        if (
-            self.inputs.directory
-            or self.inputs.inventory
-            or any(p.inputs.directory or p.inputs.inventory for p in self.production)
-        ):
-            raise ValueError("evaluation-specific inputs on another task")
+        if self.inputs.directory or self.inputs.inventory:
+            raise ValueError("unexpected directory or inventory for the example")
         if "policy" not in self.inputs.images or len(
             {p.recipe.benchmark for p in self.production}
         ) != len(self.production):
