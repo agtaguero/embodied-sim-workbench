@@ -255,12 +255,33 @@ def _validate(cases, retain):
     return retain
 
 
+def _step(env, commands, active):
+    import numpy as np
+
+    # This is the synchronous vector API. Replies are dense in the requested
+    # order even when the remaining environment IDs are no longer contiguous.
+    obs, rewards, done, infos = env.step(commands, id=active)
+    if any(len(items) != len(active) for items in (obs, rewards, done, infos)):
+        raise ValueError("incomplete vector environment reply")
+    for j, slot in enumerate(active):
+        if (
+            type(infos[j]["env_id"]) is not int
+            or infos[j]["env_id"] != slot
+            or not isinstance(done[j], (bool, np.bool_))
+            or not np.isfinite(rewards[j])
+            or infos[j]["engine_done"]
+        ):
+            raise ValueError("invalid vector environment reply")
+    return obs, rewards, done, infos
+
+
 def _run(cases, infer, directory, retain):
     import numpy as np
 
     selected = _validate(cases, retain)
     started = perf_counter()
     first = cases[0]
+    # Load torch before the GL environment to avoid a native teardown crash on CPU.
     bddl, states, prompt = _task(first["group"], first["task"])
     from libero.libero.envs import SubprocVectorEnv
 
@@ -274,8 +295,16 @@ def _run(cases, infer, directory, retain):
         env.seed(first["seed"] + indices[0])
         initial = states[indices]
         decision = env.set_init_state(initial)
-        for _ in range(5):
-            settled, _, _, info = env.step(np.zeros((count, 7)))
+        if len(decision) != count:
+            raise ValueError("missing initial observation")
+        active = list(range(count))
+        for tick in range(1, 6):
+            settled, _, _, info = _step(env, np.zeros((count, 7)), active)
+            if any(
+                info[i]["clock_ns"] != round(initial[i, 0] * 1e9) + tick * 50_000_000
+                for i in active
+            ):
+                raise ValueError("discontinuous LIBERO settling clock")
         reset = perf_counter() - start
         episodes = []
         for i, case in enumerate(cases):
@@ -291,14 +320,11 @@ def _run(cases, infer, directory, retain):
             episode.observe(settled[i], info[i])
             episodes.append(episode)
         results = [None] * count
-        active = list(range(count))
         for step in range(1, first["max_steps"] + 1):
             commands = np.stack([episodes[i].next_action(infer) for i in active])
-            obs, rewards, done, infos = env.step(commands, id=active)
+            obs, rewards, done, infos = _step(env, commands, active)
             remaining = []
             for j, i in enumerate(active):
-                if infos[j]["env_id"] != i or not np.isfinite(rewards[j]):
-                    raise ValueError("invalid vector environment reply")
                 episode = episodes[i]
                 episode.observe(obs[j], infos[j])
                 if done[j] or step == first["max_steps"]:

@@ -85,6 +85,22 @@ def test_native_score_requires_the_requested_layout(tmp_path):
         dojo._result(tmp_path, 2)
 
 
+@pytest.mark.parametrize("layout,score", [(0, 0.75), (False, 1.0), (0.0, 1.0), (0, True), (0, 1.0)])
+def test_native_success_requires_full_score_and_integer_layout(tmp_path, layout, score):
+    data = dict(
+        eval_time=1,
+        details={"0": dict(layout_id=layout, success=True, score=score)},
+        score=100 * score,
+        success_rate=1.0,
+    )
+    (tmp_path / "_result.json").write_text(json.dumps(data))
+    if type(layout) is int and type(score) is float and score == 1.0:
+        assert dojo._result(tmp_path, 0)["success"]
+    else:
+        with pytest.raises(ValueError, match="score"):
+            dojo._result(tmp_path, 0)
+
+
 def test_missing_or_unsafe_layout_is_not_replaced(tmp_path, monkeypatch):
     monkeypatch.setenv("ROBODOJO_MATERIALS", str(tmp_path))
     case = dict(group="Generalization", task="stack_blocks", seed=0, index=0, work_id="abc")

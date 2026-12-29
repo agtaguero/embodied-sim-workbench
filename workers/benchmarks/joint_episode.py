@@ -17,21 +17,36 @@ CAMERAS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
 
 
 def actions(stream, obs):
+    state = obs["state"]
+    if state.dtype != np.float32 or state.shape != (14,):
+        raise ValueError("invalid joint state tensor")
     send(stream, canonical({"prompt": obs["prompt"]}))
-    for key in ("state", *CAMERAS):
-        send(stream, obs[key].tobytes())
-    return np.frombuffer(receive(stream), dtype="<f8").reshape(50, 14)
+    send(stream, state.astype("<f4", copy=False).tobytes())
+    for camera in CAMERAS:
+        image = obs[camera]
+        if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
+            raise ValueError("invalid joint image tensor")
+        send(stream, image.tobytes())
+    chunk = np.frombuffer(receive(stream), dtype="<f8").reshape(50, 14)
+    if not np.isfinite(chunk).all():
+        raise ValueError("non-finite dual-arm actions")
+    return chunk
 
 
 def handle(stream, infer, image_shape):
     while True:
         message = json.loads(receive(stream))
-        if "result" in message:
+        if not isinstance(message, dict):
+            raise ValueError("invalid simulator message")
+        if set(message) == {"result"} and isinstance(message["result"], dict):
             return message["result"]
-        obs = {
-            "prompt": message["prompt"],
-            "state": np.frombuffer(receive(stream), "<f4").reshape(14),
-        }
+        prompt = message.get("prompt")
+        if set(message) != {"prompt"} or not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("invalid simulator instruction")
+        state = np.frombuffer(receive(stream), "<f4").reshape(14)
+        if not np.isfinite(state).all():
+            raise ValueError("non-finite simulator state")
+        obs = {"prompt": prompt, "state": state}
         for camera in CAMERAS:
             obs[camera] = np.frombuffer(receive(stream), np.uint8).reshape(image_shape)
         chunk = infer(obs)
@@ -44,6 +59,7 @@ def run_child(module, case, infer, directory, retain, image_shape, cwd):
     """Pass fixed-size, pickle-free arrays. Only return after the simulator exits cleanly."""
     parent, child = socket.socketpair()
     with parent, child:
+        parent.settimeout(1200)  # Same inactivity limit as the policy connection.
         fd = child.fileno()
         cmd = [sys.executable, "-u", "-m", module, str(fd)]
         with subprocess.Popen(

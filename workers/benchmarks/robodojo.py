@@ -192,9 +192,12 @@ def _result(path, index):
     if (
         result["eval_time"] != 1
         or len(result["details"]) != 1
+        or type(entry["layout_id"]) is not int
         or entry["layout_id"] != index
         or type(entry["success"]) is not bool
+        or type(entry["score"]) not in (int, float)
         or not 0 <= entry["score"] <= 1
+        or (entry["success"] and entry["score"] != 1.0)
         or result["success_rate"] != float(entry["success"])
         or not math.isclose(result["score"], entry["score"] * 100)
     ):
