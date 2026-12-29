@@ -162,6 +162,29 @@ def lab(tmp_path, monkeypatch):
     return Harness(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("previous_release", [False, True])
+def test_fast_forward_requires_fresh_authorization_before_export(
+    lab, monkeypatch, previous_release
+):
+    lab.authorize()
+    if previous_release:
+        assert lab.controller.auto()["status"] == "released"
+    previous = lab.state
+    events = lab.events.copy()
+    exported = []
+    monkeypatch.setattr(automatic, "export", lambda source, tree: exported.append(source))
+    lab.main(2)
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.controller.auto()
+    assert exported == []
+    assert lab.state == previous and lab.events == events
+    assert not load(lab.controller.ledger.path)["operations"]
+    lab.authorize()
+    lab.v = 2
+    assert lab.controller.auto()["status"] == "released"
+    assert exported == [lab.rev]
+
+
 def test_authorized_fast_forward_only_and_no_repeated_apply(lab, monkeypatch):
     with pytest.raises(RuntimeError, match="authorized"):
         lab.controller.auto()
@@ -176,11 +199,12 @@ def test_authorized_fast_forward_only_and_no_repeated_apply(lab, monkeypatch):
     assert lab.controller.auto()["status"] == "unchanged"
     assert lab.events.count("build") == 1
     lab.main(2)
+    lab.authorize()
     assert lab.controller.auto()["status"] == "unchanged"
     assert lab.events.count("copy") == 1
     lab.rev = "3" * 40
     with pytest.raises(RuntimeError, match="descendant"):
-        lab.controller.auto()
+        lab.authorize()
     lab.rev = "2" * 40
     monkeypatch.setenv("WB_TOOL_IMAGE", tool(2))
     with pytest.raises(RuntimeError, match="authorized"):
@@ -285,9 +309,11 @@ def test_interrupted_rollback_returns_to_preupgrade_version_and_pauses(lab):
     lab.authorize()
     first = lab.controller.auto()
     lab.main(2)
+    lab.authorize()
     lab.v = 2
     lab.controller.auto()
     lab.main(3)
+    lab.authorize()
     lab.v = 3
     lab.actions.update(probe=RuntimeError("failed smoke"), undo=InterruptedError())
     with pytest.raises(InterruptedError):
@@ -333,6 +359,7 @@ def test_timeout_rechecks_the_prior_application_and_withdraws_only_this_drain(la
     lab.authorize()
     existing = lab.controller.auto()
     lab.main(2)
+    lab.authorize()
     lab.v = 2
 
     def defer(argv, *args, **kwargs):
@@ -430,9 +457,11 @@ def test_missing_active_image_with_a_good_rollback_pointer_blocks_upgrade(lab):
     lab.authorize()
     first = lab.controller.auto()["active"]
     lab.main(2)
+    lab.authorize()
     lab.v = 2
     second = lab.controller.auto()["active"]
     lab.main(3)
+    lab.authorize()
     lab.v = 3
     lab.actions["inspect"] = ValueError("missing active layer")
     with pytest.raises(ValueError, match="missing active"):
@@ -465,6 +494,7 @@ def test_lost_open_reply_after_withdrawal_never_claims_a_release(lab):
     lab.authorize()
     initial = lab.controller.auto()["active"]
     lab.main(2)
+    lab.authorize()
     lab.v = 2
     lab.actions.update(closed=InterruptedError(), open=InterruptedError())
     with pytest.raises(InterruptedError):
