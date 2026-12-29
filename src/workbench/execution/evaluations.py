@@ -76,12 +76,17 @@ def comparison_key(cfg, outcomes):
     """Only compare identical committed scene and prompt sequences, in episode order."""
     if not outcomes:
         return None
-    twin = cfg.evaluation.benchmark == "robotwin"
+    provider = cfg.evaluation.benchmark
     conditions = []
     for measurement in outcomes:
-        scene = measurement.native_seed if twin else measurement.scene_sha256
+        scene = measurement.native_seed if provider == "robotwin" else measurement.scene_sha256
         if scene is None:
             return None
+        if provider == "robocasa":
+            # The same seeded kitchen and prompt can reset objects on opposite counters.
+            if measurement.initial_state_sha256 is None:
+                return None
+            scene = (scene, measurement.initial_state_sha256)
         conditions.append((scene, measurement.instruction))
     # Exclude model, its normalization and launch files, never task/seed, action mapping,
     # benchmark runtime, scene identity, repeat count or start conditions.

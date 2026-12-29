@@ -184,7 +184,13 @@ def test_stream_seal_readback_and_resume(
         elif provider == "robodojo":
             row.update(layout_id=i, layout_sha256="1" * 64, physics_steps=20)
         elif provider == "robocasa":
-            row.update(layout_id=20, style_id=26, split="pretrain", initial_simulation_ns=0)
+            row.update(
+                layout_id=20,
+                style_id=26,
+                split="pretrain",
+                initial_simulation_ns=0,
+                initial_state_sha256="9" * 64,
+            )
         elif provider == "robotwin":
             row["physics_steps"] = 5
             assert case["start_seed"] == 100000 + i * 2
@@ -217,6 +223,15 @@ def test_stream_seal_readback_and_resume(
             # Matching shallow scores cannot mask a different raw physical clock,
             # initial state or command count.
             record = json.loads(data)
+            if provider == "robocasa":
+                assert row.measurement.initial_state_sha256 == "9" * 64
+                old = dict(record)
+                del old["initial_state_sha256"]
+                with pytest.raises(ValueError):
+                    check_record(canonical(old), batch, row, cfg)
+                previous = row.measurement.model_copy(update={"initial_state_sha256": None})
+                legacy = row.model_copy(update={"measurement": previous})
+                check_record(canonical(old), batch, legacy, cfg)
             changes = [
                 {"steps": 4},
                 {"episode": float(record["episode"])},
@@ -240,6 +255,9 @@ def test_stream_seal_readback_and_resume(
                         {"layout_id": -1},
                         {"style_id": 21},
                         {"layout_id": 26},
+                        {"initial_state_sha256": None},
+                        {"initial_state_sha256": "incomplete"},
+                        {"initial_state_sha256": "b" * 64},
                     ],
                     "robodojo": [
                         {"layout_id": 1},

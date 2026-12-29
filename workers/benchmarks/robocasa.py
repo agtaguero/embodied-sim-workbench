@@ -2,6 +2,7 @@
 
 import re
 from collections import deque
+from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
@@ -65,6 +66,30 @@ def policy_input(state, images, instruction):
     return result
 
 
+def initial_digest(sim):
+    """Hash the selected reset before any action, using the native replay representation.
+
+    RoboCasa365 1.0.1 uses robosuite 1.5.2. As in robomimic EnvRobosuite.get_state,
+    bind the MuJoCo XML and MjSimState.flatten() (time, qpos, qvel). This includes
+    object placements that are missing from both the layout ID and the robot vector.
+    """
+    xml = sim.model.get_xml()
+    state = sim.get_state().flatten()
+    if (
+        not isinstance(xml, str)
+        or not xml.strip()
+        or state.shape != (1 + sim.model.nq + sim.model.nv,)
+        or state.dtype.kind != "f"
+        or state.dtype.itemsize != 8
+        or not np.isfinite(state).all()
+    ):
+        raise ValueError("invalid RoboCasa365 initial simulation state")
+    digest = sha256(b"robocasa365/1.0.1/reset/1\x00")
+    digest.update(sha256(xml.encode()).digest())
+    digest.update(state.astype("<f8", copy=False).tobytes())
+    return digest.hexdigest()
+
+
 def episode(case, env, infer, convert_action, directory, *, retain):
     import av
 
@@ -91,6 +116,7 @@ def episode(case, env, infer, convert_action, directory, *, retain):
         raise ValueError("unexpected RoboCasa365 instruction, split or control frequency")
     reset = perf_counter() - start
     initial = round(native.sim.data.time * 1_000_000_000)
+    initial_state_sha256 = initial_digest(native.sim)
     event("reset", index=case["index"], task=case["task"])
     horizon = case["max_steps"]
     plan = deque()
@@ -165,6 +191,7 @@ def episode(case, env, infer, convert_action, directory, *, retain):
         replan_steps=REPLAN,
         remaining_actions_discarded=len(plan),
         initial_simulation_ns=initial,
+        initial_state_sha256=initial_state_sha256,
         native_state_dim=16,
         native_action_dim=12,
         model_state_dim=32,
