@@ -127,8 +127,10 @@ class Capacity:
                     raise ValueError("wrong volume: " + key)
                 device = v["identity"][0]
                 fs = os.statvfs(path)
-                if fs.f_flag & os.ST_RDONLY:
-                    raise ValueError("read-only destination")
+                # The dispatcher sees archive volumes read-only. Count every
+                # reservation, but require write access only for this operation.
+                if amounts.get(key) and fs.f_flag & os.ST_RDONLY:
+                    raise Full("read-only destination: " + key)
                 avail = fs.f_bavail * fs.f_frsize
                 free[device] = min(avail, free.get(device, avail))
                 floors[device] = max(

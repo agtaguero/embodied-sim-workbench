@@ -1,9 +1,39 @@
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
 from workbench.storage.capacity import Capacity, Full, identity, load
+
+
+def test_dispatch_counts_read_only_archives_without_write_access(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    volumes = {}
+    for name in ("cache", "archive"):
+        path = tmp_path / name
+        path.mkdir()
+        volumes[name] = dict(
+            path=str(path), identity=identity(path), reserve=10, runtime=0, eviction=0
+        )
+    store = Capacity(tmp_path, volumes)
+    store.initialize()
+    readonly = set()
+    monkeypatch.setattr(
+        os,
+        "statvfs",
+        lambda path: SimpleNamespace(
+            f_flag=os.ST_RDONLY if str(path) in readonly else 0, f_frsize=1, f_bavail=100
+        ),
+    )
+    store.reserve("snapshot", {"archive": 60})
+    readonly.add(volumes["archive"]["path"])
+    store.reserve("prepare", {"cache": 30})
+    with pytest.raises(Full, match="insufficient"):
+        store.reserve("new", {"cache": 1})
+    with pytest.raises(Full, match="read-only"):
+        store.reserve("another", {"archive": 1})
+    assert set(load(store.path)["operations"]) == {"prepare", "snapshot"}
 
 
 def test_one_filesystem_serializes_reservations_and_survives_restart(tmp_path, monkeypatch):

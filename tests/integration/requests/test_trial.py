@@ -6,12 +6,37 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.orchestrator.trial import authorize, bind, events, release
-from apps.web.gateway import gateway
+from apps.web.gateway import gateway, startup_template
 from contracts.api import Manifest
 from workbench.access import Denied, Pod
 from workbench.execution import cluster
 
 from .test_runs import submission
+
+
+@pytest.mark.parametrize("result", [200, 401, 403, None])
+def test_gateway_installed_before_control(monkeypatch, result):
+    delays = []
+    monkeypatch.setattr("apps.web.gateway.time.sleep", delays.append)
+
+    def respond(request):
+        assert request.method == "GET" and request.url.path == "/trial"
+        if result is None or (result == 200 and len(delays) < 2):
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(result, json={"project": "test"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url="https://control") as client:
+        if result == 200:
+            assert startup_template(client) == {"project": "test"}
+            assert delays == [0.5, 1]
+        elif result is None:
+            with pytest.raises(httpx.ConnectError):
+                startup_template(client)
+            assert sum(delays) == 15.5
+        else:
+            with pytest.raises(httpx.HTTPStatusError):
+                startup_template(client)
+            assert not delays
 
 
 def test_worker_events_can_share_a_log_line():
