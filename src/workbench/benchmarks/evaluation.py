@@ -65,22 +65,35 @@ def layout(key):
             )
             for axis in axes
         )
-        actions = tuple(
-            component(name, "command", "robot", "command")
-            for name in (
-                "eef.dx",
-                "eef.dy",
-                "eef.dz",
-                "eef.drx",
-                "eef.dry",
-                "eef.drz",
-                "gripper",
-                "base.dx",
-                "base.dy",
-                "base.yaw",
-                "base.torso",
-                "base.mode",
+
+        # Gym receives unthresholded model commands. These are not achieved
+        # positions or velocities, and may exceed the controller input interval.
+        def command(name, frame, mode, meaning):
+            return Channel(
+                name=name, unit="normalized command", frame=frame, mode=mode, meaning=meaning
             )
+
+        actions = (
+            *(
+                command(
+                    "eef.d" + axis, "base", "delta", f"OSC {axis} translation, scaled to ±0.05 m"
+                )
+                for axis in "xyz"
+            ),
+            *(
+                command(
+                    "eef.dr" + axis, "base", "delta", f"OSC {axis} axis-angle, scaled to ±0.5 rad"
+                )
+                for axis in "xyz"
+            ),
+            command("gripper", "gripper", "command", "Open below 0.5, close otherwise"),
+            command("base.dx", "base heading", "velocity", "Forward velocity command"),
+            command("base.dy", "base heading", "velocity", "Lateral velocity command"),
+            command("base.yaw", "base heading", "velocity", "Angular velocity command about z"),
+            command("base.torso", "base", "delta", "Torso height increment along z"),
+            command(
+                "base.mode", "base", "command", "Base control mode, -1 below 0.5 and +1 otherwise"
+            ),
         )
         cameras = tuple(
             Camera(name=c, height=256, width=256)

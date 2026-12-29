@@ -3,6 +3,7 @@
 import os
 import shutil
 import sys
+from hashlib import sha256
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -41,6 +42,12 @@ def retain_trace(root, task, index, row):
         or not np.isfinite(actions).all()
     ):
         raise ValueError("invalid native trace")
+    if provider in ("robotwin", "robodojo") and (
+        ns[0] != 0 or ns[-1] != row["physics_steps"] * 4_000_000 or (np.diff(ns) % 4_000_000).any()
+    ):
+        raise ValueError("invalid physics tick")
+    if provider == "libero" and ns[0] != row["settled_ns"]:
+        raise ValueError("first settled frame differs")
     frames = []
     for i in range(steps + 1):
         path = member(raw, f"frame-{i}.npz")
@@ -55,8 +62,6 @@ def retain_trace(root, task, index, row):
                 np.savez(root / f"frame-{index}-{i}.npz", state=states[i], **images)
         frames.append(path)
     if provider == "robotwin":
-        if (np.diff(ns) % 4_000_000).any():
-            raise ValueError("invalid physics tick")
         with ZipFile(root / (name + ".zip"), "x", allowZip64=True) as out:
             for path in [arrays, *frames]:
                 out.write(path, path.name)
@@ -71,7 +76,14 @@ def retain_trace(root, task, index, row):
         initial = member(raw, "initial.npz")
         with np.load(initial, allow_pickle=False) as data:
             if (
-                data["state"].shape != (8,)
+                data["ns"].shape != ()
+                or data["ns"].dtype != np.int64
+                or data["ns"].item() != row["first_decision_ns"]
+                or data["sim_state"].ndim != 1
+                or data["sim_state"].size < 2
+                or not np.isfinite(data["sim_state"]).all()
+                or sha256(data["sim_state"].tobytes()).hexdigest() != row["initial_sha256"]
+                or data["state"].shape != (8,)
                 or not np.isfinite(data["state"]).all()
                 or any(
                     data[c.name].shape != (c.height, c.width, 3) or data[c.name].dtype != np.uint8
