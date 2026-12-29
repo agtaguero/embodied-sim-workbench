@@ -36,8 +36,24 @@ def run(stream, task, keep, seed, first, root, adapter):
     provider = plan["benchmark"]
     vector = plan["vectorized"]
     count = len(cfg["work"])
-    if not 0 <= first < count or vector and first:
+    if (
+        type(first) is not int
+        or not 0 <= first < count <= plan["scenario"]["repetitions"]
+        or vector is not (provider == "libero" and count == 20)
+        or (vector and first)
+    ):
         raise ValueError("unexpected evaluation cursor")
+    retain = plan["retain"]
+    if list(keep) != ([] if retain is None else [cfg["work"][retain]["work_id"]]):
+        raise ValueError("retention does not match the assignment")
+    ready = False
+
+    def signal_ready():
+        nonlocal ready
+        if not ready:
+            event("ready", benchmark=provider)
+            ready = True
+
     stride = 50 if provider in ("robotwin", "robodojo") else 5
     for start in range(first, count, count if vector else 1):
         cases = [case_for(task, i, seed) for i in range(start, count if vector else start + 1)]
@@ -46,9 +62,11 @@ def run(stream, task, keep, seed, first, root, adapter):
 
         def predict(case, obs, invocations=calls, expected=prompts):
             i = case["index"]
+            if type(i) is not int or i not in invocations:
+                raise ValueError("unexpected active episode")
             if expected.setdefault(i, obs["prompt"]) != obs["prompt"]:
                 raise ValueError("instruction changed during a native episode")
-            values = query(stream, task, i, invocations[i] * stride, obs)
+            values = query(stream, task, i, invocations[i] * stride, obs, on_ready=signal_ready)
             invocations[i] += 1
             return values
 
@@ -70,12 +88,16 @@ def run(stream, task, keep, seed, first, root, adapter):
         for offset, current in enumerate(cases):
             row = records[offset]
             i = current["index"]
+            steps = row["steps"]
             if (
-                not calls[i]
+                type(steps) is not int
+                or not 0 < steps <= current["max_steps"]
+                or calls[i] != (steps + stride - 1) // stride
                 or row.get("requests", calls[i]) != calls[i]
                 or prompts[i] != row["instruction"]
+                or (provider == "libero" and row["native_seed"] != current["seed"] + i)
             ):
-                raise ValueError("native prompt or policy count changed")
+                raise ValueError("native episode, prompt or policy count changed")
             if provider == "robotwin":
                 seed = row["next_seed"]
             row.update(
@@ -101,8 +123,8 @@ def run(stream, task, keep, seed, first, root, adapter):
         if response == b"committed":
             send(stream, b"stop")
             return
-        if response != b"continue":
-            raise ValueError("missing commit acknowledgement")
+        if response != b"continue" or vector or start + 1 >= count:
+            raise ValueError("missing or unexpected commit acknowledgement")
     raise ValueError("unexpected extra work")
 
 
