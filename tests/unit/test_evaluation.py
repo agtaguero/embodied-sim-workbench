@@ -362,3 +362,77 @@ def test_restage_candidate_preserves_approved_storage(
     ).evaluations == (profile,)
     assert (config / "trial.json").read_bytes() == site.canonical_bytes()
     assert index.exists()
+
+
+@pytest.mark.parametrize("key", ["libero", "robotwin", "robocasa"])
+def test_installed_production_and_evaluation_keep_distinct_materials(
+    site, staged_evaluation, staged_demonstration, tmp_path, key
+):
+    install_eval, catalog, root = staged_evaluation
+    profile = install_eval(site, key, 0 if key == "robotwin" else 7)
+    plan, install = staged_demonstration(site, key)
+    before = len(catalog)
+    with pytest.raises(ValueError, match="production materials"):
+        install(plan.model_copy(update={"environment": "0" * 64}))
+    assert len(catalog) == before
+    native = install()
+    assert native == install() and len(catalog) == before + 6
+    candidate = Trial.model_validate_json(
+        site.model_copy(
+            update={"evaluations": (profile,), "production": (native,)}
+        ).canonical_bytes()
+    )
+    bundle = candidate.bundle(native.request)
+    assert bundle == native.inputs and bundle.directory != profile.inputs.directory
+    cache = tmp_path / "ready"
+    cache.mkdir()
+    assert prepare(bundle, root, cache) == "prepared"
+    assert prepare(bundle, root, cache) == "reused"
+    prepared = cache / bundle.digest()
+    assert not (prepared / "input").exists()
+    job = specification(candidate, "run", "attempt", False, start=0, production=native)
+    sim, data = job["spec"]["template"]["spec"]["containers"]
+    env = {row["name"]: row.get("value") for row in sim["env"]}
+    assert sim["command"][-1] == "workers.benchmarks.produce"
+    assert data["command"][-1] == "workers.data.production"
+    assert sim["resources"]["claims"] and "claims" not in data["resources"]
+    assert sim["resources"]["limits"] == {"cpu": "4", "memory": "16Gi"}
+    if key == "libero":
+        assert (
+            not bundle.inventory and (prepared / key / "scripts/collect_demonstration.py").exists()
+        )
+        assert "/app/third_party/libero" in env["PYTHONPATH"]
+        return
+    if key == "robotwin":
+        assert env["VK_ICD_FILENAMES"].endswith("/nvidia_icd.json")
+        assert "/app/robotwin" in env["PYTHONPATH"] and (prepared / key / "demo_clean.yml").exists()
+    else:
+        assert env["MUJOCO_GL"] == "egl" and (prepared / key / "source.hdf5").exists()
+        assert (prepared / key / "parent.json").exists()
+    assert bundle.inventory.index.sha256 == native.request.config.environment.sha256
+    assert [p.read_bytes() for p in prepared.rglob("scene.xml")] == [b"asset"]
+    changed = candidate.model_dump(mode="json")
+    changed["production"][0]["request"]["config"]["environment"]["sha256"] = "f" * 64
+    import json
+
+    with pytest.raises(ValueError, match="production binding"):
+        Trial.model_validate_json(json.dumps(changed))
+    path = bundle.origin(root) / bundle.inventory.index.path
+    path.write_text("{}")
+    with pytest.raises(ValueError):
+        install()
+    with pytest.raises(ValueError):
+        prepare(bundle, root, cache)
+
+
+def test_production_rejects_scene_or_parent_from_another_recipe(
+    site, staged_evaluation, staged_demonstration
+):
+    _, catalog, root = staged_evaluation
+    plan, install = staged_demonstration(site, "robocasa")
+    with pytest.raises(ValueError, match="task, instruction"):
+        install(plan.model_copy(update={"instruction": "another task"}))
+    recipe = plan.recipe.model_copy(update={"parent": "train-2"})
+    with pytest.raises(ValueError, match="training provenance"):
+        install(plan.model_copy(update={"recipe": recipe}))
+    assert not catalog

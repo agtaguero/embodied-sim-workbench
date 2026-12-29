@@ -55,3 +55,95 @@ def staged_evaluation(tmp_path, monkeypatch):
         return stage(site, records, original, config, item)
 
     return install, records, original
+
+
+@pytest.fixture
+def staged_demonstration(staged_evaluation, tmp_path, monkeypatch):
+    import json
+    from hashlib import sha256
+
+    from contracts.api.production import Recipe, TrainingParent
+    from tools.evaluation import Demonstration, inventory, stage_production
+    from workbench.benchmarks import evaluation, libero, production
+    from workbench.benchmarks.protocols import required_protocols
+
+    _, catalog, root = staged_evaluation
+    config = tmp_path / "configuration"
+
+    def setup(site, key="robocasa"):
+        directory = "sample-" + key
+        base = root / directory
+        folder = base / key
+        folder.mkdir(parents=True)
+        provider = production.OPTIONS[key][0]
+        task = dict(
+            libero=libero.TASK, robotwin="beat_block_hammer", robocasa="PickPlaceCounterToSink"
+        )[key]
+        recipe = Recipe(
+            schema_version="production/1",
+            benchmark=key,
+            revision=required_protocols()[provider]["source"],
+            task=task,
+            seed=0,
+            limit=100,
+            split="train",
+            recording_seconds=120 if key == "libero" else None,
+            parent="train-1" if key == "robocasa" else None,
+            template="PnPCounterToSink" if key == "robocasa" else None,
+        )
+        instruction = task.replace("_", " ")
+        layout = libero.layout() if key == "libero" else evaluation.layout(key)
+        if key == "libero":
+            for path in (
+                f"bddl_files/{libero.SUITE}/{task}.bddl",
+                f"init_files/{libero.SUITE}/{task}.pruned_init",
+            ):
+                target = folder / "libero/libero" / path
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"fixture")
+            for path in production.CAPTURE_FILES:
+                (base / path).parent.mkdir(exist_ok=True)
+                (base / path).write_bytes(b"capture")
+                monkeypatch.setitem(production.CAPTURE_FILES, path, sha256(b"capture").hexdigest())
+        else:
+            if key == "robotwin":
+                layout = layout.model_copy(update={"fps": 15})
+                (folder / "demo_clean.yml").write_bytes(b"clean")
+                monkeypatch.setattr(production, "TWIN_CONFIG", sha256(b"clean").hexdigest())
+            else:
+                (folder / "source.hdf5").write_bytes(b"human")
+                parent = TrainingParent(
+                    task=task,
+                    trajectory_id=recipe.parent,
+                    split=recipe.split,
+                    sha256=sha256(b"human").hexdigest(),
+                )
+                (folder / "parent.json").write_bytes(parent.canonical_bytes())
+            (folder / "task.json").write_text(
+                json.dumps(
+                    dict(
+                        task=task,
+                        revision=recipe.revision,
+                        instruction=instruction,
+                        layout_sha256=layout.digest(),
+                    )
+                )
+            )
+            scene = folder / ("assets" if key == "robotwin" else "objects")
+            scene.mkdir()
+            (scene / "scene.xml").write_bytes(b"asset")
+        item = Demonstration(
+            directory=directory,
+            recipe=recipe,
+            layout=layout,
+            instruction=instruction,
+            simulation=site.inputs.images["benchmark"],
+            environment=inventory(base).digest(),
+        )
+
+        def install(plan=item):
+            return stage_production(site, catalog, root, config, plan)
+
+        return item, install
+
+    return setup

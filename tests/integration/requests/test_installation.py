@@ -57,3 +57,51 @@ def test_register_checks_identity_and_leaves_activation_to_release(
             )
             == 6
         )
+
+
+def test_register_production_is_explicit_and_fails_before_mixed_catalogue_writes(
+    site,
+    enabled,
+    staged_evaluation,
+    staged_demonstration,
+):
+    install, catalog, _ = staged_evaluation
+    profile = install(enabled)
+    _, stage_demo = staged_demonstration(enabled)
+    native = stage_demo()
+    candidate = Trial.model_validate_json(
+        enabled.model_copy(
+            update={"packaged": True, "production": (native,), "evaluations": (profile,)}
+        ).canonical_bytes()
+    )
+    with site.db.session() as conn:
+        state = conn.execute(
+            "SELECT template, origin::text FROM active_bindings CROSS JOIN recovery_state WHERE project=%s",
+            (site.project,),
+        ).fetchone()
+    args = dict(owner="alice", origin=state["origin"], active=state["template"])
+    name = native.request.config.environment.version_id
+    wrong = {**catalog, name: {**catalog[name], "project": "foreign"}}
+    with pytest.raises(ValueError, match="catalogue differs"):
+        register(site.db, candidate, wrong, include_production=True, **args)
+    with site.db.session() as conn:
+        assert not conn.execute(
+            "SELECT id FROM versions WHERE project=%s AND id LIKE 'eval-%%'", (site.project,)
+        ).fetchall()
+    assert register(site.db, candidate, catalog, **args) == 6
+    for _ in range(2):
+        assert register(site.db, candidate, catalog, include_production=True, **args) == 12
+    with site.db.session() as conn:
+        assert (
+            conn.execute(
+                "SELECT template FROM active_bindings WHERE project=%s", (site.project,)
+            ).fetchone()["template"]
+            == state["template"]
+        )
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM versions WHERE project=%s AND id LIKE 'demo-%%' AND state='ready' AND available",
+                (site.project,),
+            ).fetchone()["n"]
+            == 6
+        )
