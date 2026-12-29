@@ -13,6 +13,7 @@ CASES = {
     "test_two_disk_daily_supplement",
     "test_snapshot_pin_cas_and_incremental",
     "test_damage_capacity_and_missing_object",
+    "test_active_trial_requires_cpu_and_example_inputs",
     "test_paused_run_restore_resume",
     "test_trajectory_delivery_scope",
     "test_git_and_oci_closure",
