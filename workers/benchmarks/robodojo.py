@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 
 from workers.benchmarks.joint_episode import CAMERAS, run_child, serve
-from workers.common.session import digest
+from workers.common.session import canonical, digest
 
 DIMENSIONS = {"arm_dim": [6, 6], "ee_dim": [1, 1]}
 SOURCE = "90cdf710580e4fa6585961dbec0fdb881050fd2b"
@@ -61,28 +61,41 @@ SAMPLE_LAYOUTS = {
 }
 
 
-def verify_layouts(root: Path):
-    """Measure a complete read-only tree against the fixed upstream revision."""
-    from contracts.api import Manifest
-    from contracts.artifacts import Member
+def _layout_bytes(path):
+    # The largest JSON layout in the pinned tree is 41,485 bytes.
+    with open(path, "rb") as stream:
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("oversize RoboDojo layout")
+    return data
 
+
+def verify_layouts(root: Path):
+    """Return measured Manifest members in canonical order without importing control packages."""
     directory = root / LAYOUT_ROOT
     if not directory.is_dir() or directory.resolve() != directory:
         raise ValueError("missing or indirect RoboDojo layout tree")
-    names = []
-    for member in directory.rglob("*"):
-        if member.is_symlink():
-            raise ValueError("indirect RoboDojo layout member")
-        if not member.is_dir():
-            names.append(str(member.relative_to(root)))
-    tree = Manifest(members=tuple(Member.measure(root, name) for name in sorted(names)))
-    if tree.digest() != LAYOUT_TREE:
+    members = []
+    with os.scandir(directory) as seeds:
+        for seed in seeds:
+            if seed.name not in ("0", "1", "2") or not seed.is_dir(follow_symlinks=False):
+                raise ValueError("unexpected or indirect RoboDojo layout directory")
+            with os.scandir(seed.path) as layouts:
+                for item in layouts:
+                    if not item.is_file(follow_symlinks=False) or not re.fullmatch(
+                        r"[A-Za-z0-9_]+_[0-9]+\.json", item.name
+                    ):
+                        raise ValueError("unexpected or indirect RoboDojo layout member")
+                    name = f"{LAYOUT_ROOT}/{seed.name}/{item.name}"
+                    data = _layout_bytes(item.path)
+                    members.append(dict(path=name, size=len(data), sha256=digest(data)))
+    members.sort(key=lambda member: member["path"])
+    if digest(canonical({"members": members})) != LAYOUT_TREE:
         raise ValueError("wrong RoboDojo layout revision or incomplete tree")
-    return tree
+    return tuple(members)
 
 
-def verify_layout(case, root=None):
-    """Validate one staged sample or require the full pinned tree for any other index."""
+def _checked_layout(case, root=None, *, expected=None):
     task, seed, index = case["task"], case["seed"], case["index"]
     if (
         not re.fullmatch(r"[A-Za-z0-9_]+", task)
@@ -98,12 +111,20 @@ def verify_layout(case, root=None):
     layout = root / LAYOUT_ROOT / str(seed) / f"{task}_{index}.json"
     if not layout.is_file() or layout.resolve() != layout:
         raise ValueError("missing or indirect RoboDojo layout")
-    if index == 0 and task in SAMPLE_LAYOUTS:
-        if digest(layout.read_bytes()) != SAMPLE_LAYOUTS[task][seed]:
-            raise ValueError("wrong RoboDojo sample layout digest")
-    else:
-        verify_layouts(root)
-    return layout
+    if expected is None:
+        if index == 0 and task in SAMPLE_LAYOUTS:
+            expected = SAMPLE_LAYOUTS[task][seed]
+        else:
+            name = str(layout.relative_to(root))
+            expected = next((m["sha256"] for m in verify_layouts(root) if m["path"] == name), None)
+    if digest(_layout_bytes(layout)) != expected:
+        raise ValueError("wrong RoboDojo sample layout digest")
+    return layout, expected
+
+
+def verify_layout(case, root=None):
+    """Validate one staged sample or require the full pinned tree for any other index."""
+    return _checked_layout(case, root)[0]
 
 
 class Episode:
@@ -236,8 +257,8 @@ def _check_targets(manager, action):
     return grippers
 
 
-def _episode(env, case, episode, directory):
-    layout = verify_layout(case)
+def _episode(env, case, episode, directory, expected):
+    layout, checksum = _checked_layout(case, expected=expected)
     index = case["index"]
     if (
         env.config_name != "arx_x5"
@@ -297,6 +318,8 @@ def _episode(env, case, episode, directory):
     recording += perf_counter() - before
     path = Path(env.save_dir)
     entry = _result(path, index)
+    if digest(_layout_bytes(layout)) != checksum:
+        raise ValueError("RoboDojo layout changed during the episode")
     tag = "success" if entry["success"] else "fail"
     video = path / f"episode_0000000_cam_head_{tag}.mp4"
     import cv2
@@ -324,7 +347,7 @@ def _episode(env, case, episode, directory):
         frame_count=len(episode.ticks),
         observation_count=len(episode.ticks),
         physics_steps=int(episode.ticks[-1] - episode.ticks[0]),
-        layout_sha256=digest(layout.read_bytes()),
+        layout_sha256=checksum,
         source=SOURCE,
         assets=ASSETS,
     )
@@ -362,7 +385,7 @@ def _license():
         raise RuntimeError("Isaac Sim 5.1 requires explicit Omniverse EULA acceptance")
 
 
-def _simulate(case, episode, directory, report):
+def _simulate(case, episode, directory, report, *, expected=None):
     _license()
     started = perf_counter()
     os.environ.update(ROBODOJO_RUN_ID=case["work_id"], EVAL_NUM="native")
@@ -404,7 +427,7 @@ def _simulate(case, episode, directory, report):
             if launcher.enable_monitor:
                 launcher.get_monitor().reset()
             startup = perf_counter() - started
-            result = _episode(env, case, episode, directory)
+            result = _episode(env, case, episode, directory, expected)
         result["timing"]["startup"] = startup
         # Kit may exit the process from close() when fast shutdown is active.
         # The parent checks both this report and a clean child exit.
@@ -416,13 +439,17 @@ def _simulate(case, episode, directory, report):
 def run(case, infer, directory, *, retain=False):
     """Run the selected zero-based native layout in a fresh Kit process."""
     _license()
-    verify_layout(case)
+    # Only the private socket receives this pin. Never accept it from the assignment.
+    # Kit rechecks the selected bytes without rescanning all 8,070 files.
+    _, checksum = _checked_layout(case)
+    child_case = dict(case, verified_layout=checksum)
     with tempfile.TemporaryDirectory() as cwd:
-        return run_child(__name__, case, infer, directory, retain, (480, 640, 3), cwd)
+        return run_child(__name__, child_case, infer, directory, retain, (480, 640, 3), cwd)
 
 
 def _child(case, infer, raw, directory, report):
-    _simulate(case, Episode(infer, raw), directory, report)
+    expected = case.pop("verified_layout")
+    _simulate(case, Episode(infer, raw), directory, report, expected=expected)
 
 
 if __name__ == "__main__":

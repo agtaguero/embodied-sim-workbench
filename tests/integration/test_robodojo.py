@@ -176,3 +176,61 @@ def test_unsampled_layout_requires_verified_tree(tmp_path, monkeypatch):
     path.with_name("other").symlink_to(path)
     with pytest.raises(ValueError, match="indirect"):
         dojo.verify_layouts(tmp_path)
+
+
+def test_role_without_contracts_rechecks_pinned_layout_and_complete_tree(tmp_path, monkeypatch):
+    from contracts.api import Manifest
+    from contracts.artifacts import Member
+
+    case = dict(group="Open", task="align_blocks", seed=1, index=1, work_id="ep1")
+    folder = tmp_path / dojo.LAYOUT_ROOT
+    files = [
+        folder / name for name in ("2/other_0.json", "1/align_blocks_1.json", "0/other_2.json")
+    ]
+    for i, path in enumerate(files):
+        path.parent.mkdir(parents=True)
+        path.write_text(str(i))
+    manifest = Manifest(
+        members=tuple(Member.measure(tmp_path, str(p.relative_to(tmp_path))) for p in sorted(files))
+    )
+    monkeypatch.setattr(dojo, "LAYOUT_TREE", manifest.digest())
+    # Only the CPU preflight has the control-side contracts.
+    for name in ("contracts", "contracts.api", "contracts.artifacts", "pydantic"):
+        monkeypatch.setitem(sys.modules, name, None)
+    assert Manifest(members=dojo.verify_layouts(tmp_path)) == manifest
+    layout, checksum = dojo._checked_layout(case, tmp_path)
+    assert layout == files[1] and checksum == manifest.members[1].sha256
+    assert dojo.verify_layout(dict(case, task="other", seed=2, index=0), tmp_path) == files[0]
+
+    # A value in the job itself never authenticates an incomplete or changed tree.
+    files[0].write_text("9")
+    with pytest.raises(ValueError, match="revision"):
+        dojo.verify_layout(dict(case, verified_layout=checksum), tmp_path)
+
+    # The private child receives the actual parent pin and hashes the current bytes.
+    monkeypatch.setattr(dojo, "verify_layouts", pytest.fail)
+    assert dojo._checked_layout(case, tmp_path, expected=checksum) == (layout, checksum)
+    layout.write_text("8")
+    with pytest.raises(ValueError, match="digest"):
+        dojo._checked_layout(case, tmp_path, expected=checksum)
+
+
+def test_tree_rejects_indirect_seed_unsupported_name_or_oversize_layout(tmp_path):
+    root = tmp_path / dojo.LAYOUT_ROOT
+    target = tmp_path / "elsewhere"
+    root.mkdir(parents=True)
+    target.mkdir()
+    seed = root / "0"
+    seed.symlink_to(target)
+    with pytest.raises(ValueError, match="indirect"):
+        dojo.verify_layouts(tmp_path)
+    seed.unlink()
+    seed.mkdir()
+    path = seed / "bad:name_0.json"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="unexpected"):
+        dojo.verify_layouts(tmp_path)
+    path.unlink()
+    (seed / "other_0.json").write_bytes(b"0" * 65537)
+    with pytest.raises(ValueError, match="oversize"):
+        dojo.verify_layouts(tmp_path)
