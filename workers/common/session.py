@@ -78,7 +78,7 @@ def authorized(path):
         time.sleep(0.3)
 
 
-def assignment():
+def assignment(*, evaluation=False):
     data = authorized("/instance")
     task = data["task"]
     binding = task["binding"]
@@ -93,6 +93,10 @@ def assignment():
     except (OSError, ValueError) as exc:
         event("missing-input")
         raise SystemExit(44) from exc
+    if evaluation:
+        if not task["config"].get("evaluation"):
+            raise ValueError("expected an evaluation assignment")
+        return task, data["retain"], data.get("start_seed")
     return task, data["retain"]
 
 
@@ -107,6 +111,9 @@ def check_inputs(data, role):
         "benchmark": ("libero", Path("/app/third_party/libero")),
         "policy": ("input", Path("/inputs")),
     }[role]
+    provider = data.get("task", {}).get("config", {}).get("evaluation", {}).get("benchmark")
+    if role == "benchmark" and provider and provider != "libero":
+        prefix, root = provider, Path("/materials")
     count = 0
     for path, size in data["sizes"].items():
         scope, _, name = path.partition("/")

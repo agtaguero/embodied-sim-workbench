@@ -21,7 +21,7 @@ from contracts.api.trial import Trial
 from contracts.execution import Assignment, Binding
 from workbench.access import Denied, User, member
 from workbench.datasets.service import for_run
-from workbench.execution import cluster
+from workbench.execution import cluster, runs
 from workbench.execution.inspection import inspection, valid_cpu
 from workbench.resources.versions import Registry
 from workbench.storage.content import Entry, ObjectLocation, read_catalog
@@ -151,6 +151,12 @@ def application():
                 plan = for_run(conn, config.project, row["run_id"])
             if not valid_cpu(pinned, request, plan):
                 raise Denied
+        resume = {}
+        if request.config.evaluation and request.config.evaluation.benchmark == "robotwin":
+            with db.session() as conn:
+                history = runs.submissions(conn, config.project, row["run_id"])
+            start = history[-1].batch.results[-1].measurement.next_seed if history else 100000
+            resume = {"start_seed": start}
         task = Assignment(
             schema_version="execution/1",
             kind="task",
@@ -165,6 +171,7 @@ def application():
         )
         return {
             "task": task,
+            **resume,
             "retain": pinned.retained(request) if request.requirements.gpus else (),
             **({"recipe": native.recipe} if native else {}),
             **({"dataset": plan} if plan else {}),

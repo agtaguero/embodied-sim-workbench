@@ -16,13 +16,15 @@ from apps.api import assets
 from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.api.datasets import Export, Inspect
+from contracts.api.evaluation import Selection
 from contracts.api.production import Control, Preview
 from contracts.api.protection import Protection
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
+from workbench.benchmarks import evaluation
 from workbench.benchmarks.production import catalog
 from workbench.datasets import service as datasets
-from workbench.execution import queue, retention, runs
+from workbench.execution import evaluations, queue, retention, runs
 from workbench.execution.inspection import dataset_request, inspection
 from workbench.execution.interaction import Sessions
 from workbench.resources import protection
@@ -168,11 +170,39 @@ def create_app(
     ) -> Run:
         actor = auth()
         with registry.database.session() as db, db.transaction():
+            if body.config.evaluation:
+                raise Conflict("choose an installed evaluation through the catalogue")
             if site:
                 return queue.enqueue(db, project, actor, key, body, site, interactive)
             return runs.create(db, project, actor, key, body)
 
     sessions = Sessions()
+
+    @router.get("/benchmarks")
+    def benchmarks(project: Id, auth: Auth):
+        with registry.database.session() as db:
+            member(db, project, auth())
+            return evaluation.catalog(site if site and site.inputs.project == project else None)
+
+    @router.put("/evaluations/{key}")
+    def evaluate(project: Id, key: Id, body: Annotated[Selection, wire(Selection)], auth: Auth):
+        with registry.database.session() as db, db.transaction():
+            return evaluations.enqueue(db, project, auth(), key, body, site)
+
+    @router.get("/evaluations")
+    def recent(
+        project: Id,
+        auth: Auth,
+        before: Annotated[int, Query(gt=0, le=2**63 - 1)] = 2**63 - 1,
+        limit: Annotated[int, Query(gt=0, le=100)] = 20,
+    ):
+        with registry.database.session() as db:
+            return evaluations.listing(db, project, auth(), before, limit)
+
+    @router.get("/evaluations/{key}")
+    def summary(project: Id, key: Id, auth: Auth):
+        with registry.database.session() as db:
+            return evaluations.report(db, project, auth(), key)
 
     @router.get("/production")
     def production(project: Id, auth: Auth):

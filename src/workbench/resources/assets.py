@@ -182,6 +182,15 @@ def bindings(db, project, site, version):
         for request in requests
         if any(ref == version for ref, _ in runs.inputs(request))
     }
+    for profile in site.evaluations:
+        if version in (
+            profile.protocol,
+            profile.environment,
+            *profile.launches.values(),
+            profile.policy.weights,
+            profile.policy.normalization,
+        ):
+            tasks.add(profile.protocol.version_id)
     if site.recipe == version:
         tasks.add(site.recipe.version_id)
     return sorted(tasks)

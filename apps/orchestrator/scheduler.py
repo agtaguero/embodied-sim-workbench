@@ -86,10 +86,6 @@ class Scheduler:
                 return
             site = Trial.model_validate_json(row["site"])
             key = (row["project"], row["run_id"])
-            if device and self.device:
-                available = self.device.available(idle=True)
-                if available is None or available < site.minimum_mib:
-                    return
             try:
                 request = authorize(db, key)
                 dataset = None if row["gpu"] else for_run(db, *key)
@@ -100,6 +96,11 @@ class Scheduler:
             except (Denied, ValueError):
                 queue.finish(db, key, preparation, "input-withdrawn")
                 return
+            profile = site.profile(request)
+            if device and self.device:
+                available = self.device.available(idle=True)
+                if available is None or available < (profile or site).minimum_mib:
+                    return
             if db.execute(queue.PENDING, key).fetchone():
                 queue.finish(db, key, preparation, "pending-upload")
                 return
@@ -120,6 +121,7 @@ class Scheduler:
                 dataset=bool(dataset),
                 start=start,
                 production=production,
+                evaluation=profile,
             )
             job = cluster.Job(self.kube, body)
             info = {
@@ -130,7 +132,7 @@ class Scheduler:
             if self.budget:
                 try:
                     extra = dataset.workspace_bytes() if dataset else 0
-                    self.budget.reserve(attempt, lane, production or site, extra)
+                    self.budget.reserve(attempt, lane, production or profile or site, extra)
                 except Full:
                     return
             db.execute(

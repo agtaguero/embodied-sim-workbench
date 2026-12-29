@@ -2,7 +2,13 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
+from pydantic import (
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    model_serializer,
+    model_validator,
+)
 
 from contracts import Contract, Id, Sha256, Text, Version
 
@@ -67,6 +73,22 @@ class Participant(Contract):
     launch_spec: Version
 
 
+class Scenario(Contract):
+    group: Id
+    task: Id
+    seed: NonNegativeInt
+    repetitions: PositiveInt = Field(le=100)
+    max_steps: PositiveInt
+
+
+class Evaluation(Contract):
+    benchmark: Literal["libero", "robotwin", "robocasa", "robodojo"]
+    scenario: Scenario
+    vectorized: bool = False
+    # A retained native trajectory can have a variable physical clock.
+    retain: NonNegativeInt | None
+
+
 class RunConfig(Contract):
     schema_version: Literal["execution/1"]
     task: Version
@@ -77,9 +99,31 @@ class RunConfig(Contract):
     action_source: Literal["policy", "operator", "script", "recording"]
     policy: Policy | None
     work: tuple[WorkItem, ...] = Field(min_length=1)
+    evaluation: Evaluation | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        values = handler(self)
+        if self.evaluation is None:
+            values.pop("evaluation", None)
+        return values
 
     @model_validator(mode="after")
     def validate_plan(self) -> Self:
+        if self.evaluation:
+            plan = self.evaluation
+            if (
+                self.action_source != "policy"
+                or plan.vectorized != (plan.benchmark == "libero" and len(self.work) == 20)
+                or len(self.work) > plan.scenario.repetitions
+                or plan.retain is not None
+                and plan.retain >= len(self.work)
+                or any(
+                    w.seed != plan.scenario.seed or w.work_id != f"episode-{i}"
+                    for i, w in enumerate(self.work)
+                )
+            ):
+                raise ValueError("invalid evaluation sequence")
         if (self.action_source == "policy") != (self.policy is not None):
             raise ValueError("policy binding must match the action source")
         roles = {p.role for p in self.participants}

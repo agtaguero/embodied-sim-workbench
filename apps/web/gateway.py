@@ -133,6 +133,24 @@ def gateway(client, origin, preview, dist, peer):
             body.extend(chunk)
         return dict(content=bytes(body), headers={"Content-Type": "application/json"})
 
+    @app.get("/api/benchmarks")
+    def benchmarks():
+        return proxy("GET", "benchmarks")
+
+    @app.put("/api/evaluations/{key}")
+    async def evaluate(key: Id, request: Request):
+        return await run_in_threadpool(
+            proxy, "PUT", f"evaluations/{key}", **await limited_json(request, 128 * 1024)
+        )
+
+    @app.get("/api/evaluations")
+    def evaluations(before: int = 2**63 - 1):
+        return proxy("GET", "evaluations", params={"before": before})
+
+    @app.get("/api/evaluations/{key}")
+    def evaluation(key: Id):
+        return proxy("GET", f"evaluations/{key}")
+
     @app.post("/api/runs/{run_id}/control")
     async def send(run_id: Id, request: Request):
         return await run_in_threadpool(

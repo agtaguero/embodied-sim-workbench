@@ -1,15 +1,47 @@
 """Internal, site-bound inputs for the single-Job development trial."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Self
 
 from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from contracts import Contract, Id, Sha256, Version
-from contracts.api import CreateRun, Manifest
+from contracts.api import CreateRun, Manifest, Requirements
+from contracts.api.evaluation import Choice, Program
 from contracts.api.production import Recipe, TrainingParent
+from contracts.artifacts import Member
+from contracts.execution import (
+    Evaluation,
+    Layout,
+    Participant,
+    Policy,
+    RunConfig,
+    WorkItem,
+)
 
 DigestImage = Annotated[str, StringConstraints(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")]
+
+
+class Inventory(Contract):
+    """A CPU-verified environment manifest, separate from the small dispatch record."""
+
+    index: Member
+    size: int = Field(gt=0)
+
+    def expand(self, root: Path):
+        import hashlib
+
+        path = self.index.verify(root)
+        content = path.read_bytes()
+        files = Manifest.model_validate_json(content)
+        if (
+            hashlib.sha256(content).hexdigest() != self.index.sha256
+            or files.canonical_bytes() != content
+            or sum(m.size for m in files.members) != self.size
+        ):
+            raise ValueError("invalid environment inventory")
+        folder = self.index.path.split("/")[0]
+        return tuple(m.model_copy(update={"path": folder + "/" + m.path}) for m in files.members)
 
 
 class Inputs(Contract):
@@ -20,11 +52,48 @@ class Inputs(Contract):
     code: Sha256
     images: dict[str, DigestImage]
     files: Manifest
+    inventory: Inventory | None = None
+    directory: Id | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        values = handler(self)
+        for field in ("inventory", "directory"):
+            if getattr(self, field) is None:
+                values.pop(field, None)
+        return values
+
+    def origin(self, root: Path):
+        path = root / self.directory if self.directory else root
+        if path.resolve() != path:
+            raise ValueError("indirect input directory")
+        return path
+
+    def members(self, root: Path):
+        if not self.inventory:
+            return self.files.members
+        other = self.inventory.expand(root)
+        return Manifest(
+            members=tuple(sorted((*self.files.members, *other), key=lambda f: f.path))
+        ).members
+
+    def required_bytes(self):
+        return sum(f.size for f in self.files.members) + (
+            self.inventory.size if self.inventory else 0
+        )
 
     @model_validator(mode="after")
     def pinned(self) -> Self:
         if (
             set(self.images) not in ({"benchmark", "policy", "data"}, {"benchmark", "data"})
+            or self.inventory
+            and (
+                self.inventory.index not in self.files.members
+                or self.inventory.index.path
+                not in {
+                    f"{b}/wb-inventory.json" for b in ("libero", "robotwin", "robocasa", "robodojo")
+                }
+            )
             or not self.files.members
         ):
             raise ValueError("incomplete input bundle")
@@ -72,6 +141,71 @@ class Production(Contract):
         return self
 
 
+class Profile(Contract):
+    program: Program
+    inputs: Inputs
+    protocol: Version
+    environment: Version
+    policy: Policy
+    layout: Layout
+    launches: dict[str, Version]
+    minimum_mib: int = Field(ge=13660)
+
+    @model_validator(mode="after")
+    def pins(self) -> Self:
+        if (
+            set(self.launches) != {"policy", "benchmark"}
+            or "policy" not in self.inputs.images
+            or self.program.digest() != self.protocol.sha256
+            or self.inputs.inventory
+            and self.inputs.inventory.index.sha256 != self.environment.sha256
+        ):
+            raise ValueError("missing evaluation protocol or role")
+        return self
+
+    def request(self, choice: Choice) -> CreateRun:
+        scenario = next((s for s in self.program.scenarios if choice.accepts(s)), None)
+        if scenario is None:
+            raise ValueError("task or episode count outside this installation")
+        roles = tuple(
+            Participant(
+                role=role,
+                launch_spec=self.launches[role],
+                image_sha256=self.inputs.images[role].split("@sha256:")[1],
+            )
+            for role in ("benchmark", "policy")
+        )
+        config = RunConfig(
+            schema_version="execution/1",
+            task=self.protocol,
+            protocol=self.protocol,
+            environment=self.environment,
+            layout=self.layout,
+            policy=self.policy,
+            action_source="policy",
+            participants=roles,
+            evaluation=Evaluation(
+                benchmark=self.program.benchmark,
+                scenario=scenario,
+                retain=choice.retain,
+                vectorized=self.program.benchmark == "libero" and choice.count == 20,
+            ),
+            work=tuple(
+                WorkItem(
+                    work_id=f"episode-{i}",
+                    seed=choice.seed,
+                    instruction=scenario.task.replace("_", " "),
+                    initial_condition=self.environment,
+                )
+                for i in range(choice.count)
+            ),
+        )
+        return CreateRun(
+            config=config,
+            requirements=Requirements(cpu_millis=14000, memory_bytes=64 * 1024**3, gpus=1),
+        )
+
+
 class Trial(Contract):
     inputs: Inputs
     # Conservative floor derived from the isolated, fixed 4090 experiment only.
@@ -83,6 +217,7 @@ class Trial(Contract):
     recipe: Version | None = None
     packaged: bool = False
     production: tuple[Production, ...] = ()
+    evaluations: tuple[Profile, ...] = ()
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
@@ -90,21 +225,67 @@ class Trial(Contract):
         values = handler(self)
         if not self.production:
             values.pop("production", None)
+        if not self.evaluations:
+            values.pop("evaluations", None)
         return values
 
     def native(self, request):
         return next((p for p in self.production if p.request == request), None)
 
+    def profile(self, request):
+        plan = request.config.evaluation
+        if not plan:
+            return None
+        s = plan.scenario
+        choice = Choice(
+            group=s.group,
+            task=s.task,
+            seed=s.seed,
+            count=len(request.config.work),
+            retain=plan.retain,
+        )
+        for item in self.evaluations:
+            if (
+                item.program.benchmark == plan.benchmark
+                and item.protocol == request.config.protocol
+                and item.policy == request.config.policy
+                and request == item.request(choice)
+            ):
+                return item
+        raise ValueError("unknown evaluation binding")
+
     def bundle(self, request):
-        item = self.native(request)
+        item = self.native(request) or self.profile(request)
         return item.inputs if item else self.inputs
 
     @model_validator(mode="after")
     def coherent(self) -> Self:
+        if (
+            self.inputs.directory
+            or self.inputs.inventory
+            or any(p.inputs.directory or p.inputs.inventory for p in self.production)
+        ):
+            raise ValueError("evaluation-specific inputs on another task")
         if "policy" not in self.inputs.images or len(
             {p.recipe.benchmark for p in self.production}
         ) != len(self.production):
             raise ValueError("invalid trial recipes")
+        if self.evaluations:
+            if not self.recipe or not self.packaged:
+                raise ValueError("evaluations need a packaged, scheduled site")
+            if len({(e.protocol.sha256, e.policy.weights.sha256) for e in self.evaluations}) != len(
+                self.evaluations
+            ):
+                raise ValueError("duplicate evaluation profile")
+            for profile in self.evaluations:
+                if (
+                    any(
+                        getattr(profile.inputs, k) != getattr(self.inputs, k)
+                        for k in ("node", "namespace", "account", "project", "code")
+                    )
+                    or profile.inputs.images["data"] != self.inputs.images["data"]
+                ):
+                    raise ValueError("different evaluation site")
         for p in self.production:
             if not self.recipe or any(
                 getattr(self.inputs, k) != getattr(p.inputs, k)
@@ -136,6 +317,9 @@ class Trial(Contract):
         return self
 
     def retained(self, request: CreateRun):
+        if self.profile(request):
+            keep = request.config.evaluation.retain
+            return () if keep is None else (request.config.work[keep].work_id,)
         if request == self.default:
             return ()
         if request == self.selected:

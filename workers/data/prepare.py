@@ -13,6 +13,8 @@ from workers.common.session import authorized, canonical, event
 
 def prepare(inputs, original, cache):
     key = inputs.digest()
+    original = inputs.origin(original)
+    members = inputs.members(original)
     final = cache / key
     with (cache / (key + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -20,14 +22,14 @@ def prepare(inputs, original, cache):
             try:
                 if (final / "ready").read_text() != key:
                     raise ValueError("wrong bundle")
-                for item in inputs.files.members:
+                for item in members:
                     item.verify(final)
                 return "reused"
             except (OSError, ValueError):
                 final.rename(cache / f"quarantine-{uuid4().hex}")
         with TemporaryDirectory(dir=cache) as temp:
             stage = Path(temp) / "bundle"
-            for item in inputs.files.members:
+            for item in members:
                 target = stage / item.path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = original / item.path

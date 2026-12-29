@@ -1,0 +1,211 @@
+"""Run both role loops against each other without simulator, driver, network or weights."""
+
+import json
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import numpy as np
+import pytest
+
+from contracts.api import Manifest
+from contracts.api.evaluation import Choice
+from contracts.api.trial import Inputs
+from contracts.artifacts import Member
+from contracts.artifacts.evaluation import check_record, check_results
+from contracts.execution import Assignment
+from workbench.execution.batches import check_batch
+from workers.benchmarks.evaluate import run
+from workers.common.evaluation import decode, query, shape
+from workers.common.session import canonical, send
+from workers.data.libero import build
+from workers.policies import evaluate
+
+
+def assignment(task, staged_evaluation, provider, seed, count, keep):
+    install, _, _ = staged_evaluation
+    inputs = Inputs(
+        project="lab",
+        node="node",
+        namespace="current",
+        account="worker",
+        code="a" * 64,
+        images={k: "test/" + k + "@sha256:" + "b" * 64 for k in ("benchmark", "policy", "data")},
+        files=Manifest(members=(Member(path="test", size=4, sha256="f" * 64),)),
+    )
+    p = install(SimpleNamespace(inputs=inputs), provider, seed)
+    s = p.program.scenarios[0]
+    cfg = p.request(
+        Choice(group=s.group, task=s.task, seed=s.seed, count=count, retain=keep)
+    ).config
+    return Assignment(
+        schema_version="execution/1",
+        kind="task",
+        config=cfg,
+        binding=task.binding.model_copy(update={"config_sha256": cfg.digest()}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "seed", "count", "keep"),
+    [
+        ("libero", 7, 2, 1),
+        ("libero", 7, 20, 9),
+        ("robotwin", 0, 2, 0),
+        ("robocasa", 7, 1, 0),
+        ("robodojo", 1, 1, 0),
+    ],
+)
+def test_stream_seal_readback_and_resume(
+    staged_evaluation, task, provider, seed, count, keep, tmp_path, monkeypatch
+):
+    task = assignment(task, staged_evaluation, provider, seed, count, keep)
+    cfg = task.config
+    wire = task.model_dump(mode="json")
+    layout = cfg.layout
+    retained = [cfg.work[keep].work_id]
+    history = []
+    events = []
+    clock = 1_000_000_000 // layout.fps
+
+    def infer(obs, *, noise):
+        expected = np.random.Generator(np.random.PCG64([seed, len(events), 0])).standard_normal(
+            (cfg.policy.horizon, 32), dtype=np.float32
+        )
+        np.testing.assert_array_equal(expected, noise)
+        events.append(obs["prompt"])
+        return np.full((cfg.policy.horizon, len(layout.actions)), 0.25, dtype=np.float32)
+
+    def episode(case, request, folder, *, retain):
+        i = case["index"]
+        name = case["work_id"]
+        prompt = "native prompt " + str(i)
+        obs = {
+            name: np.ones(dims, dtype=np.float32 if len(dims) == 1 else np.uint8)
+            for name, dims in shape(provider).items()
+        }
+        chunk = request(dict(obs, prompt=prompt))
+        assert np.all(chunk == 0.25)
+        (folder / (name + ".mp4")).write_bytes(b"fake-video")
+        if retain:
+            raw = folder / (name + ".raw")
+            raw.mkdir()
+            state = np.zeros((3, len(layout.state)), np.float32)
+            times = [0, 4_000_000, 20_000_000] if provider == "robotwin" else [0, clock, 2 * clock]
+            np.savez(raw / "arrays.npz", ns=times, state=state, actions=chunk[:2])
+            for index in range(3):
+                images = {
+                    c.name: np.full((c.height, c.width, 3), index, dtype=np.uint8)
+                    for c in layout.cameras
+                }
+                np.savez(raw / f"frame-{index}.npz", **images)
+                if not index and provider == "libero":
+                    np.savez(raw / "initial.npz", state=state[0], ns=0, sim_state=[0, 1], **images)
+        row = dict(
+            steps=2,
+            success=True,
+            score=0.8 if provider == "robodojo" else 1,
+            timing={"seconds": 0.75},
+            instruction=prompt,
+            observation_count=3,
+            frame_count=2 if provider in ("libero", "robocasa") else 3,
+        )
+        if provider == "libero":
+            row["native_seed"] = seed + i
+        if provider == "robotwin":
+            assert case["start_seed"] == 100000 + i * 2
+            start = case["start_seed"]
+            row.update(native_seed=start + 1, next_seed=start + 2, skipped=[dict(seed=start)])
+        return row
+
+    def vector(cases, request, folder, *, retain):
+        return [
+            episode(
+                c, lambda obs, case=c: request(case, obs), folder, retain=c["work_id"] in retain
+            )
+            for c in cases
+        ]
+
+    def publish(raw, start):
+        assert raw == wire
+        batch = build(
+            tmp_path,
+            task,
+            retained,
+            "batch-" + str(start),
+            None if cfg.evaluation.vectorized else start,
+        )
+        assert check_batch(task, tuple(history), batch, cancelled=False)
+        check_results(cfg, history, batch)
+        for row in batch.results:
+            data = (tmp_path / (row.work_id + ".json")).read_bytes()
+            check_record(data, batch, row, cfg)
+            with pytest.raises(ValueError):
+                check_record(canonical(dict(json.loads(data), steps=4)), batch, row, cfg)
+        history.append(batch)
+
+    monkeypatch.setattr(
+        evaluate,
+        "request",
+        lambda _: dict(
+            attempt=task.binding.attempt_id, next=cfg.work[len(history)].work_id, yielding=None
+        ),
+    )
+    first = 100000 if provider == "robotwin" else None
+    adapter = SimpleNamespace(run=episode, run_vector=vector)
+    left, right = socket.socketpair()
+    with ThreadPoolExecutor(1) as pool, left, right:
+        left.settimeout(12)
+        right.settimeout(12)
+        thread = pool.submit(evaluate.serve, left, wire, tmp_path, infer, 0, first, publish)
+        try:
+            run(right, wire, retained, first, 0, tmp_path, adapter)
+        finally:
+            right.close()
+            thread.result(timeout=20)
+    results = [row for batch in history for row in batch.results]
+    assert len(results) == count and history[-1].next_work_id is None
+    assert events == [r.measurement.instruction for r in results]
+    assert len(history) == (1 if count == 20 else count)
+    for i, result in enumerate(results):
+        assert bool(result.trajectory) == (i == keep and provider != "robotwin")
+    source = results[keep].source.member.verify(tmp_path)
+    if provider == "robotwin":
+        with ZipFile(source) as archive:
+            assert set(archive.namelist()) == {"arrays.npz", *(f"frame-{i}.npz" for i in range(3))}
+    else:
+        with np.load(source, allow_pickle=False) as data:
+            assert np.all(data["actions"] == 0.25) and data["ns"][-1] == 2 * clock
+
+
+def test_wire_rejects_wrong_cameras_bad_bytes_and_bad_action(task, staged_evaluation):
+    task = assignment(task, staged_evaluation, "libero", 7, 1, None).model_dump(mode="json")
+    a, b = socket.socketpair()
+    with a, b:
+        a.settimeout(1)
+        b.settimeout(1)
+        with pytest.raises(ValueError, match="incomplete"):
+            query(a, task, 0, 0, {"prompt": "go"})
+        send(a, b"changed")
+        with pytest.raises(ValueError, match="changed"):
+            decode(b, "libero", {"prompt": "go", "frames": [sha256(b"x").hexdigest()] * 3})
+        send(b, canonical(dict(observation="other", actions=[[0.0] * 7] * 10)))
+        obs = {
+            name: np.zeros(dims, np.uint8 if len(dims) == 3 else np.float64)
+            for name, dims in shape("libero").items()
+        }
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
+
+        def peer():
+            from workers.common.session import receive
+
+            header = json.loads(receive(b))
+            decode(b, "libero", header)
+
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(peer)
+            with pytest.raises(ValueError, match="wrong policy"):
+                query(a, task, 0, 0, dict(obs, prompt="go"))
+            result.result()

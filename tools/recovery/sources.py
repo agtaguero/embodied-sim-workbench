@@ -129,9 +129,13 @@ def bind(config, vault, index, snapshots, required):
         root = directory(config["inputs"])
         inputs = {}
         for site in templates:
-            for bundle in (site.inputs, *(p.inputs for p in site.production)):
+            for bundle in (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations))):
                 required.update(bundle.images.values())
-                for member in bundle.files.members:
+                for member in bundle.members(bundle.origin(root)):
+                    if bundle.directory:
+                        member = member.model_copy(
+                            update={"path": bundle.directory + "/" + member.path}
+                        )
                     if inputs.setdefault(member.path, member) != member:
                         raise ValueError("inconsistent pinned input paths")
         by_volume = {}

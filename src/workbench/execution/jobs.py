@@ -18,6 +18,7 @@ def specification(
     dataset=False,
     start=None,
     production=None,
+    evaluation=None,
 ):
     if dataset and not data:
         raise ValueError("expected CPU dataset job")
@@ -25,7 +26,9 @@ def specification(
         raise ValueError("CPU execution is not input preparation")
     if production and (data or production not in trial.production or start not in (None, 0)):
         raise ValueError("unexpected native recipe or cursor")
-    inputs = production.inputs if production else trial.inputs
+    if evaluation and (data or production or evaluation not in trial.evaluations):
+        raise ValueError("unexpected evaluation profile")
+    inputs = (production or evaluation or trial).inputs
     name = ("prepare-" if preparation else "trial-") + attempt
     labels = {"workbench-attempt": attempt}
     volumes = [
@@ -154,11 +157,13 @@ def specification(
         volume("verified", key)
         base.append(dict(mount("verified", "/bundle-key"), subPath="ready"))
         provider = production.recipe.benchmark if production else "libero"
+        if evaluation:
+            provider = evaluation.program.benchmark
         volume("benchmark", key + "/" + provider)
         if not production:
             volume("policy", key + "/input")
         common = {
-            "MINIMUM_MIB": str(trial.minimum_mib),
+            "MINIMUM_MIB": str((evaluation or trial).minimum_mib),
             "BUNDLE_KEY": inputs.digest(),
             "TOKENIZERS_PARALLELISM": "false",
         }
@@ -167,6 +172,11 @@ def specification(
             if production
             else ROLES
         )
+        if evaluation:
+            modules = {
+                "benchmark": "workers.benchmarks.evaluate",
+                "policy": "workers.policies.evaluate",
+            }
         for role, module in modules.items():
             path = "/code:/app:/app/packages/openpi-client/src:"
             if role == "data":
@@ -192,6 +202,58 @@ def specification(
                 target = "/app/third_party/libero" if provider == "libero" else "/materials"
                 env = dict(PYTHONPATH=path + target)
                 cpu, ram = (4, 16) if production else (2, 8)
+            if evaluation:
+                env.update(
+                    OPENPI_DATA_HOME="/tmp/openpi",
+                    NUMBA_CACHE_DIR="/tmp/numba",
+                    OMP_NUM_THREADS="1",
+                    MKL_NUM_THREADS="1",
+                    OPENBLAS_NUM_THREADS="1",
+                    HF_HUB_OFFLINE="1",
+                    TRANSFORMERS_OFFLINE="1",
+                    TMPDIR="/tmp",
+                )
+                if role == "benchmark":
+                    cpu, ram = 9, 32
+                    if provider == "robotwin":
+                        env.update(
+                            PYTHONPATH="/code:/app/robotwin:/app:/opt/deps",
+                            NVIDIA_DRIVER_CAPABILITIES="all",
+                            VK_ICD_FILENAMES="/code/workers/benchmarks/nvidia_icd.json",
+                            __EGL_VENDOR_LIBRARY_FILENAMES="/code/workers/benchmarks/10_nvidia.json",
+                        )
+                    if provider == "robocasa":
+                        env.update(
+                            PYTHONPATH="/code:/app:/opt/deps",
+                            PYNPUT_BACKEND="dummy",
+                            NVIDIA_DRIVER_CAPABILITIES="compute,utility,graphics",
+                            MUJOCO_GL="egl",
+                            PYOPENGL_PLATFORM="egl",
+                        )
+                    if provider == "robodojo":
+                        root = "/app/robodojo"
+                        source = root + "/third_party/IsaacLab/source/"
+                        env.update(
+                            PYTHONPATH=":".join(
+                                [
+                                    "/code",
+                                    root,
+                                    root + "/XPolicyLab",
+                                    "/opt/deps",
+                                    root + "/third_party/curobo",
+                                    *(
+                                        source + p
+                                        for p in (
+                                            "isaaclab",
+                                            "isaaclab_assets",
+                                            "isaaclab_tasks",
+                                            "isaaclab_rl",
+                                        )
+                                    ),
+                                ]
+                            )
+                        )
+
             container(
                 role,
                 [PYTHON, "-u", "-m", module],
