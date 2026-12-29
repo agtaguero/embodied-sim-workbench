@@ -226,3 +226,22 @@ def test_vector_corruption_aborts_all_slots(tmp_path, world, at, change):
         native.run_vector([item(i) for i in range(20)], infer, tmp_path)
     assert world.closed
     assert all((tmp_path / f"sample-{i}.mp4").exists() for i in range(len(world.writers)))
+
+
+def test_simulator_chooses_spawn_before_loading_egl(monkeypatch):
+    from workers.benchmarks.evaluate import engine
+
+    current = []
+    monkeypatch.setattr(
+        native.multiprocessing,
+        "get_start_method",
+        lambda *, allow_none: current[-1] if current else None,
+    )
+    monkeypatch.setattr(native.multiprocessing, "set_start_method", current.append)
+    assert engine("libero") is native
+    assert engine("libero") is native
+    assert current == ["spawn"]
+    current[:] = ["fork"]
+    with pytest.raises(RuntimeError, match="spawn"):
+        engine("libero")
+    assert current == ["fork"]
