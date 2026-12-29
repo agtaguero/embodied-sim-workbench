@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from collections import defaultdict
 from contextlib import contextmanager
 from hashlib import sha256
 
@@ -9,7 +10,10 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from contracts.api import CreateRun, Manifest
+from contracts.api.evaluation import Choice, Selection
+from contracts.api.trial import Trial
 from contracts.artifacts import Batch, Member
+from workbench.execution.runs import inputs as run_inputs
 from workbench.storage.database import Database
 
 # Never restore active authorizations or assert that a copy is still protected.
@@ -97,9 +101,13 @@ def compare_set(db):
         )
         checksum = sha256()
         count = 0
-        for row in db.execute(query.format(sql.Identifier("public", name))):
-            checksum.update(row["value"].encode() + b"\n")
-            count += 1
+        # A dispatch row can carry a complete multi-installation template. Stream
+        # rows in the original order to preserve compatibility without buffering
+        # a copy of every template for a large evaluation matrix.
+        with db.cursor() as cursor:
+            for row in cursor.stream(query.format(sql.Identifier("public", name))):
+                checksum.update(row["value"].encode() + b"\n")
+                count += 1
         result[name] = {"rows": count, "sha256": checksum.hexdigest()}
     sequences = {}
     for row in db.execute("SELECT sequencename FROM pg_sequences WHERE schemaname='public'"):
@@ -149,6 +157,70 @@ def closure(business, selected):
     return result
 
 
+def check_history(jobs, versions, business):
+    """Keep the submitted matrix and run inputs distinct from the current installation."""
+    datasets = {(r["project"], r["run_id"]) for r in business["dataset_jobs"]}
+    inputs = defaultdict(set)
+    for item in business["run_inputs"]:
+        inputs[item["project"], item["run_id"]].add(item["version_id"])
+    evaluations = {}
+    for key, row in jobs.items():
+        request = CreateRun.model_validate_json(row["request"])
+        if request.config.digest() != row["config_sha256"]:
+            raise ValueError("inconsistent run binding")
+        required = set(run_inputs(request, key in datasets))
+        if inputs[key] != {ref.version_id for ref, _ in required}:
+            raise ValueError("inconsistent run input set")
+        for ref, kind in required:
+            version = versions[key[0], ref.version_id]
+            if version["kind"] != kind or version["sha256"] != ref.sha256:
+                raise ValueError("inconsistent run input version")
+        if request.config.evaluation:
+            evaluations[key] = request.config
+
+    links = defaultdict(list)
+    for item in business.get("evaluation_runs", ()):
+        links[item["project"], item["request_key"]].append(item)
+    for row in business.get("evaluation_sets", ()):
+        # A restored queue can now use another namespace or repository. Preserve
+        # the submitted profile digests while checking the immutable case order.
+        selection = Selection.model_validate_json(row["selection"])
+        linked = links.pop((row["project"], row["request_key"]), ())
+        cases = []
+        profiles = set()
+        seen = set()
+        for ordinal, item in enumerate(sorted(linked, key=lambda r: r["ordinal"])):
+            key = row["project"], item["run_id"]
+            config = evaluations.pop(key, None)
+            if (
+                not config
+                or item["ordinal"] != ordinal
+                or jobs[key]["created_by"] != row["subject"]
+                or config.evaluation.benchmark != selection.benchmark
+            ):
+                raise ValueError("inconsistent evaluation run")
+            plan = config.evaluation
+            scene = plan.scenario
+            choice = Choice(
+                group=scene.group,
+                task=scene.task,
+                seed=scene.seed,
+                count=len(config.work),
+                retain=plan.retain,
+            )
+            profile = config.protocol.sha256, config.policy.weights.sha256
+            if (choice, profile) in seen:
+                raise ValueError("duplicate evaluation run")
+            seen.add((choice, profile))
+            if not cases or cases[-1] != choice:
+                cases.append(choice)
+            profiles.add(profile)
+        if tuple(cases) != selection.cases or len(profiles) != len(selection.profiles):
+            raise ValueError("inconsistent evaluation selection")
+    if evaluations or links:
+        raise ValueError("unlinked evaluation history")
+
+
 def inventory(db, scope):
     """Keep enough ownership, lineage and deletion state to audit a surviving copy."""
 
@@ -189,10 +261,14 @@ def inventory(db, scope):
                 raise ValueError("inconsistent asset provenance")
     indexed = {(b["project"], b["version_id"]): b for b in results}
     jobs = {(r["project"], r["id"]): r for r in runs}
-    for row in jobs.values():
-        request = CreateRun.model_validate_json(row["request"])
-        if request.config.digest() != row["config_sha256"]:
-            raise ValueError("inconsistent run binding")
+    business = dict(
+        versions=versions,
+        batches=results,
+        run_inputs=inputs,
+        dataset_jobs=rows("dataset_jobs"),
+        **provenance,
+    )
+    check_history(jobs, versions_by_id, business)
     selected = {}
     for key, v in versions_by_id.items():
         if v["state"] not in ("ready", "hidden"):
@@ -216,7 +292,6 @@ def inventory(db, scope):
         if scope != "daily" or v["protected"]:
             selected[key] = "evidence" if scope == "daily" and v["evidence_only"] else "full"
 
-    business = dict(versions=versions, batches=results, run_inputs=inputs, **provenance)
     selected = closure(business, selected)
     for key in selected:
         item = versions_by_id[key]
@@ -228,7 +303,6 @@ def inventory(db, scope):
         **business,
         runs=runs,
         project_members=roles,
-        dataset_jobs=rows("dataset_jobs"),
         trajectory_labels=rows("trajectory_labels"),
         coverage=[dict(project=p, id=i, mode=m) for (p, i), m in sorted(selected.items())],
     )
@@ -244,6 +318,15 @@ def pin(db, operation, max_age):
             (operation, max_age),
         ).rowcount:
             raise RuntimeError("another backup or restoration in progress")
+
+
+def pending_trials(db):
+    return [
+        Trial.model_validate_json(row["site"])
+        for row in db.execute("""SELECT DISTINCT d.site FROM dispatch d
+            JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
+            WHERE r.state NOT IN ('cancelled','completed')""")
+    ]
 
 
 def capture(db, folder, scope, operation):
@@ -278,12 +361,7 @@ def capture(db, folder, scope, operation):
         if scope != "daily" and (pending["busy"] or gate["window_id"]):
             raise ValueError("drain pending operations before a full snapshot")
         payload = inventory(db, scope)
-        snapshots = [
-            r["site"]
-            for r in db.execute("""SELECT DISTINCT d.site FROM dispatch d
-            JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
-            WHERE r.state NOT IN ('cancelled','completed')""")
-        ]
+        snapshots = pending_trials(db) if scope != "daily" else []
         active = db.execute("SELECT * FROM active_bindings ORDER BY project").fetchall()
         size = db.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"]
         meta = dict(

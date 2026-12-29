@@ -22,6 +22,7 @@ CASES = {
     "test_daily_restore_preserves_consumed_source_checkpoint",
     "test_maintenance_reads_restored_prefix",
     "test_recover_registered_training_dependency",
+    "test_recover_evaluation_installations_and_history",
 }
 
 
@@ -52,9 +53,18 @@ def software():
             "006.sql",
             "007.sql",
             "008.sql",
+            "009.sql",
         )
     ]
     paths.append("tools/delivery/storage.py")
+    paths.extend(
+        (
+            "contracts/api/trial.py",
+            "contracts/api/evaluation.py",
+            "src/workbench/benchmarks/evaluation.py",
+            "src/workbench/execution/runs.py",
+        )
+    )
     return {path: sha256((root / path).read_bytes()).hexdigest() for path in paths}
 
 
@@ -85,6 +95,7 @@ def validate(data):
     for case, scope in (
         ("test_two_disk_daily_supplement", "daily"),
         ("test_trajectory_delivery_scope", "data"),
+        ("test_recover_evaluation_installations_and_history", "data"),
         ("test_paused_run_restore_resume", "data"),
         ("test_git_and_oci_closure", "site"),
     ):
@@ -93,6 +104,13 @@ def validate(data):
             for row in observations[case]
         ):
             raise ValueError("missing rehearsal restore receipt")
+    if not any(
+        set(row.get("restored_profiles", {})) >= {"libero", "robotwin", "robocasa"}
+        and row["history"] >= 3
+        and row["prepared"] >= 3
+        for row in observations["test_recover_evaluation_installations_and_history"]
+    ):
+        raise ValueError("missing restored evaluation history")
     if not any(
         row.get("bytes", 0) > 8 * 1024**2
         and row.get("boundary")

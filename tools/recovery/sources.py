@@ -1,15 +1,18 @@
 """Resolve only approved catalog entries, pinned dependencies and committed final keys."""
 
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
 
-from contracts.api import External, Manifest, Upload
+from contracts.api import CreateRun, External, Manifest, Upload
+from contracts.api.evaluation import Selection
 from contracts.api.trial import Trial
 from tools.recovery import dependencies
 from tools.recovery.media import directory, name, read
+from workbench.benchmarks.evaluation import resolve
 from workbench.storage.capacity import digest
 from workbench.storage.content import Mismatch, ObjectLocation, read_catalog
 from workbench.storage.objects import Objects, object_key
@@ -75,6 +78,73 @@ def origin(config, entries, group):
     raise ValueError("unknown source")
 
 
+def check_profiles(site, business):
+    """Installed choices must still name registered, readable, project-local versions."""
+    if not site or not site.evaluations:
+        return
+    versions = {v["id"]: v for v in business["versions"] if v["project"] == site.inputs.project}
+    for profile in site.evaluations:
+        materials = (
+            profile.environment,
+            profile.protocol,
+            profile.policy.normalization,
+            *profile.launches.values(),
+        )
+        references = [(ref, "material") for ref in materials]
+        references.append((profile.policy.weights, "weights"))
+        for ref, kind in references:
+            row = versions.get(ref.version_id)
+            if (
+                not row
+                or row["sha256"] != ref.sha256
+                or row["kind"] != kind
+                or row["state"] != "ready"
+                or not row["available"]
+            ):
+                raise ValueError("missing or changed evaluation version")
+
+    # Resolve only selections made against this exact template. Older completed
+    # runs retain their submitted identities and may predate this installation.
+    binding = site.digest()
+    runs = {(r["project"], r["id"]): r for r in business["runs"]}
+    groups = defaultdict(list)
+    for link in business.get("evaluation_runs", ()):
+        groups[link["project"], link["request_key"]].append(link)
+    for row in business.get("evaluation_sets", ()):
+        selection = Selection.model_validate_json(row["selection"])
+        if selection.binding != binding:
+            continue
+        group = groups[row["project"], row["request_key"]]
+        requests = [
+            CreateRun.model_validate_json(runs[item["project"], item["run_id"]]["request"])
+            for item in sorted(group, key=lambda r: r["ordinal"])
+        ]
+        if row["project"] != site.inputs.project or requests != resolve(site, selection):
+            raise ValueError("installed selection and submitted runs differ")
+
+
+def installation_inputs(root, templates, required=None):
+    """Expand a shared inventory once per material tree, including queued older bindings."""
+    inputs = {}
+    seen = set()
+    for site in templates:
+        for bundle in (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations))):
+            if required is not None:
+                required.update(bundle.images.values())
+            key = bundle.directory, bundle.files.digest(), bundle.inventory
+            if key in seen:
+                continue
+            seen.add(key)
+            for member in bundle.members(bundle.origin(root)):
+                if bundle.directory:
+                    member = member.model_copy(
+                        update={"path": bundle.directory + "/" + member.path}
+                    )
+                if inputs.setdefault(member.path, member) != member:
+                    raise ValueError("inconsistent pinned input paths")
+    return inputs
+
+
 def bind(config, vault, index, snapshots, required):
     entries = catalog(config)
     groups = index["groups"] = []
@@ -122,22 +192,13 @@ def bind(config, vault, index, snapshots, required):
     if active and (not trial or set(active) != {trial.inputs.project}):
         raise ValueError("supply the active trial and material roots")
     index["trial"] = trial.model_dump(mode="json") if trial else None
-    templates = [Trial.model_validate_json(r) for r in snapshots]
+    check_profiles(trial, index["business"])
+    templates = list(snapshots)
     if trial:
         templates.append(trial)
     if templates:
         root = directory(config["inputs"])
-        inputs = {}
-        for site in templates:
-            for bundle in (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations))):
-                required.update(bundle.images.values())
-                for member in bundle.members(bundle.origin(root)):
-                    if bundle.directory:
-                        member = member.model_copy(
-                            update={"path": bundle.directory + "/" + member.path}
-                        )
-                    if inputs.setdefault(member.path, member) != member:
-                        raise ValueError("inconsistent pinned input paths")
+        inputs = installation_inputs(root, templates, required)
         by_volume = {}
         for member in inputs.values():
             target = vault.opposite(root / member.path)

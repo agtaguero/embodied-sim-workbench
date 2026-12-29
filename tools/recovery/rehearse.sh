@@ -60,6 +60,7 @@ for side in "" 2; do
         --mount "type=bind,src=$nvme/db$side,dst=/var/lib/postgresql/data" \
         --tmpfs "/var/run/postgresql:rw,uid=$uid,gid=$gid,mode=0700" \
         --mount "type=bind,src=$nvme/fixtures/password$side,dst=/password,readonly" "$pg")")
+    # A fresh stage/final bucket pair can allocate fourteen logical volumes.
     ids+=("$(docker run -d "${services[@]}" --cpus=0.8 --memory=2g --name "$run-sea$side" \
         --network-alias "sea$side" -e HOME=/tmp -e GOMAXPROCS=1 --workdir /data \
         --mount "type=bind,src=$hdd/sea$side,dst=/data" \

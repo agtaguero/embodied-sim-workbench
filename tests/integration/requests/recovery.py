@@ -146,11 +146,27 @@ class Pair:
             self.source["inputs"] = str(bundle)
             self.source["trial"] = str(self.nvme / "trial.json")
             Path(self.source["trial"]).write_bytes(trial.canonical_bytes())
+
+            def moved(bundle):
+                images = {
+                    role: image.replace("local/", "restored/")
+                    for role, image in bundle.images.items()
+                }
+                return bundle.model_copy(
+                    update=dict(namespace="new", node="recovered", images=images)
+                )
+
             other = trial.model_copy(
                 update=dict(
                     control_url="https://isolated",
                     root="/another",
-                    inputs=trial.inputs.model_copy(update=dict(namespace="new", node="recovered")),
+                    inputs=moved(trial.inputs),
+                    production=tuple(
+                        p.model_copy(update=dict(inputs=moved(p.inputs))) for p in trial.production
+                    ),
+                    evaluations=tuple(
+                        p.model_copy(update=dict(inputs=moved(p.inputs))) for p in trial.evaluations
+                    ),
                 )
             )
             self.target["trial"] = str(self.nvme / "target.json")
@@ -1234,4 +1250,201 @@ def test_recover_registered_training_dependency(site, pair, monkeypatch):
         assert row["dependencies"][0]["sha256"] == original["sha256"] and not row["actions"]
         assert (
             restored.call("GET", "versions/model/members/0?sha256=" + candidate["sha256"]) == data
+        )
+
+
+def test_recover_evaluation_installations_and_history(
+    pair,
+    site,
+    enabled,
+    staged_evaluation,
+    tmp_path,
+    monkeypatch,
+):
+    """Three real programs on tiny fixture files. No engine or device work is attested."""
+    from contracts.api.evaluation import Choice, Selection
+    from contracts.api.trial import Trial
+    from tools.delivery.admission import roles
+    from tools.recovery import postgres
+    from workbench.execution import gates
+    from workers.data.prepare import prepare as prepare_inputs
+
+    from .test_assets import note, path
+    from .test_evaluations import live, native, selection
+
+    install, entries, original = staged_evaluation
+    base = enabled.model_copy(update={"packaged": True})
+    with site.db.session() as db:
+        gates.activate(db, base, enabled.digest())
+    with TestClient(create_app(site.registry, site.tokens.get, site=base)) as api:
+        site.api = api
+        older = site.call("PUT", "requests/before", base.default)["run_id"]
+        site.call("POST", f"runs/{older}/actions/pause")
+
+    profiles = []
+    expected = {"libero": 7, "robotwin": 0, "robocasa": 7}
+    for key, seed in expected.items():
+        simulation = (
+            base.inputs.images["benchmark"]
+            if key == "libero"
+            else "local/" + key + "@sha256:" + sha256(key.encode()).hexdigest()
+        )
+        inputs = base.inputs.model_copy(
+            update={"images": dict(base.inputs.images, benchmark=simulation)}
+        )
+        directory = {"libero": "pi05-libero", "robotwin": "pi05-twin", "robocasa": "pi05-casa"}[key]
+        profiles.append(install(base.model_copy(update={"inputs": inputs}), key, seed, directory))
+    candidate = Trial.model_validate_json(
+        base.model_copy(update={"evaluations": tuple(profiles)}).canonical_bytes()
+    )
+    # Keep registration and worker inputs on opposite physical disks.
+    material = pair.nvme / "staged"
+    shutil.copytree(tmp_path, material)
+    for key, record in entries.items():
+        root = material / Path(record["root"]).relative_to(tmp_path)
+        asset = Upload.model_validate_json(json.dumps(record["asset"]))
+        site.registry.catalog["lab", "trial", key] = Entry(root, asset)
+        site.call(
+            "PUT",
+            f"versions/{key}/external",
+            dict(library="trial", entry=key, sha256=asset.manifest.version(key).sha256),
+        )
+    pair.configure(site, candidate)
+    shutil.copytree(original, pair.source["inputs"], dirs_exist_ok=True)
+    weights = profiles[0].policy.weights.model_dump()
+    scene = profiles[0].environment.model_dump()
+    site.call("PUT", "assets/source", note(weights, scene, family="pi05", training="fixture"))
+    assert site.call("POST", path(weights, "check"))["valid"]
+    with site.db.session() as db:
+        gates.activate(db, candidate, base.digest())
+
+    def choose(profile):
+        case = profile.program.scenarios[0]
+        return Selection(
+            benchmark=profile.program.benchmark,
+            binding=candidate.digest(),
+            profiles=(profile.digest(),),
+            cases=(Choice(group=case.group, task=case.task, seed=case.seed, count=1),),
+        )
+
+    with TestClient(create_app(site.registry, site.tokens.get, site=candidate)) as api:
+        site.api = api
+        with site.db.session() as db:
+            job, binding, config = live(site, candidate, db)
+            batch = native(tmp_path, binding, config)
+            site.call("PUT", "batches/sealed", batch, who="worker")
+            for i, member in enumerate(batch.attachments):
+                site.stage("sealed", (tmp_path / member.path).read_bytes(), i, who="worker")
+            site.call("POST", "uploads/sealed/commit", who="worker")
+            free(db, job, "succeeded")
+            twin = site.call("PUT", "evaluations/twin", choose(profiles[1]))["runs"][0]
+            free(db, registered(site, db, "prepare"), "succeeded")
+            site.call("POST", f"runs/{twin}/actions/pause")
+            casa = site.call("PUT", "evaluations/casa", choose(profiles[2]))["runs"][0]
+            with db.transaction(force_rollback=True):
+                db.execute("UPDATE evaluation_runs SET ordinal=3 WHERE run_id=%s", (twin,))
+                with pytest.raises(ValueError, match="evaluation run"):
+                    postgres.inventory(db, "data")
+            with db.transaction(force_rollback=True):
+                db.execute("DELETE FROM run_inputs WHERE run_id=%s", (casa,))
+                with pytest.raises(ValueError, match="run input"):
+                    postgres.inventory(db, "data")
+        reports = {k: site.call("GET", "evaluations/" + k) for k in ("session", "twin", "casa")}
+        model = site.call("GET", path(weights))
+        assert model["runs"][0]["batches"] == 1 and model["checked"]["valid"]
+        assert reports["session"]["groups"][0]["valid"] == 1
+        assert reports["twin"]["runs"][0]["paused"]
+
+    anchor = pair.capture("matrix")
+    index = Vault(pair.source).index("matrix", anchor)
+    business = index["business"]
+    assert len(business["evaluation_runs"]) == 3
+    missing = [r for r in business["versions"] if r["id"] != weights["version_id"]]
+    with pytest.raises(ValueError, match="evaluation version"):
+        sources.check_profiles(candidate, dict(business, versions=missing))
+    wrong = choose(profiles[1]).model_copy(update={"profiles": ("0" * 64,)})
+    changed = [
+        dict(r, selection=wrong.model_dump_json()) if r["request_key"] == "twin" else r
+        for r in business["evaluation_sets"]
+    ]
+    with pytest.raises(ValueError, match="profile not installed"):
+        sources.check_profiles(candidate, dict(business, evaluation_sets=changed))
+    assert set(index["unarchived_images"]) == set(roles(candidate).values())
+    members = [m["path"] for g in index["groups"] if g["type"] == "inputs" for m in g["members"]]
+    assert len(members) == len(set(members))
+    assert all(
+        p.inputs.directory + "/" + p.program.benchmark + "/tiny.xml" in members for p in profiles
+    )
+    material.rename(pair.nvme / "offline")
+    Path(pair.source["inputs"]).rename(pair.hdd / "offline")
+    with monkeypatch.context() as patch:
+        from types import SimpleNamespace
+
+        patch.setattr(
+            os, "statvfs", lambda _: SimpleNamespace(f_files=100, f_favail=1, f_frsize=4096)
+        )
+        with pytest.raises(Full, match="inodes"):
+            Recovery(pair.target, "matrix", anchor)
+    target = pair.recover("matrix", anchor, monkeypatch)
+    assert target.exercise()["template"] != candidate.digest()
+    trial = target.trial
+    restored = {p.program.benchmark: p.program.scenarios[0].seed for p in trial.evaluations}
+    assert restored == expected
+    cache = folder(pair.nvme / "cache")
+    for profile in trial.evaluations:
+        assert prepare_inputs(profile.inputs, target.output / "original", cache) == "prepared"
+        assert prepare_inputs(profile.inputs, target.output / "original", cache) == "reused"
+
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get, site=trial)) as api:
+        recovered = Site(api, registry, "lab", site.tokens)
+        for key, report in reports.items():
+            assert recovered.call("GET", "evaluations/" + key, who="reader") == report
+        sealed = Manifest.from_batch(batch).version("sealed")
+        for number, member in enumerate(batch.attachments):
+            data = recovered.call(
+                "GET", f"versions/sealed/members/{number}?sha256={sealed.sha256}", who="reader"
+            )
+            assert sha256(data).hexdigest() == member.sha256
+        assert recovered.call("GET", path(weights)) == model
+        assert recovered.call("POST", path(weights, "check"))["valid"]
+        assert recovered.call("GET", path(scene))["dependents"] == [
+            dict(weights, kind="weights", state="ready")
+        ]
+        assert recovered.call("GET", f"runs/{twin}/status")["paused"]
+        assert recovered.call("PUT", "evaluations/session", selection(candidate))["runs"] == [
+            binding.run_id
+        ]
+        recovered.call("PUT", "evaluations/stale", selection(candidate), code=409)
+        with pair.other.session() as db:
+            assert len(postgres.inventory(db, "data")["evaluation_sets"]) == 3
+            pinned = Trial.model_validate_json(
+                db.execute("SELECT site FROM dispatch WHERE run_id=%s", (older,)).fetchone()["site"]
+            )
+            assert not pinned.evaluations and pinned.inputs == trial.inputs
+            assert db.execute(
+                "SELECT pending FROM preparations WHERE run_id=%s", (twin,)
+            ).fetchone()["pending"]
+            item = registered(recovered, db, "prepare")
+            assert (
+                item.key == ("lab", casa)
+                and item.details["input"] == trial.evaluations[2].inputs.digest()
+            )
+            free(db, item, "succeeded")
+            recovered.call("POST", f"runs/{twin}/actions/resume")
+            item = registered(recovered, db, "prepare")
+            assert (
+                item.key == ("lab", twin)
+                and item.details["input"] == trial.evaluations[1].inputs.digest()
+            )
+            free(db, item, "succeeded")
+        assert recovered.call("PUT", "evaluations/next", selection(trial))["runs"]
+        print(
+            json.dumps(
+                dict(
+                    restored_profiles=restored,
+                    history=len(reports),
+                    prepared=len(trial.evaluations),
+                )
+            )
         )
