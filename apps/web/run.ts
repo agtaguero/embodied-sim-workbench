@@ -12,7 +12,7 @@ export interface Episode {
 }
 export interface Run {
   run_id: string
-  request: {sources: Version[]; config: {
+  request: {sources: Version[]; requirements:{gpus:number}; config: {
     action_source: string; work: {work_id: string; instruction: string}[]
     evaluation?:{benchmark:Provider; scenario:Scenario; vectorized:boolean; retain:number|null}|null
     protocol: Version; policy?:{weights:Version}|null

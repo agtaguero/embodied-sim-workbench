@@ -19,7 +19,7 @@ from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.api.datasets import Export, Inspect
 from contracts.api.evaluation import Selection
 from contracts.api.production import Control, Preview
-from contracts.api.protection import Protection
+from contracts.api.protection import BatchChoice, Protection
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, User, member
 from workbench.datasets import service as datasets
@@ -145,6 +145,13 @@ def create_app(
         project: Id, version_id: Id, enabled: bool, auth: Auth, sha256: Sha256 | None = None
     ) -> Inventory:
         return registry.change(project, auth(), version_id, protect=enabled, expected=sha256)
+
+    @router.put("/runs/{run_id}/protection")
+    def batch_protection(
+        project: Id, run_id: Id, body: Annotated[BatchChoice, wire(BatchChoice)], auth: Auth
+    ) -> Version:
+        with registry.database.session(project, body.version.version_id) as db, db.transaction():
+            return protection.select_batch(db, project, auth(), run_id, body)
 
     @router.put("/uploads/{upload_id}")
     def reserve(

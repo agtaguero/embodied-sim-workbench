@@ -4,7 +4,12 @@ export const states = {
   incomplete: '保护不完整', pending: '待保护', protected: '已保护', unprotected: '未保护',
 }
 
+export const scopes = {none:'不保护', evidence:'仅保护证据', full:'整版保护'}
+export type Scope = keyof typeof scopes
+
 export type Receipt = Version & {
+  scope: Scope
+  epoch: number
   state: keyof typeof states
   checked_at: string|null
   reason: string|null
@@ -38,6 +43,13 @@ export function receipt(report: Report|undefined, version: Version, selected?: b
   if (!row || selected !== undefined && selected !== (row.state !== 'unprotected')) return
   if (row.state === 'protected' && (!row.checked_at || !Number.isFinite(Date.parse(row.checked_at)))) return
   return row
+}
+
+export function batchChoices(row:Receipt|undefined, evaluation:boolean):Scope[] {
+  if (!row || !Number.isSafeInteger(row.epoch) || row.epoch<0 || !Object.hasOwn(scopes,row.scope)
+    || (row.scope==='none')!==(row.state==='unprotected')) return []
+  const options:Scope[]=evaluation ? ['full','evidence','none'] : ['full','none']
+  return options.filter(scope=>scope!==row.scope)
 }
 
 export function backupAge(overdue: Report['database_overdue']) {
