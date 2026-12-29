@@ -1,0 +1,27 @@
+# Offline Linux/amd64 tool. No daemon, site files, cluster config or credentials.
+FROM runtime
+COPY operations.sha256 /locks/
+COPY --from=pgbase /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /usr/lib/postgresql/16/bin/pg_dumpall /usr/lib/postgresql/16/bin/psql /usr/local/bin/
+COPY --from=pgbase /usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1 /usr/lib/x86_64-linux-gnu/libassuan.so.0 /usr/lib/x86_64-linux-gnu/
+RUN --network=none --mount=type=bind,from=packages,target=/packages \
+    cd /packages && sha256sum -c /locks/operations.sha256 && \
+    dpkg-deb -x git.deb /tmp/git && \
+    cp -a /tmp/git/usr/bin/git* /usr/bin/ && \
+    cp -a /tmp/git/usr/share/git-core /usr/share/ && \
+    cp -a /tmp/git/usr/share/doc/git /usr/share/doc/ && rm -rf /tmp/git && \
+    dpkg-deb -x skopeo.deb / && \
+    install -m 0644 libgpgme.so.11 /usr/lib/x86_64-linux-gnu/ && \
+    tar -xzf helm.tar.gz --strip-components=1 -C /usr/local/bin linux-amd64/helm && \
+    install -m 0755 docker /usr/local/bin/ && \
+    install -Dm 0755 docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx && \
+    K3S_DATA_DIR=/tmp/k3s ./k3s kubectl version --client && \
+    install -m 0755 /tmp/k3s/data/current/bin/kubectl /usr/local/bin/ && rm -rf /tmp/k3s && \
+    kubectl version --client && \
+    docker buildx version && git --version && skopeo --version && helm version && \
+    pg_dump --version && pg_restore --version && pg_dumpall --version && psql --version
+COPY --from=source /contracts /code/contracts
+COPY --from=source /src /code/src
+COPY --from=source /tools /code/tools
+RUN --network=none chmod -R a+rX /code
+ENV PYTHONSAFEPATH=1 PYTHONPATH=/code:/code/src GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+CMD ["python", "-m", "tools.delivery", "--help"]

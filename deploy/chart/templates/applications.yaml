@@ -8,7 +8,7 @@ metadata:
   name: {{ $name }}
 spec:
   replicas: 1
-  {{- if eq $component "scheduler" }}
+  {{- if or (eq $component "scheduler") $app.recreate }}
   strategy:
     type: Recreate
   {{- end }}
@@ -24,6 +24,19 @@ spec:
     spec:
       automountServiceAccountToken: false
       serviceAccountName: {{ required "account" $app.account }}
+      {{- if or (hasKey $app "runAsUser") (hasKey $app "runAsGroup") (hasKey $app "fsGroup") }}
+      securityContext:
+        {{- if hasKey $app "runAsUser" }}
+        runAsUser: {{ $app.runAsUser }}
+        runAsNonRoot: true
+        {{- end }}
+        {{- if hasKey $app "runAsGroup" }}
+        runAsGroup: {{ $app.runAsGroup }}
+        {{- end }}
+        {{- if hasKey $app "fsGroup" }}
+        fsGroup: {{ $app.fsGroup }}
+        {{- end }}
+      {{- end }}
       containers:
         - name: {{ $component }}
           image: {{ required "image" (index $.Values.images $role) | quote }}
@@ -32,7 +45,13 @@ spec:
             - secretRef:
                 name: {{ $app.secret }}
           volumeMounts: {{ required "auth and configuration mounts" $app.mounts | toJson }}
+          {{- with $app.resources }}
+          resources: {{ toJson . }}
+          {{- end }}
           securityContext:
+            {{- if hasKey $app "readOnlyRootFilesystem" }}
+            readOnlyRootFilesystem: {{ $app.readOnlyRootFilesystem }}
+            {{- end }}
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
