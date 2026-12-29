@@ -150,17 +150,26 @@ def policy(key, weights, normalization):
     )
 
 
-def checkpoint(key, files):
+def checkpoint(key, files, *, seed=None):
     """Weight manifests have names relative to a benchmark root, except the legacy LIBERO bundle."""
+    if key == "robodojo" and seed not in (0, 1, 2):
+        raise ValueError("unknown RoboDojo checkpoint seed")
     prefix = "input/" if key == "libero" else "input/" + key + "/"
+    # Match the restore and normalization paths used by each pinned policy.
+    # Fine-tuned checkpoints can have different shard names, counts and hashes.
+    root, assets = {
+        "libero": ("libero/", "physical-intelligence/libero/"),
+        "robotwin": ("RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999/", "RoboTwin_lerobot_v30/"),
+        "robocasa": ("", ""),
+        "robodojo": (f"seed-{seed}/59999/", "arx_x5_sim/"),
+    }[key]
     paths = {m.path: m for m in files if m.path.startswith("input/")}
     tokenizer = paths.get("input/tokenizer/paligemma_tokenizer.model")
     if (
         not tokenizer
+        or not tokenizer.size
         or tokenizer.sha256 != TOKENIZER
-        or any(
-            m != tokenizer and not m.path.startswith("input/" + key + "/") for m in paths.values()
-        )
+        or any(m != tokenizer and not m.path.startswith(prefix + root) for m in paths.values())
     ):
         raise ValueError("unexpected policy input")
     members = tuple(
@@ -168,11 +177,13 @@ def checkpoint(key, files):
         for m in paths.values()
         if m.path.startswith(prefix)
     )
-    norms = [m for m in members if m.path.endswith("/norm_stats.json")]
+    norms = [m for m in members if m.path.rsplit("/", 1)[-1] == "norm_stats.json"]
     if (
         len(norms) != 1
+        or norms[0].path != root + "assets/" + assets + "norm_stats.json"
         or not norms[0].size
-        or not any(m != norms[0] and m.size and "params" in m.path.split("/") for m in members)
+        or prefix + root + "params" in paths
+        or not any(m.size and m.path.startswith(root + "params/") for m in members)
     ):
         raise ValueError("expected one complete model and its normalization")
     return Manifest(members=members), norms[0]
@@ -189,18 +200,11 @@ def validate(profile):
         or spec != policy(key, spec.weights, spec.normalization)
     ):
         raise ValueError("unexpected evaluation protocol, policy or controls")
-    weights, normalization = checkpoint(key, bundle.files.members)
+    weights, normalization = checkpoint(
+        key, bundle.files.members, seed=profile.program.scenarios[0].seed
+    )
     if spec.weights.sha256 != weights.digest() or spec.normalization.sha256 != normalization.sha256:
         raise ValueError("wrong checkpoint or normalization")
-    if key == "robodojo":
-        seed = profile.program.scenarios[0].seed
-        if any(not m.path.startswith(f"seed-{seed}/59999/") for m in weights.members):
-            raise ValueError("layout and model seeds differ")
-    if key == "robotwin" and any(
-        not m.path.startswith("RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999/")
-        for m in weights.members
-    ):
-        raise ValueError("wrong RoboTwin robot or checkpoint")
     data = tuple(m for m in bundle.files.members if not m.path.startswith("input/"))
     if bundle.inventory:
         if data != (bundle.inventory.index,) or data[0].path != key + "/wb-inventory.json":

@@ -46,14 +46,18 @@ def staged_evaluation(tmp_path, monkeypatch):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"fixture")
         weights = base / "input" / key
-        sub = {
-            "robotwin": "RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999",
-            "robodojo": f"seed-{seed}/59999",
-        }.get(key, ".")
+        sub, asset_id = {
+            "libero": (".", "physical-intelligence/libero"),
+            "robotwin": ("RoboTwin-lerobot_v30-aloha_agilex-joint-0/29999", "RoboTwin_lerobot_v30"),
+            "robocasa": (".", "."),
+            "robodojo": (f"seed-{seed}/59999", "arx_x5_sim"),
+        }[key]
         checkpoint = weights / sub
-        (checkpoint / "assets").mkdir(parents=True)
-        (checkpoint / "assets" / "norm_stats.json").write_text("{}")
-        (checkpoint / "params").write_text(name)
+        assets = checkpoint / "assets" / asset_id
+        assets.mkdir(parents=True)
+        (assets / "norm_stats.json").write_text("{}")
+        (checkpoint / "params").mkdir()
+        (checkpoint / "params" / "shard").write_text(name)
         tokenizer = base / "input/tokenizer"
         tokenizer.mkdir()
         (tokenizer / "paligemma_tokenizer.model").write_bytes(b"tiny")

@@ -279,9 +279,41 @@ def test_single_interactive_episode_cannot_multiply_across_weights(staged_evalua
             cases=(request.cases[0].model_copy(update={"count": 1}),),
             interactive=True,
         )
-    without_model = tuple(m for m in p.inputs.files.members if not m.path.endswith("/params"))
-    with pytest.raises(ValueError, match="complete model"):
-        evaluation.checkpoint("libero", without_model)
+
+
+@pytest.mark.parametrize(
+    ("key", "seed"), [("libero", 7), ("robotwin", 0), ("robocasa", 7), ("robodojo", 2)]
+)
+def test_checkpoint_requires_the_loader_paths_but_allows_finetunes(
+    staged_evaluation, site, key, seed
+):
+    profile = staged_evaluation[0](site, key, seed)
+    files = profile.inputs.files.members
+    model, stats = evaluation.checkpoint(key, files, seed=seed)
+    assert model.digest() == profile.policy.weights.sha256 != profile.program.reference_weights
+    assert stats.sha256 == profile.policy.normalization.sha256
+    weight = next(m for m in files if m.path.endswith("/params/shard"))
+    norm = next(m for m in files if m.path.endswith("/norm_stats.json"))
+    root = weight.path.removesuffix("params/shard")
+    rest = [m for m in files if m not in (weight, norm)]
+    wrong_norm = norm.model_copy(update={"path": root + "assets/wrong/norm_stats.json"})
+    for changed in (
+        [norm],
+        [weight, wrong_norm],
+        [weight, norm, wrong_norm],
+        [weight, norm.model_copy(update={"size": 0})],
+        [weight.model_copy(update={"size": 0}), norm],
+        [weight.model_copy(update={"path": root + "params"}), norm],
+        [weight.model_copy(update={"path": root + "params"}), weight, norm],
+        [weight.model_copy(update={"path": root + "backup/params/shard"}), norm],
+    ):
+        manifest = Manifest(members=tuple(sorted(rest + changed, key=lambda m: m.path)))
+        invalid = profile.inputs.model_copy(update={"files": manifest})
+        with pytest.raises(ValueError, match="complete model"):
+            evaluation.validate(profile.model_copy(update={"inputs": invalid}))
+    if key == "robodojo":
+        with pytest.raises(ValueError):
+            evaluation.checkpoint(key, files, seed=0)
 
 
 def simulated_rows(key):
