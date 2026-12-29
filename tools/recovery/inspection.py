@@ -41,6 +41,13 @@ def staged(client, store, key, member, parts):
     return size == member.size and checksum.hexdigest() == member.sha256
 
 
+def checkpoint(db, key, upload):
+    parts = db.execute(
+        "SELECT * FROM parts WHERE object_key=%s ORDER BY part_no", (key,)
+    ).fetchall()
+    return digest([key, upload, parts]), parts
+
+
 def comparison(db, store):
     client = store.publisher
     final = {o["Key"] for o in inventory(client, "list_objects_v2", store.final, "Contents")}
@@ -87,39 +94,32 @@ def comparison(db, store):
             if row["state"] not in ("pending", "discarding"):
                 invalid.append(dict(key=key, reason="deletion-in-progress"))
                 continue
+            entry = dict(key=key)
+            saved = []
             if found:
                 state = "merged-unregistered"
-            elif uploaded and (physical, uploaded) in uploads:
-                state = "incomplete-multipart"
-                uploads.remove((physical, uploaded))
-                remote = [
-                    part
-                    for page in client.get_paginator("list_parts").paginate(
-                        Bucket=store.final, Key=physical, UploadId=uploaded
-                    )
-                    for part in page.get("Parts", [])
-                ]
-                saved = db.execute(
-                    "SELECT * FROM parts WHERE object_key=%s ORDER BY part_no", (key,)
-                ).fetchall()
-                if (
-                    not present
-                    or [(r["PartNumber"], r["Size"], r["ETag"]) for r in remote]
-                    != [(r["part_no"], r["size"], r["etag"]) for r in saved]
-                    or not staged(client, store, key, item, saved)
-                ):
-                    invalid.append(dict(key=key, reason="parts"))
             elif uploaded:
                 state = "upload-unknown"
+                entry["checkpoint"], saved = checkpoint(db, key, uploaded)
+                if (physical, uploaded) in uploads:
+                    state = "incomplete-multipart"
+                    uploads.remove((physical, uploaded))
+                    remote = [
+                        (r["PartNumber"], r["Size"], r["ETag"])
+                        for page in client.get_paginator("list_parts").paginate(
+                            Bucket=store.final, Key=physical, UploadId=uploaded
+                        )
+                        for r in page.get("Parts", [])
+                    ]
+                    if remote != [(r["part_no"], r["size"], r["etag"]) for r in saved]:
+                        invalid.append(dict(key=key, reason="parts"))
             else:
                 state = "staged" if present else "reserved"
-            if (
-                present
-                and state != "incomplete-multipart"
-                and not staged(client, store, key, item, [])
+            if ("checkpoint" in entry and not present) or (
+                present and not staged(client, store, key, item, saved)
             ):
                 invalid.append(dict(key=key, reason="staging-digest"))
-            pending.append(dict(key=key, state=state))
+            pending.append(dict(entry, state=state))
     return dict(
         committed=committed,
         pending=pending,

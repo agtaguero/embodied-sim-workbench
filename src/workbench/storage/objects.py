@@ -1,5 +1,6 @@
 """Read the bytes being published. Only the trusted publisher can touch the final bucket."""
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
@@ -29,6 +30,7 @@ class Objects:
     stage: str
     final: str
     prefix: str = ""
+    before_clear: Callable[[object, str, list[str]], None] | None = None
 
     def destination(self, key):
         # A restored site can use a different physical prefix. Logical keys,
@@ -188,8 +190,13 @@ class Objects:
 
     def clear(self, db, key, *, remove_final):
         # Include abandoned initiations where no upload ID made it into PostgreSQL.
-        for upload_id in self.uploads(key):
+        uploads = self.uploads(key)
+        if self.before_clear:
+            self.before_clear(db, key, uploads)
+        for upload_id in uploads:
             self._abort(key, upload_id)
+        if self.before_clear and uploads and self.uploads(key):
+            raise Mismatch("multipart abort not confirmed")
         db.execute("DELETE FROM transfers WHERE object_key=%s", (key,))
         self.signer.delete_object(Bucket=self.stage, Key=key)
         if remove_final:

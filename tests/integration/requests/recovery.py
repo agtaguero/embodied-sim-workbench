@@ -1625,26 +1625,39 @@ def check_production(site, db, trial, paused, demonstrations, manifests, prior_r
 def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, monkeypatch):
     """An expired transfer must not strand drain after the original instance is lost."""
     from botocore.exceptions import EndpointConnectionError
+    from psycopg import Connection, OperationalError
 
     from tools.delivery.storage import Maintenance, Resolution
     from tools.recovery.inspection import inspect
     from workbench.access import Denied
+    from workbench.storage.objects import PART_SIZE
 
     settings = pair.source
     payload = b"copy independently checked"
     send(site, "sample", payload)
     owner = "alice"
-    content = b"expired pending material"
+    content = b"x" * PART_SIZE + b"expired pending material"
     ref = site.call("PUT", "uploads/blocked", upload(content))
     site.stage("blocked", content)
-    send(site, "retiring", b"retiring data", protect=False)
-    site.call("DELETE", "versions/retiring")
-    with pair.db.session() as db:
-        db.execute("UPDATE versions SET grant_until=now()-interval '6 minutes'")
     client = site.objects.publisher
 
     def lose(**kwargs):
         raise EndpointConnectionError(endpoint_url="lost")
+
+    part = client.upload_part
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            client,
+            "upload_part",
+            lambda **kw: part(**kw) if kw["PartNumber"] == 1 else lose(),
+        )
+        site.call("POST", "uploads/blocked/commit", code=503)
+    send(site, "retiring", b"retiring data", protect=False)
+    site.call("DELETE", "versions/retiring")
+    with pair.db.session() as db:
+        db.execute("UPDATE versions SET grant_until=now()-interval '6 minutes'")
+        transfer = db.execute("SELECT * FROM transfers").fetchone()
+    key = transfer["object_key"]
 
     with monkeypatch.context() as patch:
         patch.setattr(site.objects.signer, "delete_object", lose)
@@ -1734,10 +1747,70 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
     with pytest.raises(Conflict, match="changed storage review"):
         resolve()
     decide()
+    approved = approval
+    abort = client.abort_multipart_upload
+
+    def interrupted(**kwargs):
+        abort(**kwargs)
+        lose()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "abort_multipart_upload", interrupted)
+        with pytest.raises(EndpointConnectionError):
+            resolve()
+    assert not site.objects.uploads(key)
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    decide("deleting")
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    decide("discarding")
+    pending = json.loads(path.read_bytes())["pending"]
+    assert len(pending) == 1 and pending[0]["state"] == "upload-unknown"
+    journal = load(command.store.pointer)
+    entry = journal["pending"]["resolutions"][approved]
+    assert transfer["upload_id"] not in json.dumps([journal, pending])
+    marker = entry.pop("aborting")
+    assert marker == pending[0]["checkpoint"]
+    save(command.store.pointer, journal)
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    entry["aborting"] = marker
+    save(command.store.pointer, journal)
+    approval = approved
+    with pytest.raises(Conflict, match="independent decision"):
+        resolve()
+    client.put_object(Bucket=site.objects.stage, Key=key, Body=b"damaged")
+    decide("discarding")
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    client.put_object(Bucket=site.objects.stage, Key=key, Body=content)
+    with pair.db.session() as db:
+        db.execute("UPDATE transfers SET upload_id='changed'")
+        decide("discarding")
+        with pytest.raises(Conflict, match="changed storage review"):
+            resolve()
+        db.execute("UPDATE transfers SET upload_id=%s", (transfer["upload_id"],))
+
+    execute = Connection.execute
+
+    def disconnect(connection, query, *args, **kwargs):
+        if query == "DELETE FROM transfers WHERE object_key=%s":
+            raise OperationalError("lost before journal cleanup")
+        return execute(connection, query, *args, **kwargs)
+
+    decide("discarding")
+    with monkeypatch.context() as patch:
+        patch.setattr(Connection, "execute", disconnect)
+        with pytest.raises(OperationalError, match="journal cleanup"):
+            resolve()
+    decide("discarding")
     with monkeypatch.context() as patch:
         patch.setattr(client, "delete_object", lose)
         with pytest.raises(EndpointConnectionError):
             resolve()
+    with pair.db.session() as db:
+        assert not db.execute("SELECT 1 FROM transfers UNION ALL SELECT 1 FROM parts").fetchone()
     with pytest.raises(Conflict, match="changed storage review"):
         resolve()
     decide("discarding")
