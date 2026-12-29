@@ -8,7 +8,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from tools.delivery.build import Registry, build, command, export, verify_inputs
+from tools.delivery.build import (
+    SHA,
+    Registry,
+    build,
+    command,
+    export,
+    tool_versions,
+    verify_inputs,
+)
 from tools.delivery.records import Records, pinned
 from tools.delivery.release import Helm, changes, qualify, release, run_check, settings
 from tools.delivery.transaction import Rollout, require_live
@@ -180,6 +188,43 @@ class Delivery:
             save(self.store.pointer, state)
         self.ledger.reserve(self.job["operation"], self.peaks, large=True)
 
+    def candidates(self, tree, current):
+        """A fresh bake can change digests even when all effective inputs are identical."""
+        source = self.job["source"]
+        staged = self.config.get("staged_builds")
+        if staged is not None and (
+            not isinstance(staged, dict)
+            or not isinstance(staged.get("source"), str)
+            or not re.fullmatch("[0-9a-f]{40}", staged["source"])
+            or not isinstance(staged.get("builds"), dict)
+        ):
+            raise ValueError("invalid staged build selection")
+        if staged is None or staged["source"] != source:
+            return build(
+                tree,
+                source,
+                self.config,
+                self.store,
+                current["builds"] if current else {},
+                self.registry,
+            )
+        selected = staged["builds"]
+        verify_inputs(tree, self.config["bases"], self.store, selected)
+        versions = tool_versions(self.config)
+        host = self.config["registry"]["candidate"]["host"]
+        for role, key in selected.items():
+            row = self.store.read("BuildResult", key)
+            repo, _, manifest = row["image"].partition("@")
+            if (
+                row["tools"] != versions
+                or repo != f"{host}/{role}"
+                or not SHA.fullmatch(manifest)
+                or not SHA.fullmatch(row["config"])
+            ):
+                raise ValueError("staged build tools or image differ: " + role)
+            self.registry.inspect("candidate", row["image"], row["config"])
+        return selected
+
     def auto(self):
         with self.store.invocation() as owned:
             if not owned:
@@ -206,14 +251,7 @@ class Delivery:
                 tree = Path(work) / "source"
                 export(self.job["source"], tree)
                 self.target = settings(self.config, tree)
-                builds = build(
-                    tree,
-                    self.job["source"],
-                    self.config,
-                    self.store,
-                    current["builds"] if current else {},
-                    self.registry,
-                )
+                builds = self.candidates(tree, current)
                 verify_inputs(tree, self.config["bases"], self.store, builds)
                 changed = any(changes(current, builds, self.target))
                 if changed:

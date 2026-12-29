@@ -267,13 +267,17 @@ def bake(tree, role, patterns, base, key, registry, work):
     )
 
 
-def build(tree, revision, config, store, previous, registry):
-    patterns = json.loads((tree / "deploy/images/roles.json").read_bytes())
-    versions = {
+def tool_versions(config):
+    return {
         "buildx": command("docker", "buildx", "version").decode().strip(),
         "engine": command("docker", "version", "--format", "{{.Server.Version}}").decode().strip(),
         "skopeo": command(config["registry"]["skopeo"], "--version").decode().strip(),
     }
+
+
+def build(tree, revision, config, store, previous, registry):
+    patterns = json.loads((tree / "deploy/images/roles.json").read_bytes())
+    versions = tool_versions(config)
     if not 0 < len(config["bases"]) <= 8:
         raise ValueError("invalid target count")
     results = {}
