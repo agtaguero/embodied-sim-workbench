@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
-import {ChangedTemplate, outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
 import {Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import {Assets} from './assets.tsx'
@@ -11,16 +11,18 @@ import './style.css'
 import './evaluation.css'
 
 function Results({result,open}: {open:(id:string)=>void; result: Run['results'][number]}) {
-  const [paths, setPaths] = useState<string[]>([])
+  const [files, setFiles] = useState<Awaited<ReturnType<typeof resultFiles>>>()
   const [error, setError] = useState('')
-  const {version, batch} = result
+  const {version, batch, attachment_state} = result
   useEffect(() => {
-    read<{manifest: {members: {path: string}[]}, version: typeof version}>('/api/versions/' + version.version_id)
-      .then(data => {
-        if (data.version.sha256 !== version.sha256) throw Error('版本已变化，请重新核对')
-        setPaths(data.manifest.members.map(m => m.path))
-      }).catch(e => setError(e.message))
-  }, [version.version_id, version.sha256])
+    const controller=new AbortController()
+    const {signal}=controller
+    resultFiles(version,attachment_state,signal)
+      .then(data=>{if(!signal.aborted) setFiles(data)})
+      .catch(e=>{if(!signal.aborted) setError('无法核实结果附件。'+e.message+'。请刷新后核对版本状态。')})
+    return ()=>controller.abort()
+  }, [version.version_id, version.sha256, attachment_state])
+  const paths=files?.paths ?? []
   if (paths.includes('report.json') && ['quality','export'].includes(batch.results[0].work_id)) {
     return <DatasetResult version={version} paths={paths} open={open}/>
   }
@@ -28,19 +30,26 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
   return <section className="results">
     <h2>已提交结果 <small>批次 {batch.batch_index+1}</small></h2>
     <p>结果版本 <code>{version.version_id}</code></p>
-    <ReceiptLine version={version}/>
+    {['ready','hidden'].includes(attachment_state) && <ReceiptLine version={version}/>}
+    {files?.notice && <p role="status">{files.notice}</p>}
     {error && <p role="alert">{error}</p>}
     <div className="episodes">{batch.results.map((episode, i) => {
       const name = episode.work_id
       const report = url('summary.json')
       if (report) return <Report key={name} url={report}/>
+      if (['quality','export','inspect'].includes(name)) {
+        return <article key={name}><b>{taskName(false,'script',name)} · {outcome(episode.native_result)}</b></article>
+      }
       const movie = url(name + '.mp4')
+      const score = url(name + '.json')
+      const sidecar = episode.trajectory && url(episode.trajectory.sidecar.path)
       const measurement = episode.measurement
       const raw = measurement && url(name + '.zip')
       return <article key={name}>
-        {movie && <video controls preload={measurement?'none':'metadata'} src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'} />}
+        {movie && <video controls preload={measurement?'none':'metadata'} src={movie} aria-label={'回合 ' + (batch.batch_index+i+1) + ' 录像'}
+          onError={()=>setError('回合 '+(batch.batch_index+i+1)+' 录像播放失败。请核对附件状态和浏览器格式支持。')} />}
         <div><b>回合 {batch.batch_index+i+1} · {outcome(episode.native_result)}</b>
-          <p>{episode.steps} 步 · {episode.trajectory ? '已留存轨迹' : raw ? '已留存原生变频记录' : '计分与录像'}</p>
+          <p>{episode.steps} 步{sidecar ? ' · 已留存轨迹' : raw ? ' · 已留存原生变频记录' : movie && score ? ' · 计分与录像' : ''}</p>
           {measurement && <>
             <p>原生得分 {measurement.score} · {measurement.seconds.toFixed(2)} 秒</p>
             {measurement.native_seed!=null && <p>原生种子 {measurement.native_seed}</p>}
@@ -53,15 +62,15 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
             {raw && <a href={raw} download={name+'.zip'}>原生变频记录</a>}
             {url(name+'-initial.npz') && <a href={url(name+'-initial.npz')} download>初次决策观测</a>}
           </>}
-          <a href={url(name + '.json')} download={name + '.json'}>计分文件</a>
+          {score && <a href={score} download={name + '.json'}>计分文件</a>}
           {url(name+'.hdf5') && <a href={url(name+'.hdf5')} download={name+'.hdf5'}>原生 HDF5</a>}
-          {episode.trajectory && <a href={url('sidecars/' + name + '.json')} download>轨迹索引</a>}
+          {sidecar && <a href={sidecar} download>轨迹索引</a>}
         </div>
       </article>
     })}</div>
-    <details><summary>版本文件（{paths.length}）</summary>
+    {paths.length>0 && <details><summary>版本文件（{paths.length}）</summary>
       {paths.map(p => <a key={p} href={url(p)} download={p.split('/').pop()}>{p}</a>)}
-    </details>
+    </details>}
   </section>
 }
 
@@ -75,7 +84,7 @@ function RunResults({run,open}:{run:Run;open:(id:string)=>void}) {
       <small>结果批次 {start+1} – {Math.min(start+10,count)} / {count}</small>
       <button disabled={start+10>=count} onClick={()=>move(page+1)}>下一页</button>
     </div>}
-    {run.results.slice(start,start+10).map(r=><Results key={r.version.version_id} result={r} open={open}/>)}
+    {run.results.slice(start,start+10).map(r=><Results key={r.version.version_id+':'+r.attachment_state} result={r} open={open}/>)}
   </>
 }
 
@@ -247,7 +256,8 @@ function App() {
   const active = id || view==='list' ? 'records' :
     view==='cpu' ? 'material' : view==='gpu' || view==='produce' ? 'bench' : view
   useEffect(() => {
-    read<Trial>('/api/trial').then(setTrial).catch(e => setError(e.message))
+    read<Trial>('/api/trial').then(setTrial)
+      .catch(e => setError('无法读取站点配置。'+e.message+'。请刷新重试。'))
   }, [])
   useEffect(() => {
     setInfo(undefined)
@@ -329,7 +339,8 @@ function App() {
       </>}
       <ProtectionProvider key={id || 'tab:'+view} active={!!id || ['protection','datasets','material','weights'].includes(view)}>
       {error && <p role="alert">{error}</p>}
-      {id && trial?.scheduled ? info && run?.run_id===id ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
+      {!trial ? !error && <p role="status">正在读取站点配置…</p> :
+       id && trial.scheduled ? info && run?.run_id===id ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
        view==='bench' ? <Benchmarks open={openReport} history={()=>visit('records')}/> :
        view==='material' || view==='weights' ? <Assets key={view} mode={view} open={show}/> :
        view==='records' ? report ?

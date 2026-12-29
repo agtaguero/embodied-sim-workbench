@@ -4,7 +4,7 @@ from contracts.api.assets import Annotation, Decision
 from workbench.access import Conflict, Denied, Missing, member
 from workbench.execution import retention, runs
 from workbench.models import compatibility
-from workbench.resources.versions import dependents, inventory, lookup
+from workbench.resources.versions import active_input, dependents, inventory, lookup
 from workbench.storage.capacity import digest
 from workbench.storage.content import Mismatch, locate
 from workbench.storage.objects import object_key
@@ -224,6 +224,9 @@ def review(db, project, row, site, info=None):
     blockers = [key for key, value in flags.items() if value]
     if info.referenced_by or retained_by:
         blockers.append("referenced")
+    in_use = info.referenced_by and active_input(db, project, key)
+    if in_use:
+        blockers.append("active_input")
     if bound is None or bound:
         blockers.append("binding")
     if info.protected:
@@ -233,7 +236,7 @@ def review(db, project, row, site, info=None):
     actions = []
     if info.state in ("ready", "hidden") and not flags["maintenance"]:
         actions.append("unprotect" if info.protected else "protect")
-        if info.state == "ready" and bound == []:
+        if info.state == "ready" and bound == [] and not in_use:
             actions.append("hide")
         if info.state == "hidden" and not blockers:
             actions.append("release")
@@ -304,8 +307,8 @@ def check(registry, project, identify, key, expected):
             member(db, project, actor, "write")
             row = asset(db, project, key, expected)
             info = inventory(db, row)
-            if info.state != "ready":
-                raise Conflict("version is not active")
+            if info.state not in ("ready", "hidden"):
+                raise Conflict("version not retained")
         valid = True
         try:
             if info.external:
@@ -322,8 +325,8 @@ def check(registry, project, identify, key, expected):
             valid = False
         with db.transaction():
             subject = member(db, project, identify(), "write")
-            if asset(db, project, key, expected)["state"] != "ready":
-                raise Conflict("version no longer active")
+            if asset(db, project, key, expected)["state"] != info.state:
+                raise Conflict("version changed during verification")
             db.execute(
                 """UPDATE versions SET available=%s WHERE project=%s AND
                       (id=%s OR (NOT %s AND external_entry=%s))""",

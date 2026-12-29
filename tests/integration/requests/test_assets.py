@@ -133,6 +133,27 @@ def test_selection_race_and_recovery_fence(site):
             db.execute("UPDATE recovery_state SET operation=NULL")
 
 
+def test_file_input_stays_visible_through_queue_and_pause(site, enabled):
+    ref = publish(site, "file")
+    prior = site.call("GET", path(ref))
+    assert "hide" in prior["actions"]
+    run = site.call("PUT", "inspections/queued", ref)
+    run_path = "runs/" + run["run_id"]
+    review(site, ref, "hide", prior=prior, code=409)
+    for action in ("pause", "resume"):
+        site.call("POST", run_path + "/actions/" + action)
+        current = site.call("GET", path(ref))
+        assert "active_input" in current["blocked"] and "hide" not in current["actions"]
+        review(site, ref, "hide", code=409)
+        site.call("DELETE", "versions/file", code=409)
+        assert site.call("GET", "versions/file/members/0?sha256=" + ref["sha256"]) == b"body"
+    assert site.call("POST", run_path + "/cancel")["state"] == "cancelled"
+    review(site, ref, "hide")
+    hidden = site.call("GET", path(ref))
+    assert "active_input" not in hidden["blocked"] and "referenced" in hidden["blocked"]
+    assert hidden["inventory"]["state"] == "hidden"
+
+
 def test_catalog_scope_symlinks_recheck_and_removal(site, tmp_path):
     root = tmp_path / "materials"
     root.mkdir()
@@ -170,12 +191,22 @@ def test_catalog_scope_symlinks_recheck_and_removal(site, tmp_path):
     assert not site.call("POST", path(ref, "check"))["valid"]
     assert not site.call("GET", path(alias))["inventory"]["available"]
     assert not site.call("GET", path(ref))["checked"]["valid"]
+    review(site, alias, "hide")
+    assert "release" not in site.call("GET", path(alias))["actions"]
     original.unlink()
     original.write_bytes(b"changed!")
     assert not site.call("POST", path(ref, "check"))["valid"]
     original.write_bytes(b"original")
     assert site.call("POST", path(ref, "check"))["valid"]
     assert site.call("GET", path(ref))["checked"]["valid"]
+    # Restore a missing original without making its hidden alias usable again.
+    site.call("POST", path(alias, "check"), who="reader", code=403)
+    assert site.call("POST", path(alias, "check"))["valid"]
+    assert site.call("GET", path(alias))["inventory"]["state"] == "hidden"
+    site.call("GET", "versions/another/members/0?sha256=" + alias["sha256"], code=409)
+    review(site, alias, "release")
+    assert sweep(site.registry)
+    site.call("POST", path(alias, "check"), code=409)
     review(site, ref, "unprotect")
     review(site, ref, "hide")
     review(site, ref, "release")

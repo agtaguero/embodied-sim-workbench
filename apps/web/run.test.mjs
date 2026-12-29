@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {memberUrl, submission} from './run.ts'
+import {memberUrl, outcome, resultFiles, submission} from './run.ts'
 
 test('submission retries keep both the key and the original selection', () => {
   const pending = submission(true)
@@ -15,6 +15,45 @@ test('use inventory order and the selected immutable version', () => {
   const files = ['a.json', 'a.mp4']
   assert.equal(memberUrl(ref, files, files[1]), '/api/versions/trial-3/members/1?sha256=' + ref.sha256)
   assert.throws(() => memberUrl(ref, files, 'b.mp4'))
+})
+
+test('historical results preserve their outcome without requesting retired files', async t=>{
+  const ref={version_id:'batch',sha256:'a'.repeat(64)}
+  const fetch=t.mock.method(globalThis,'fetch',async()=>{throw Error('unexpected request')})
+  for(const [state,label] of [['hidden','已隐藏'],['deleting','正在回收'],['released','已释放'],[null,'无法确认']]){
+    const {notice,paths}=await resultFiles(ref,state,new AbortController().signal)
+    assert.ok(notice.includes(label))
+    assert.deepEqual(paths,[])
+  }
+  assert.equal(fetch.mock.callCount(),0)
+  assert.equal(outcome('inspected'),'已检查')
+  assert.equal(outcome('exported'),'已导出')
+})
+
+test('links require fresh matching metadata and an available ready version', async t=>{
+  const version={version_id:'batch',sha256:'b'.repeat(64)}
+  const known={version,state:'ready',available:true,manifest:{members:[{path:'clip.mp4'}]}}
+  let body=known
+  const signal=new AbortController().signal
+  t.mock.method(globalThis,'fetch',async(path,init)=>{
+    assert.equal(path,'/api/versions/batch')
+    assert.equal(init.signal,signal)
+    return body ? Response.json(body) : new Response(null,{status:503})
+  })
+  const load=()=>resultFiles(version,'ready',signal)
+  assert.deepEqual(await load(),{notice:'',paths:['clip.mp4']})
+  for(const change of [{available:false},{state:'hidden'},{state:'released'}]){
+    body={...known,...change}
+    const row=await load()
+    assert.ok(row.notice)
+    assert.deepEqual(row.paths,[])
+  }
+  for(const change of [{version_id:'other'},{sha256:'c'.repeat(64)}]){
+    body={...known,version:{...version,...change}}
+    await assert.rejects(load(),/版本不符/)
+  }
+  body=null
+  await assert.rejects(load(),/503/)
 })
 
 import {phase} from './run.ts'
