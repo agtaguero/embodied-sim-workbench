@@ -308,3 +308,57 @@ def test_comparison_respects_native_seed_screening_and_prefixes(staged_evaluatio
     vector = profile.request(request.cases[0]).config
     with pytest.raises(Conflict, match="measurement"):
         summarize([({"benchmark": "libero"}, vector, [failed])])
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_restage_candidate_preserves_approved_storage(
+    tmp_path, monkeypatch, site, staged_evaluation, restored
+):
+    import json
+    import sys
+
+    from tools.evaluation import inventory, main
+    from workbench.storage.content import read_catalog
+
+    install, _, original = staged_evaluation
+    profile = install(site)
+    base = original / profile.inputs.directory
+    index = base / "libero/wb-inventory.json"
+    config = tmp_path / "site"
+    config.mkdir()
+    (config / "trial.json").write_bytes(site.canonical_bytes())
+    objects = dict(stage="t", final="f", prefix="nested/key")
+    doc = dict(format="workbench-catalog/1", objects=objects, entries={}) if restored else {}
+    (config / "catalog.json").write_text(json.dumps(doc))
+    selection = tmp_path / "selection.json"
+    selection.write_text(
+        json.dumps(
+            [
+                dict(
+                    benchmark="libero",
+                    directory=base.name,
+                    seed=7,
+                    minimum_mib=profile.minimum_mib,
+                    simulation=profile.inputs.images["benchmark"],
+                    environment=profile.inputs.inventory.index.sha256,
+                    weights=inventory(base / "input").digest(),
+                )
+            ]
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluation", str(selection), "--config", str(config), "--inputs", str(original)],
+    )
+    main()
+    main()
+    entries, mapping = read_catalog(config / "catalog.candidate.json")
+    assert len(entries) == 6 and (mapping.model_dump() if mapping else None) == (
+        objects if restored else None
+    )
+    assert Trial.model_validate_json(
+        (config / "trial.candidate.json").read_bytes()
+    ).evaluations == (profile,)
+    assert (config / "trial.json").read_bytes() == site.canonical_bytes()
+    assert index.exists()
