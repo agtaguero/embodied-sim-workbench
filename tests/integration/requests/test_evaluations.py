@@ -98,9 +98,87 @@ def test_competing_matrix_requests_and_stale_binding(site, installed):
             "UPDATE versions SET available=false WHERE project=%s AND id=%s",
             (site.project, revoked.version_id),
         )
+    refreshed = site.call("GET", "benchmarks", who="editor")
+    assert refreshed["binding"] == both.binding
+    libero = refreshed["benchmarks"][0]
+    assert "权重" in libero["reason"]
+    assert [p["digest"] for p in libero["programs"][0]["profiles"]] == list(body.profiles)
     site.call("PUT", "evaluations/revoked", both, code=409)
     site.call("GET", "evaluations/revoked", code=404)
     assert len(site.call("GET", "runs")) == 2
+    assert site.call("PUT", path, both) == results[0]
+    assert site.call("PUT", "evaluations/remaining", body, who="editor")["runs"]
+
+
+def test_benchmarks_require_current_permission_and_binding(site, installed, enabled):
+    body = selection(installed)
+
+    def unavailable(who, reason, status):
+        current = site.call("GET", "benchmarks", who=who)
+        libero = current["benchmarks"][0]
+        assert reason in libero["reason"] and not libero["programs"][0]["profiles"]
+        assert libero["programs"][0]["program"]["scenarios"]
+        site.call("PUT", "evaluations/blocked", body, who=who, code=status)
+        return current
+
+    unavailable("reader", "查看权限", 403)
+    site.call("GET", "benchmarks", who="worker", code=403)
+    other = site.call("GET", "benchmarks", project=site.project + "2", who="other")
+    assert not other["binding"] and not any(
+        p["profiles"] for b in other["benchmarks"] for p in b["programs"]
+    )
+    with site.db.session() as db:
+        gates.maintenance(db, "draining")
+        unavailable("owner", "维护", 409)
+        gates.maintenance(db, "open")
+        gates.activate(db, enabled, installed.digest())
+        assert unavailable("editor", "未启用", 409)["binding"] is None
+        gates.activate(db, installed, enabled.digest())
+    assert site.call("GET", "benchmarks")["benchmarks"][0]["reason"] is None
+    assert not site.call("GET", "runs")
+
+
+def test_benchmarks_check_all_pinned_inputs_without_material_reads(site, installed, monkeypatch):
+    queries = []
+    execute = database.psycopg.Connection.execute
+
+    def count(db, query, *args, **kwargs):
+        if "versions" in str(query).lower():
+            queries.append(str(query).lower())
+        return execute(db, query, *args, **kwargs)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("listing profiles must not read the materials")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database.psycopg.Connection, "execute", count)
+        patch.setattr(Entry, "read", unexpected)
+        patch.setattr(Entry, "check", unexpected)
+        site.call("GET", "benchmarks")
+    assert len(queries) == 1 and "manifest" not in queries[0]
+
+    first, other = installed.evaluations
+    body = selection(installed)
+    with site.db.session() as db:
+        for ref, field, invalid, valid in (
+            (first.environment, "state", "hidden", "ready"),
+            (first.policy.normalization, "kind", "weights", "material"),
+            (first.launches["policy"], "available", False, True),
+            (first.launches["benchmark"], "sha256", "0" * 64, first.launches["benchmark"].sha256),
+            (first.protocol, "available", False, True),
+        ):
+            update = sql.SQL("UPDATE versions SET {}=%s WHERE project=%s AND id=%s").format(
+                sql.Identifier(field)
+            )
+            db.execute(update, (invalid, site.project, ref.version_id))
+            current = site.call("GET", "benchmarks")["benchmarks"][0]
+            assert "材料" in current["reason"]
+            assert [p["digest"] for p in current["programs"][0]["profiles"]] == (
+                [] if ref == other.protocol else [other.digest()]
+            )
+            site.call("PUT", "evaluations/stale", body, code=409)
+            db.execute(update, (valid, site.project, ref.version_id))
+    assert site.call("GET", "benchmarks")["benchmarks"][0]["reason"] is None
 
 
 def test_matrix_preserves_selected_task_and_weight_order_across_pages(site, installed):
