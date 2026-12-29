@@ -8,7 +8,7 @@ test "$(docker image inspect localhost/workbench-node:b0479ca92bfd --format '{{.
 mkdir "$WEB_DIST"
 exec docker run --rm --network none --pull never --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user "$(id -u):$(id -g)" --memory 2g --cpus=2 \
-  --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g -e HOME=/tmp \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g -e HOME=/tmp -e NPM_CONFIG_UPDATE_NOTIFIER=false \
   --mount "type=bind,src=$PWD/apps/web,dst=/src,readonly" \
   --mount "type=bind,src=$(realpath "$NPM_PACKAGES"),dst=/tmp/packages,readonly" \
   --mount "type=bind,src=$(realpath "$WEB_DIST"),dst=/dist" \
