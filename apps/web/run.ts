@@ -35,7 +35,7 @@ export interface Detail {
   yielding: string | null; attempts: Attempt[]; uploads: string[]; mode: string; window: boolean
 }
 export type Row = Pick<Run, 'run_id' | 'state'> & Pick<Detail, 'gpu' | 'paused' | 'failure'> &
-  {seq: number; phase: string | null; action_source: string}
+  {seq: number; phase: string | null; action_source: string; work_id: string}
 const labels: Record<string,string> = {
   creating: '正在派发', waiting: '等待调度或设备', starting: '正在启动',
   running: '执行中', releasing: '正在释放资源',
@@ -61,7 +61,9 @@ export async function read<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json()
 }
 
-export function taskName(gpu: boolean, source: string) {
+export function taskName(gpu: boolean, source: string, work?: string) {
+  if (!gpu && work === 'quality') return '轨迹质检'
+  if (!gpu && work === 'export') return '数据集交付'
   if (!gpu) return '文件检查'
   return source === 'operator' ? '在线示范' : source === 'script' ? '原生生成' : 'LIBERO 评测'
 }
@@ -82,4 +84,25 @@ export function outcome(reason: string) {
   const reasons: Record<string,string> = {success:'成功', operator_stop:'手动结束', step_limit:'达到步数上限',
     time_limit:'达到录制时限', native_failure:'原生判定未成功', engine_limit:'达到引擎上限'}
   return reasons[reason] ?? '未成功'
+}
+
+export type RecordCard = {
+  version: Version; work_id: string; robot: string; instruction: string; fps: number; layout: string
+  steps: number; native_result: string; trajectory_id: string; run_id: string
+}
+export type Check = {
+  split: string|null; parent_id: string|null; issues: string[]; peak: number|null
+  duplicate_of: number|null; fingerprint: string|null
+}
+
+export function blocked(rows: RecordCard[], checks: Check[], indices: number[]) {
+  const selected = indices.map(i => checks[i])
+  if (!indices.length) return '请选择要组合的轨迹'
+  if (selected.some(c => c.issues.length || !c.fingerprint)) return '请移除质检异常的轨迹'
+  if (new Set(indices.map(i => rows[i].layout)).size > 1) return '请选择相同机器人、特征和频率的轨迹'
+  if (new Set(selected.map(c => c.split)).size > 1) return '请分开交付不同划分的轨迹'
+  if (!['train','eval'].includes(selected[0].split ?? '')) return '该划分尚不支持交付'
+  if (new Set(selected.map(c => c.fingerprint)).size < indices.length ||
+      new Set(indices.map(i => rows[i].trajectory_id)).size < indices.length) return '重复轨迹只能保留一份'
+  return ''
 }

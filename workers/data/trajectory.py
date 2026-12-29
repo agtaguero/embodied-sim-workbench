@@ -33,7 +33,7 @@ def features(layout: Layout) -> dict:
     return result
 
 
-def _check_image(content: bytes, camera: Camera) -> None:
+def _check_image(content: bytes, camera: Camera, *, pixels=False):
     with Image.open(BytesIO(content)) as image:
         if (
             image.format != "PNG"
@@ -42,10 +42,12 @@ def _check_image(content: bytes, camera: Camera) -> None:
         ):
             raise ValueError("expected an original-size RGB PNG")
         image.load()
+        if pixels:
+            return image.tobytes()
 
 
-def _check_rows(
-    path: Path, layout: Layout, episode: int, offset: int, count: int, task: int
+def check_rows(
+    path: Path, layout: Layout, episode: int, offset: int, count: int, task: int, observe=None
 ) -> None:
     table = pq.ParquetFile(path)
     schema = utils.get_hf_features_from_features(
@@ -67,12 +69,16 @@ def _check_rows(
             for name in ("state", "actions"):
                 if not np.isfinite(row[name]).all():
                     raise ValueError("nonfinite state or action")
-            for camera in layout.cameras:
-                _check_image(row[camera.name]["bytes"], camera)
+            pixels = [
+                _check_image(row[c.name]["bytes"], c, pixels=observe is not None)
+                for c in layout.cameras
+            ]
+            if observe is not None:
+                observe(row, pixels)
             index += 1
 
 
-def _check_sidecar(root: Path, result: Result, layout: Layout, digest: str) -> None:
+def check_sidecar(root: Path, result: Result, layout: Layout, digest: str) -> Sidecar:
     ref = result.trajectory
     if not ref or not ref.sidecar.path.startswith("sidecars/"):
         raise ValueError("sidecar must be outside LeRobot")
@@ -86,6 +92,7 @@ def _check_sidecar(root: Path, result: Result, layout: Layout, digest: str) -> N
                 if not member.path.startswith("sidecars/"):
                     raise ValueError("post-observation must be outside LeRobot")
                 _check_image(member.verify(root).read_bytes(), camera)
+    return sidecar
 
 
 def verify_snapshot(
@@ -110,20 +117,24 @@ def verify_snapshot(
             if item.trajectory:
                 if item.source.stop_step - item.source.first_step != item.steps:
                     raise ValueError("native interval differs from fixed-rate trajectory")
-                episodes.append(item)
+                episodes.append((item, instructions[item.work_id], digest))
         if batch.metadata:
             metadata = batch.metadata
+    verify_dataset(root, config.layout, episodes, metadata, "train")
+
+
+def verify_dataset(root, layout, episodes, metadata, split):
+    """An export can contain different run bindings and repeated work IDs."""
     if not episodes or {m.path for m in metadata} != {f"lerobot/{p}" for p in META}:
         raise ValueError("incomplete trajectory snapshot")
     for member in metadata:
         member.verify(root)
     dataset = root / "lerobot"
     files = {path.relative_to(root).as_posix() for path in dataset.rglob("*") if not path.is_dir()}
-    if files != {m.path for m in metadata} | {r.trajectory.data.path for r in episodes}:
+    if files != {m.path for m in metadata} | {r.trajectory.data.path for r, _, _ in episodes}:
         raise ValueError("unlisted or missing dataset members")
 
-    layout = config.layout
-    tasks = list(dict.fromkeys(instructions[r.work_id] for r in episodes))
+    tasks = list(dict.fromkeys(text for _, text, _ in episodes))
     task_index = {text: i for i, text in enumerate(tasks)}
     info = utils.create_empty_dataset_info(
         "v2.1",
@@ -134,10 +145,10 @@ def verify_snapshot(
     )
     info.update(
         total_episodes=len(episodes),
-        total_frames=sum(r.steps for r in episodes),
+        total_frames=sum(r.steps for r, _, _ in episodes),
         total_tasks=len(tasks),
         total_chunks=(len(episodes) - 1) // utils.DEFAULT_CHUNK_SIZE + 1,
-        splits={"train": f"0:{len(episodes)}"},
+        splits={split: f"0:{len(episodes)}"},
     )
     if CODEBASE_VERSION != "v2.1" or utils.load_info(dataset) != info:
         raise ValueError("inconsistent dataset metadata")
@@ -148,8 +159,9 @@ def verify_snapshot(
     summaries = utils.load_jsonlines(dataset / utils.EPISODES_PATH)
     stats = utils.load_jsonlines(dataset / utils.EPISODES_STATS_PATH)
     offset = 0
-    for i, (item, summary, stat) in enumerate(zip(episodes, summaries, stats, strict=True)):
-        instruction = instructions[item.work_id]
+    for i, ((item, instruction, digest), summary, stat) in enumerate(
+        zip(episodes, summaries, stats, strict=True)
+    ):
         if summary != {"episode_index": i, "tasks": [instruction], "length": item.steps}:
             raise ValueError("inconsistent episode summary")
         if stat["episode_index"] != i or stat["stats"].keys() != info["features"].keys():
@@ -171,6 +183,6 @@ def verify_snapshot(
         )
         if ref.episode_index != i or ref.data.path != f"lerobot/{expected}":
             raise ValueError("inconsistent episode member")
-        _check_sidecar(root, item, layout, digest)
-        _check_rows(ref.data.verify(root), layout, i, offset, item.steps, task_index[instruction])
+        check_sidecar(root, item, layout, digest)
+        check_rows(ref.data.verify(root), layout, i, offset, item.steps, task_index[instruction])
         offset += item.steps

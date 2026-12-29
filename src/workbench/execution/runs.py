@@ -9,10 +9,11 @@ from contracts.artifacts import Batch
 from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
 from workbench.access import Conflict, Denied, Missing, instance, member
+from workbench.datasets import service as datasets
 from workbench.execution.batches import check_batch
 
 
-def inputs(request):
+def inputs(request, result_sources=False):
     config = request.config
     yield config.task, "material"
     yield config.protocol, "material"
@@ -25,7 +26,7 @@ def inputs(request):
         yield config.policy.normalization, "material"
         yield config.policy.weights, "weights"
     for source in request.sources:
-        yield source, "material"
+        yield source, "result" if result_sources else "material"
 
 
 def submissions(db, project, run_id):
@@ -62,7 +63,7 @@ def snapshot(db, project, run_id):
     )
 
 
-def create(db, project, actor, key, request: CreateRun):
+def create(db, project, actor, key, request: CreateRun, *, result_sources=False):
     subject = member(db, project, actor, "write")
     run_id = uuid4().hex
     body = request.canonical_bytes().decode()
@@ -89,7 +90,9 @@ def create(db, project, actor, key, request: CreateRun):
             raise Conflict("request key already bound")
         return snapshot(db, project, existing["id"])
 
-    for ref, kind in sorted(set(inputs(request)), key=lambda entry: entry[0].version_id):
+    for ref, kind in sorted(
+        set(inputs(request, result_sources)), key=lambda entry: entry[0].version_id
+    ):
         row = db.execute(
             """SELECT id FROM versions WHERE project=%s AND id=%s AND sha256=%s
                  AND kind=%s AND state='ready' AND available FOR SHARE""",
@@ -148,6 +151,7 @@ def check_submission(db, project, actor, batch: Batch, upload_id):
         raise Conflict(str(exc)) from exc
     if not new:
         raise Conflict("batch already bound to another upload")
+    datasets.check_result(datasets.for_run(db, project, run["id"]), batch)
     if recipe := native_recipe(db, batch.binding, request):
         row = batch.results[0]
         paths = {m.path for m in batch.attachments if m.size}
@@ -224,6 +228,7 @@ def check_sidecar(db, batch, result, payload):
             or not attachments.issuperset(obs.images)
         ):
             raise Conflict("incomplete post-observation")
+    return sidecar
 
 
 def commit_batch(db, project, version_id, batch):

@@ -9,8 +9,18 @@ PYTHON = "/opt/python/bin/python3"
 
 
 def specification(
-    trial: Trial, run_id, attempt, preparation, *, data=False, start=None, production=None
+    trial: Trial,
+    run_id,
+    attempt,
+    preparation,
+    *,
+    data=False,
+    dataset=False,
+    start=None,
+    production=None,
 ):
+    if dataset and not data:
+        raise ValueError("expected CPU dataset job")
     if data and preparation:
         raise ValueError("CPU execution is not input preparation")
     if production and (data or production not in trial.production or start not in (None, 0)):
@@ -122,11 +132,16 @@ def specification(
         volume("out", "output")
         container(
             "data",
-            ["python", "-u", "-m", "workers.data.inspect_file"],
-            {"PYTHONPATH": "/code"},
+            [
+                "python",
+                "-u",
+                "-m",
+                "workers.data.datasets" if dataset else "workers.data.inspect_file",
+            ],
+            {"PYTHONPATH": "/code:/opt/lerobot" if dataset else "/code"},
             [dict(mount("out", write=True), subPathExpr="$(POD_UID)")],
-            1,
-            1,
+            2 if dataset else 1,
+            8 if dataset else 1,
         )
     else:
         pod["resourceClaims"] = [dict(name="gpu", resourceClaimTemplateName="one-gpu")]

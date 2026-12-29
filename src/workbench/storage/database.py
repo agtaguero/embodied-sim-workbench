@@ -26,7 +26,7 @@ class Database:
     def initialize(self):
         migrations = [
             Path(__file__).with_name(name).read_bytes()
-            for name in ("001.sql", "002.sql", "003.sql", "004.sql")
+            for name in ("001.sql", "002.sql", "003.sql", "004.sql", "005.sql")
         ]
         expected = [
             {"version": i, "checksum": sha256(sql).hexdigest()}

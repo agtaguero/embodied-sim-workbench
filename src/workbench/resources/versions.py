@@ -7,6 +7,7 @@ from contracts import Version
 from contracts.api import External, Inventory, Manifest, Upload
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Denied, Missing, Pod, instance, member
+from workbench.datasets import service as datasets
 from workbench.execution.runs import check_sidecar, check_submission, commit_batch
 from workbench.storage.content import Catalog, Mismatch, locate
 from workbench.storage.database import Database
@@ -220,16 +221,32 @@ class Registry:
                 if row["registered_at"]:
                     return version
             batch = Batch.model_validate_json(row["batch"]) if row["batch"] else None
+            with db.transaction():
+                plan = datasets.for_run(db, project, batch.binding.run_id) if batch else None
+            labels = []
+            payload = None
             sidecars = (
                 {r.trajectory.sidecar: r for r in batch.results if r.trajectory} if batch else {}
             )
             fingerprint = manifest.digest()
             for index, item in enumerate(manifest.members):
                 key = object_key(project, upload_id, fingerprint, index)
-                if item in sidecars:
+                if item in sidecars or (plan and item.path == "report.json"):
                     with BytesIO() as output:
                         self.objects.publish(db, key, item, output)
-                        check_sidecar(db, batch, sidecars[item], output.getvalue())
+                        if plan:
+                            payload = output.getvalue()
+                        else:
+                            result = sidecars[item]
+                            side = check_sidecar(db, batch, result, output.getvalue())
+                            labels.append(
+                                (
+                                    upload_id,
+                                    result.work_id,
+                                    side.parent_id or side.trajectory_id,
+                                    side.split,
+                                )
+                            )
                 else:
                     self.objects.publish(db, key, item)
             actor = identify()
@@ -243,6 +260,7 @@ class Registry:
                     (project, upload_id),
                 )
                 if batch:
+                    datasets.register(db, batch, labels, payload)
                     commit_batch(db, project, upload_id, batch)
                 return version
 
@@ -286,10 +304,12 @@ class Registry:
                 )
                 raise
 
-    def change(self, project, actor, version_id, *, protect=None):
+    def change(self, project, actor, version_id, *, protect=None, expected=None):
         with self.database.session(project, version_id) as db, db.transaction():
             member(db, project, actor, "manage")
             row = lookup(db, project, version_id)
+            if expected is not None and row["sha256"] != expected:
+                raise Conflict("version digest mismatch")
             if row["state"] not in ("ready", "hidden"):
                 raise Conflict("version not retained")
             if protect is None:

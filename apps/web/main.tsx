@@ -2,9 +2,10 @@ import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
 import {outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {Library, DatasetResult} from './datasets.tsx'
 import './style.css'
 
-function Results({result}: {result: Run['results'][number]}) {
+function Results({result,open}: {open:(id:string)=>void; result: Run['results'][number]}) {
   const [paths, setPaths] = useState<string[]>([])
   const [error, setError] = useState('')
   const {version, batch} = result
@@ -15,6 +16,9 @@ function Results({result}: {result: Run['results'][number]}) {
         setPaths(data.manifest.members.map(m => m.path))
       }).catch(e => setError(e.message))
   }, [version.version_id, version.sha256])
+  if (paths.includes('report.json') && ['quality','export'].includes(batch.results[0].work_id)) {
+    return <DatasetResult version={version} paths={paths} open={open}/>
+  }
   const url = (name: string) => paths.includes(name) ? memberUrl(version, paths, name) : undefined
   return <section className="results">
     <h2>已提交结果 <small>批次 {batch.batch_index+1}</small></h2>
@@ -112,7 +116,7 @@ function History({open}: {open: (id: string) => void}) {
     {error ? <p role="alert">暂时无法读取列表，正在重试。</p> :
       !rows.length && <p className="note">还没有任务。提交后可在这里查看进度。</p>}
     {rows.slice(0,10).map(r => <button key={r.seq} className="row" onClick={() => open(r.run_id)}>
-      <b>{taskName(r.gpu, r.action_source)}</b>
+      <b>{taskName(r.gpu, r.action_source, r.work_id)}</b>
       <code>{r.run_id.slice(0,8)}</code>
       <span>{['completed','cancelled','cancelling'].includes(r.state) ? status[r.state] :
         r.failure ? '中断' : r.paused ? '暂停' : status[r.state]} ›</span>
@@ -136,7 +140,7 @@ function DetailPanel({run, info}: {run: Run; info: Detail}) {
   }
   const completed = run.results.reduce((n,r) => n + r.batch.results.length, 0)
   return <section className="detail">
-    <h2>{taskName(info.gpu, run.request.config.action_source)} <small role="status">{phase(run.state, info)}</small></h2>
+    <h2>{taskName(info.gpu, run.request.config.action_source, run.request.config.work[0].work_id)} <small role="status">{phase(run.state, info)}</small></h2>
     <p>已提交 {completed} / {run.request.config.work.length} 个工作项</p>
     <code className="run">{run.run_id}</code>
     {info.gpu && run.request.config.action_source !== 'policy' && <p>{run.request.config.work[0].instruction}</p>}
@@ -174,7 +178,7 @@ function Report({url}: {url: string}) {
 
 function App() {
   const [info, setInfo] = useState<Detail>()
-  const [view, setView] = useState<'gpu'|'produce'|'cpu'|'list'>('gpu')
+  const [view, setView] = useState<'gpu'|'produce'|'datasets'|'cpu'|'list'>('gpu')
   const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
   const [keep, setKeep] = useState(false)
@@ -237,12 +241,12 @@ function App() {
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
       <span className="site">开发环境</span></div></header>
     <main>
-      {trial?.scheduled && <nav>{(['gpu','produce','cpu','list'] as const).map((v,i) =>
+      {trial?.scheduled && <nav>{(['gpu','produce','datasets','cpu','list'] as const).map((v,i) =>
         <button key={v} aria-pressed={!id && view===v} onClick={() => {show(''); setView(v)}}>
-          {['新建评测','数据生产','文件检查','任务列表'][i]}</button>)}</nav>}
+          {['新建评测','数据生产','数据集','文件检查','任务列表'][i]}</button>)}</nav>}
       {error && <p role="alert">{error}</p>}
       {id && trial?.scheduled ? info && run ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
-       view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
+       view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
        <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>
@@ -276,7 +280,7 @@ function App() {
         </section>
       </div>
       <p className="note">采用 OpenPI 示例配置，仅用于开发验证。{trial?.scheduled ? '提交后自动排队。' : '由本机编排器手动派发。'}</p></>}
-      {id && run?.results.map(r => <Results key={r.version.version_id} result={r}/>)}
+      {id && run?.results.map(r => <Results key={r.version.version_id} result={r} open={show}/>)}
 
     </main>
   </>

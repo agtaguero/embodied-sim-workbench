@@ -3,14 +3,14 @@
 from contracts.api import Manifest
 from workbench.access import Conflict, Missing, member
 from workbench.execution import runs
-from workbench.execution.inspection import inspection
+from workbench.execution.inspection import valid_cpu
 
 PENDING = """SELECT id FROM versions WHERE project=%s AND state IN ('pending','discarding')
  AND batch IS NOT NULL AND batch::jsonb->'binding'->>'run_id'=%s ORDER BY id"""
 LIVE = "SELECT * FROM native_jobs WHERE project=%s AND run_id=%s AND released IS NULL"
 
 
-def enqueue(db, project, actor, key, request, site, interactive=False):
+def enqueue(db, project, actor, key, request, site, interactive=False, *, dataset=None):
     if project != site.inputs.project:
         raise Conflict("project not enabled")
     member(db, project, actor, "write")
@@ -27,15 +27,19 @@ def enqueue(db, project, actor, key, request, site, interactive=False):
             site.retained(request)
         except ValueError as exc:
             raise Conflict("unknown execution binding") from exc
-    elif (
-        not site.recipe
-        or len(request.sources) != 1
-        or request != inspection(site, request.sources[0])
-    ):
+    elif not valid_cpu(site, request, dataset):
         raise Conflict("unknown CPU recipe")
-    run = runs.create(db, project, actor, key, request)
+    run = runs.create(db, project, actor, key, request, result_sources=dataset is not None)
     ident = (project, run.run_id)
-    if not gpu:
+    if dataset:
+        if gpu or interactive:
+            raise Conflict("dataset jobs require the background CPU lane")
+        db.execute(
+            """INSERT INTO dataset_jobs(project,run_id,plan) VALUES (%s,%s,%s)
+                      ON CONFLICT DO NOTHING""",
+            (*ident, dataset.model_dump_json()),
+        )
+    elif not gpu:
         row = db.execute(
             "SELECT manifest,external_entry FROM versions WHERE project=%s AND id=%s",
             (project, request.sources[0].version_id),
@@ -172,7 +176,7 @@ def listing(db, project, actor, before, limit):
     member(db, project, actor)
     return db.execute(
         """SELECT d.seq,d.run_id,d.gpu,d.paused,d.failure,d.yielding,r.state,r.request::jsonb->'config'->>'action_source' AS action_source,
-        j.phase,d.ready_at FROM dispatch d JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
+        j.phase,d.ready_at,r.request::jsonb->'config'->'work'->0->>'work_id' AS work_id FROM dispatch d JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
         LEFT JOIN native_jobs j ON (j.project,j.run_id)=(d.project,d.run_id) AND j.released IS NULL
         WHERE d.project=%s AND d.seq<%s ORDER BY d.seq DESC LIMIT %s""",
         (project, before, limit),

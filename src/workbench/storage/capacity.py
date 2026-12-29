@@ -158,8 +158,10 @@ class DispatchBudget:
         self.store = Capacity(config["root"], config["volumes"])
         self.peaks = config["peaks"]
 
-    def reserve(self, attempt, lane, site):
-        amounts = self.peaks[lane]
+    def reserve(self, attempt, lane, site, extra_output=0):
+        amounts = self.peaks[lane].copy()
+        if extra_output:
+            amounts["output"] += natural(extra_output)
         if lane == "prepare" and amounts["cache"] < sum(f.size for f in site.inputs.files.members):
             raise Full("input exceeds prepared peak")
         self.store.reserve("job-" + attempt, amounts)
