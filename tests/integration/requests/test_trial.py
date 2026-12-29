@@ -198,6 +198,43 @@ def test_web_only_forwards_fixed_requests_and_versioned_results(tmp_path, reques
         assert web.get("/api/versions/secret/members/0?sha256=" + "1" * 64).status_code == 404
 
 
+def test_running_gateway_requires_the_displayed_release(tmp_path, request_body):
+    origin = "http://127.0.0.1:8111"
+    body = request_body.model_dump(mode="json")
+    trial = {"project": "lab", "default": body, "selected": body}
+    submitted = []
+
+    def handle(request):
+        if request.url.path == "/trial":
+            return httpx.Response(200, json=trial)
+        assert request.method == "PUT" and request.url.path == "/v1/projects/lab/requests/one"
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json={"run_id": "one"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle), base_url="https://test") as upstream,
+        TestClient(
+            gateway(upstream, origin, tmp_path, tmp_path, "testclient"), base_url=origin
+        ) as web,
+    ):
+        web.headers["origin"] = origin
+        old = web.get("/api/trial").json()
+        body["config"]["work"][0]["seed"] += 1
+        fresh = web.get("/api/trial").json()
+        assert fresh["seed"] == old["seed"] + 1 and fresh["revision"] != old["revision"]
+        path = "/api/requests/one"
+        for request in ({"keep": False}, {"keep": False, "revision": old["revision"]}):
+            assert web.put(path, json=request).status_code == 412
+        assert not submitted
+        choice = {"keep": False, "revision": fresh["revision"]}
+        assert web.put(path, json=choice).status_code == 200
+        assert submitted == [body]
+        trial["project"] = "other"
+        assert web.get("/api/trial").status_code == 503
+        assert web.put(path, json=choice).status_code == 503
+        assert submitted == [body]
+
+
 def test_upgrade_preserves_v1_and_rejects_drift(site):
     from hashlib import sha256
     from pathlib import Path

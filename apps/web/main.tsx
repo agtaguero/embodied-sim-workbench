@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
-import {outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {ChangedTemplate, outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
 import {Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import './style.css'
@@ -228,12 +228,12 @@ function App() {
     setError('')
     try {
       const data = await read<Run>('/api/requests/' + request.key, {
-        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({keep: request.keep, interactive}),
+        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({keep: request.keep, interactive, revision: trial?.revision}),
       })
       show(data.run_id)
       setPending(undefined)
-    } catch {
-      setError('提交结果未知，请按原请求重试。')
+    } catch (e) {
+      setError(e instanceof ChangedTemplate ? e.message : '提交结果未知，请按原请求重试。')
     } finally {setBusy(false)}
   }
   return <>

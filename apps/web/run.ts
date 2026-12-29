@@ -7,7 +7,7 @@ export interface Run {
   state: 'preparing' | 'running' | 'completed' | 'cancelling' | 'cancelled'
   results: {version: Version; batch: {batch_index: number; results: Episode[]}}[]
 }
-export interface Trial {scheduled: boolean; instruction: string; seed: number; weights: Version; work: string[]}
+export interface Trial {revision: string; scheduled: boolean; instruction: string; seed: number; weights: Version; work: string[]}
 
 export const status = {
   preparing: '等待执行', running: '执行中', completed: '已完成',
@@ -55,8 +55,11 @@ export function phase(state: Run['state'], info: Detail) {
   return info.gpu ? 'GPU 排队中' : 'CPU 排队中'
 }
 
+export class ChangedTemplate extends Error {}
+
 export async function read<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, options)
+  if (response.status === 412) throw new ChangedTemplate('可用配置已更新。请在任务列表核对上次提交，再刷新页面选择新配置。')
   if (!response.ok) throw Error('请求未完成（' + response.status + '）')
   return response.json()
 }
