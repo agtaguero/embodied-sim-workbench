@@ -217,6 +217,11 @@ class Vault:
         limit = 16
         pending = deque()
         transfer = Counter()
+        # A repaired blob needs its own temporary inode and all new data blocks.
+        # Report logical traffic separately from the peak allocation charged here.
+        volumes = {label: os.statvfs(self.root(label)) for label in self.sides}
+        allocated = Counter()
+        created = Counter()
 
         def finish():
             while pending:
@@ -226,7 +231,8 @@ class Vault:
             for group, number, member in unique(index):
                 label = group["backup"]
                 path = self.blob(label, member, create=True)
-                if path.exists():
+                replacing = path.exists()
+                if replacing:
                     try:
                         read(path, member)
                     except Mismatch:
@@ -234,8 +240,14 @@ class Vault:
                     else:
                         transfer["reused"] += member.size
                         continue
-                if transfer[label] + member.size > remaining[label]:
+                fs = volumes[label]
+                allocated[label] += member.size + (-member.size % fs.f_frsize)
+                if allocated[label] > remaining[label]:
                     raise Full("increase the approved backup peak")
+                if fs.f_files and created[label] >= fs.f_favail:
+                    raise Full("insufficient backup inodes")
+                if not replacing:
+                    created[label] += 1
                 transfer[label] += member.size
 
                 def write(out, g=group, i=number, m=member):
