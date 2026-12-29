@@ -1,0 +1,726 @@
+"""Explicit destructive-fault exercise for tools/recovery/rehearse.sh's disposable services."""
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+
+from apps.api import create_app
+from apps.orchestrator.trial import bind
+from contracts.api import External, Manifest, Upload
+from contracts.artifacts import Member
+from contracts.execution import Binding
+from tools.delivery.records import Records
+from tools.recovery import backup, sources
+from tools.recovery.media import Vault
+from tools.recovery.reconcile import reconcile
+from tools.recovery.restore import Recovery
+from workbench.access import Conflict, Pod, User
+from workbench.execution import queue
+from workbench.execution.retention import collect
+from workbench.resources.protection import summary
+from workbench.resources.versions import Registry
+from workbench.storage.capacity import Capacity, Full, identity
+from workbench.storage.content import Entry, Mismatch
+from workbench.storage.database import Database
+from workbench.storage.objects import Objects, object_key
+
+from .conftest import Site
+from .test_datasets import finish
+from .test_runs import prepare
+from .test_scheduler import free, registered
+from .test_versions import upload
+
+pytest_plugins = [__package__ + ".test_datasets"]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def online():
+    from botocore.exceptions import BotoCoreError, ClientError
+    from psycopg import OperationalError
+
+    if os.environ.get("WB_RECOVERY_LAB") != "1":
+        pytest.fail("use only the disposable recovery harness")
+    for suffix in ("", "2"):
+        password = Path("/fixtures/password" + suffix).read_text().strip()
+        db = Database(
+            f"host=db{suffix} user=postgres password={password} dbname=postgres connect_timeout=2"
+        )
+        s3 = sources.objects(
+            dict(
+                endpoint=f"http://sea{suffix}:8333",
+                credentials=f"/fixtures/bootstrap{suffix}.json",
+                stage="stage",
+                final="final",
+            )
+        )
+        for retry in range(60):
+            try:
+                with db.session() as connection:
+                    assert connection.info.server_version == 160016
+                s3.publisher.list_buckets()
+                break
+            except (OperationalError, BotoCoreError, ClientError):
+                if retry == 59:
+                    raise
+                time.sleep(0.5)
+
+
+def folder(path):
+    path.mkdir(mode=0o700)
+    return path
+
+
+def side(key, suffix, nvme, hdd):
+    password = Path("/fixtures/password" + suffix).read_text().strip()
+    url = f"host=db{suffix} user=postgres password={password} dbname="
+    with Database(url + "postgres").session() as db:
+        db.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(key)))
+        for role in ("recovery_reader", "recovery_user"):
+            if not db.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone():
+                db.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role)))
+        db.execute("GRANT recovery_reader TO recovery_user")
+    root = folder(nvme / ("site" + suffix))
+    volumes = {}
+    for label, path in (("nvme", nvme), ("hdd", hdd)):
+        dest = folder(path / ("archive" + suffix))
+        volumes[label] = dict(
+            path=str(dest), identity=identity(dest), reserve=1 << 30, eviction=0, runtime=0
+        )
+    state = folder(root / "state")
+    Capacity(state, volumes).initialize()
+    records = root / "records"
+    Records(records).initialize()
+    peak = dict(nvme=512 << 20, hdd=512 << 20)
+    config = dict(
+        site=key,
+        records=str(records),
+        max_age_seconds=1,
+        capacity=dict(root=str(state), volumes=volumes, snapshot=peak.copy(), restore=peak.copy()),
+        s3=dict(
+            endpoint=f"http://sea{suffix}:8333",
+            credentials=f"/fixtures/bootstrap{suffix}.json",
+            stage="stage-" + key,
+            final="final-" + key,
+        ),
+    )
+    objects = sources.objects(config["s3"])
+    for bucket in (objects.stage, objects.final):
+        objects.publisher.create_bucket(Bucket=bucket)
+    return config, Database(url + key)
+
+
+@dataclass
+class Pair:
+    source: dict
+    db: Database
+    target: dict
+    other: Database
+    nvme: Path
+    hdd: Path
+
+    def configure(self, site, trial=None):
+        rows = {
+            name: dict(
+                project=p, library=lib, root=str(e.root), asset=e.asset.model_dump(mode="json")
+            )
+            for (p, lib, name), e in site.registry.catalog.items()
+        }
+        path = self.nvme / "catalog.json"
+        path.write_text(json.dumps(rows))
+        self.source["catalog"] = str(path)
+        if trial:
+            bundle = folder(self.hdd / "inputs")
+            (bundle / "data").write_bytes(b"a")
+            self.source["inputs"] = str(bundle)
+            self.source["trial"] = str(self.nvme / "trial.json")
+            Path(self.source["trial"]).write_bytes(trial.canonical_bytes())
+            other = trial.model_copy(
+                update=dict(
+                    control_url="https://isolated",
+                    root="/another",
+                    inputs=trial.inputs.model_copy(update=dict(namespace="new", node="recovered")),
+                )
+            )
+            self.target["trial"] = str(self.nvme / "target.json")
+            Path(self.target["trial"]).write_bytes(other.canonical_bytes())
+
+    def capture(self, point, scope="data"):
+        backup.snapshot(self.source, point, scope)
+        return backup.copy(self.source, point)["sha256"]
+
+    def recover(self, point, expected, monkeypatch, *, survivor=None):
+        monkeypatch.setenv("PG_DSN", self.other.dsn)
+        target = Recovery(self.target, point, expected, survivor=survivor)
+        start = time.perf_counter()
+        receipt = target.restore()
+        elapsed = time.perf_counter() - start
+        print(
+            json.dumps(
+                dict(
+                    point=point,
+                    scope=receipt["scope"],
+                    objects=receipt["objects"],
+                    versions=receipt["covered"],
+                    seconds=round(elapsed, 3),
+                    transfer=receipt["transfer"],
+                    tx=receipt["boundary"]["transactions"],
+                )
+            )
+        )
+        assert receipt["target"] == "closed" and not receipt["write_authority"]
+        return target
+
+    def registry(self):
+        entries = sources.catalog({"catalog": str(Path(self.target["output"]) / "catalog.json")})
+        return Registry(
+            self.other,
+            {k: Entry(root, asset) for k, (root, asset) in entries.items()},
+            store(self.target),
+        )
+
+
+def store(config):
+    raw = sources.objects(config["s3"])
+    return Objects(raw.publisher, raw.publisher, raw.stage, raw.final, raw.prefix)
+
+
+@pytest.fixture
+def pair(monkeypatch):
+    key = "wb" + uuid4().hex[:12]
+    nvme = folder(Path("/nvme") / key)
+    hdd = folder(Path("/hdd") / key)
+    source, db = side(key, "", nvme, hdd)
+    target, other = side(key + "t", "2", nvme, hdd)
+    target.update(
+        archive=source["capacity"]["volumes"],
+        output=str(folder(nvme / "output")),
+        isolated=True,
+        approver="alice",
+    )
+    target["s3"]["prefix"] = "restored"
+    db.initialize()
+    monkeypatch.setenv("PG_DSN", db.dsn)
+    with db.session() as conn:
+        conn.execute("GRANT SELECT ON versions TO recovery_reader")
+    return Pair(source, db, target, other, nvme, hdd)
+
+
+@pytest.fixture
+def site(pair):
+    project = "lab"
+    users = dict(
+        owner=User("alice"), reader=User("bob"), editor=User("carol"), worker=Pod(uuid4().hex)
+    )
+    with pair.db.session() as db:
+        for role in ("owner", "reader", "editor"):
+            db.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s)",
+                (project, users[role].subject, role),
+            )
+    registry = Registry(pair.db, {}, store(pair.source))
+    with TestClient(create_app(registry, users.get)) as api:
+        yield Site(api, registry, project, users)
+
+
+def send(site, key, data, *, protect=True):
+    ref = site.call("PUT", "uploads/" + key, upload(data))
+    site.stage(key, data)
+    site.call("POST", "uploads/" + key + "/commit")
+    if not protect:
+        site.call("PUT", f"versions/{key}/protection?enabled=false")
+    return ref
+
+
+def states(site):
+    with site.db.session() as db:
+        return {row["version_id"]: row["state"] for row in summary(db, site.project)["versions"]}
+
+
+def test_two_disk_daily_supplement(site, pair, monkeypatch):
+    send(site, "base", b"saved")
+    send(site, "unselected", b"ordinary", protect=False)
+    anchor = pair.capture("base", "daily")
+    assert states(site) == {"base": "protected", "unselected": "unprotected"}
+    time.sleep(1.01)
+    with site.db.session() as db:
+        assert summary(db, site.project)["database_overdue"]
+    ref = send(site, "post", b"later")
+    now = pair.capture("later", "daily")
+    for label in ("nvme", "hdd"):
+        survivor = {"archive": {label: pair.target["archive"][label]}}
+        result = backup.verify(survivor, "later", now, survivor=label)
+        assert result["database"] == (label == "hdd") and not result["write_authority"]
+    pair.target["archive"] = {"hdd": pair.target["archive"]["hdd"]}
+    pair.target["surviving"] = {"s3": pair.source["s3"]}
+    recovery = pair.recover("base", anchor, monkeypatch, survivor="hdd")
+    with pytest.raises(ValueError, match="daily"):
+        recovery.exercise()
+    with pair.other.session() as db:
+        assert db.execute("SELECT available FROM versions WHERE id='unselected'").fetchone() == {
+            "available": False
+        }
+        db.execute("UPDATE project_members SET access='reader' WHERE subject='alice'")
+
+    def supplement():
+        return reconcile(pair.target, "later", now, "lab", "post", survivor="hdd")
+
+    with pytest.raises(ValueError, match="authority"):
+        supplement()
+    with pair.other.session() as db:
+        db.execute("UPDATE project_members SET access='owner' WHERE subject='alice'")
+    assert not supplement()["existing"]
+    assert supplement()["existing"]
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get)) as api:
+        restored = Site(api, registry, "lab", site.tokens)
+        assert restored.call("GET", "versions/post/members/0?sha256=" + ref["sha256"]) == b"later"
+    with pair.other.session() as db:
+        db.execute("UPDATE versions SET state='hidden' WHERE id='post'")
+    with pytest.raises(ValueError, match="conflict"):
+        supplement()
+
+
+def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
+    root = folder(pair.hdd / "original")
+    (root / "one.bin").write_bytes(b"source")
+    asset = Upload(kind="material", manifest=Manifest(members=(Member.measure(root, "one.bin"),)))
+    site.registry.catalog["lab", "fixture", "one"] = Entry(root, asset)
+    site.registry.register(
+        "lab",
+        lambda: User("alice"),
+        "material",
+        External(library="fixture", entry="one", sha256=asset.manifest.version("material").sha256),
+    )
+    pair.configure(site)
+    a = send(site, "a", b"alpha")
+    site.call("DELETE", "versions/a")
+    with pair.db.session() as db:
+        db.execute("UPDATE versions SET grant_until=now()-interval '1 hour'")
+    first = pair.capture("first")
+    send(site, "shared", b"alpha")
+    send(site, "b", b"beta")
+    backup.snapshot(pair.source, "second", "data")
+    site.call("PUT", "versions/a/protection?enabled=false")
+    site.call("DELETE", "versions/material")
+    send(site, "late", b"late")
+    for key in ("a", "material"):
+        with pytest.raises(Conflict, match="suspended"):
+            collect(site.registry, "lab", User("alice"), key)
+    original = sources.reader
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            def interrupt(*args):
+                raise OSError("power loss")
+
+            return interrupt
+
+        patch.setattr(sources, "reader", fail)
+        with pytest.raises(OSError):
+            backup.copy(pair.source, "second")
+    assert sources.reader == original
+    assert states(site)["b"] == "incomplete"
+    with pytest.raises(Conflict, match="suspended"):
+        collect(site.registry, "lab", User("alice"), "a")
+    report = backup.copy(pair.source, "second")
+    second = report["sha256"]
+    assert report["transfer"] == {"reused": 11, "nvme": 4}
+    assert states(site)["a"] == "unprotected" and states(site)["late"] == "pending"
+    assert collect(site.registry, "lab", User("alice"), "a") == "released"
+    assert collect(site.registry, "lab", User("alice"), "material") == "released"
+    backup.retire(pair.source, "first", first)
+    with pytest.raises(ValueError, match="retired"):
+        backup.verify(pair.source, "first", first)
+    backup.verify(pair.target, "second", second)
+    recovery = pair.recover("second", second, monkeypatch)
+    with pair.other.session() as db:
+        versions = db.execute("SELECT id,state FROM versions ORDER BY id").fetchall()
+        assert {v["id"]: v["state"] for v in versions} == dict(
+            a="hidden", b="ready", material="ready", shared="ready"
+        )
+        db.execute("SET ROLE recovery_user")
+        assert db.execute("SELECT count(*) AS n FROM versions").fetchone()["n"] == 4
+    assert recovery.exercise()["target"] == "isolated"
+    with TestClient(create_app(pair.registry(), site.tokens.get)) as api:
+        restored = Site(api, pair.registry(), "lab", site.tokens)
+        assert restored.call("GET", "versions/shared/members/0?sha256=" + a["sha256"]) == b"alpha"
+        assert (
+            restored.call(
+                "GET", "versions/material/members/0?sha256=" + asset.manifest.members[0].sha256
+            )
+            == b"source"
+        )
+
+
+def test_damage_capacity_and_missing_object(site, pair):
+    data = b"recoverable"
+    ref = send(site, "key", data)
+    first = pair.capture("one", "daily")
+    item = upload(data).manifest.members[0]
+    vault = Vault(pair.source)
+    path = vault.blob("nvme", item)
+    path.write_bytes(b"corrupted")
+    with pytest.raises(Mismatch):
+        backup.audit(pair.source, "one", first)
+    assert states(site)["key"] == "incomplete"
+    backup.snapshot(pair.source, "repair", "daily")
+    key = object_key("lab", "key", upload(data).manifest.digest(), 0)
+    client = site.objects.publisher
+    client.delete_object(Bucket=site.objects.final, Key=key)
+    with pytest.raises(Mismatch):
+        backup.copy(pair.source, "repair")
+    client.put_object(Bucket=site.objects.final, Key=key, Body=data)
+    assert backup.copy(pair.source, "repair")["transfer"] == {"nvme": len(data)}
+    assert sha256(path.read_bytes()).hexdigest() == ref["sha256"]
+    assert states(site)["key"] == "protected"
+    pair.source["capacity"]["snapshot"]["hdd"] = 1 << 60
+    with pytest.raises(Full):
+        backup.snapshot(pair.source, "insufficient", "daily")
+    assert states(site)["key"] == "incomplete"
+    backup.abandon(pair.source, "insufficient")
+    with site.db.session() as db:
+        assert not db.execute("SELECT operation FROM recovery_state").fetchone()["operation"]
+    bad = dict(
+        pair.target,
+        archive=dict(nvme=pair.target["archive"]["nvme"], hdd=pair.target["archive"]["nvme"]),
+    )
+    with pytest.raises(ValueError, match="physical disk"):
+        backup.verify(bad, "one", first)
+    manifest = vault.folder("nvme", "one") / "manifest.json"
+    manifest.write_bytes(manifest.read_bytes().replace(b"recover", b"Recover"))
+    with pytest.raises(ValueError):
+        backup.verify(pair.target, "one", first)
+
+
+def test_paused_run_restore_resume(site, pair, enabled, monkeypatch):
+    pair.configure(site, enabled)
+    request = site.call("PUT", "requests/one", enabled.default)
+    path = "runs/" + request["run_id"]
+
+    def batch(api, index):
+        with api.db.session() as db:
+            free(db, registered(api, db, "prepare"), "succeeded")
+            job = registered(api, db, "device")
+            assert job.details["cursor"] == index
+            uid = uuid4().hex
+            api.tokens["worker"] = Pod(uid)
+            bind(db, job.key, job.attempt, uid, False)
+            binding = Binding(
+                project_id=api.project,
+                run_id=request["run_id"],
+                attempt_id=job.attempt,
+                pod_uid=uid,
+                config_sha256=request["config_sha256"],
+            )
+            ref = prepare(api, binding, index)
+            if not index:
+                api.call("POST", path + "/actions/pause")
+                assert queue.boundary(db, job.key, True, 100) == "paused"
+            for _ in range(2):
+                assert api.call("POST", f"uploads/part{index}/commit", who="worker") == ref
+            free(db, job, "paused" if not index else "succeeded")
+
+    batch(site, 0)
+    expected = pair.capture("paused")
+    recovery = pair.recover("paused", expected, monkeypatch)
+    assert recovery.exercise()["template"] != enabled.digest()
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get, site=recovery.trial)) as app:
+        target = Site(app, registry, "lab", site.tokens)
+        assert target.call("GET", path + "/status")["paused"]
+        target.call("POST", "uploads/part0/commit", who="worker", code=403)
+        target.call("POST", path + "/actions/resume")
+        batch(target, 1)
+        result = target.call("GET", path)
+        assert result["state"] == "completed"
+        assert [r["batch"]["results"][0]["native_result"] for r in result["results"]] == [
+            "goal_reached",
+            "step_limit",
+        ]
+        assert result["config_sha256"] == request["config_sha256"]
+    with TestClient(create_app(registry, site.tokens.get, site=recovery.trial)) as app:
+        target = Site(app, registry, "lab", site.tokens)
+        assert target.call("PUT", "requests/one", enabled.default) == result
+
+
+def test_trajectory_delivery_scope(site, pair, library, enabled, monkeypatch):
+    pair.configure(site, enabled)
+    review = finish(site, site.call("PUT", "datasets/quality/q", library), "report")
+    outputs = []
+    for key in ("chosen", "other"):
+        body = dict(review=review, indices=[1, 0], name=key)
+        run = site.call("PUT", "datasets/export/" + key, body)
+        outputs.append(finish(site, run, key))
+    site.call("PUT", "versions/chosen/protection?enabled=true&sha256=" + outputs[0]["sha256"])
+    anchor = pair.capture("daily", "daily")
+    daily = Vault(pair.source).index("daily", anchor)
+    included = {item["id"] for item in daily["business"]["coverage"]}
+    assert {
+        "chosen",
+        "report",
+        "trajectory-0",
+        "trajectory-1",
+    } <= included and "other" not in included
+    assert states(site)["other"] == "unprotected" and states(site)["chosen"] == "protected"
+    point = pair.capture("full")
+    recovery = pair.recover("full", point, monkeypatch)
+    recovery.exercise()
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get, site=recovery.trial)) as api:
+        restored = Site(api, registry, "lab", site.tokens)
+        assert restored.call("GET", "datasets") == site.call("GET", "datasets")
+        for output in outputs:
+            key = output["version_id"]
+            assert (
+                restored.call("GET", f"datasets/{key}?sha256=" + output["sha256"])["export"]["name"]
+                == key
+            )
+        root = folder(pair.nvme / "readback")
+        for key in ("trajectory-0", "trajectory-1", "report", "chosen", "other"):
+            version = restored.call("GET", "versions/" + key)
+            if key == "trajectory-0":
+                run = restored.call("GET", "runs/" + version["produced_by"])
+                (root / "run.json").write_text(json.dumps(run))
+                native = run["request"]["sources"][0]
+                (root / "native.jsonl").write_bytes(
+                    restored.call(
+                        "GET",
+                        "versions/"
+                        + native["version_id"]
+                        + "/members/0?sha256="
+                        + native["sha256"],
+                    )
+                )
+            for number, member in enumerate(version["manifest"]["members"]):
+                data = restored.call(
+                    "GET", f"versions/{key}/members/{number}?sha256=" + version["version"]["sha256"]
+                )
+                assert sha256(data).hexdigest() == member["sha256"]
+                if key.startswith("trajectory-"):
+                    path = root / Member.model_validate(member).path
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+
+
+def test_git_and_oci_closure(pair, site, monkeypatch):
+    repo = folder(pair.nvme / "repo")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, check=True).stdout
+
+    git("init", "-b", "codex/test")
+    (repo / "input").write_bytes(b"example")
+    git("add", "input")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "test: fixture",
+    )
+    git("tag", "v1")
+    git("branch", "retained")
+    pair.source["repository"] = str(repo)
+
+    def image(alias):
+        path = Path("/oci") / alias
+        manifest = json.loads((path / "index.json").read_bytes())["manifests"][0]["digest"]
+        return "offline/" + alias + "@" + manifest
+
+    uv = image("uv")
+    node = image("node")
+    layout = pair.nvme / "candidate"
+    shutil.copytree("/oci/uv", layout)
+    pair.source["images"] = {uv: str(layout)}
+    old = pair.capture("old")
+    blob = max((layout / "blobs" / "sha256").iterdir(), key=lambda p: p.stat().st_size)
+    blob.unlink()
+    with pytest.raises(ValueError, match="missing OCI layer"):
+        backup.snapshot(pair.source, "failed", "data")
+    backup.abandon(pair.source, "failed")
+    pair.source["images"] = {node: "/oci/node"}
+    expected = pair.capture("new")
+    for key, anchor, role in (("old", old, uv), ("new", expected, node)):
+        snapshot = Vault(pair.source).index(key, anchor)
+        assert [g["image"] for g in snapshot["groups"] if g["type"] == "image"] == [role]
+    target = pair.recover("old", old, monkeypatch)
+    restored = target.output / "source.git"
+    assert subprocess.run(
+        ["git", "-C", restored, "rev-parse", "v1"], capture_output=True, check=True
+    ).stdout == git("rev-parse", "HEAD")
+    target.exercise()
+
+
+def test_storage_incident_pending_and_committed(pair, site, monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+
+    from tools.recovery.inspection import inspect
+    from workbench.execution import gates
+    from workbench.storage.objects import PART_SIZE
+
+    send(site, "complete", b"confirmed")
+    # Simulate a lost response after conditional completion, before registration.
+    client = site.objects.publisher
+    data = b"x" * (PART_SIZE + 17)
+    for key in ("parts", "merged"):
+        site.call("PUT", "uploads/" + key, upload(data))
+        site.stage(key, data)
+        with monkeypatch.context() as patch:
+            operation = "upload_part" if key == "parts" else "complete_multipart_upload"
+            original = getattr(client, operation)
+
+            def fail(key=key, original=original, **kwargs):
+                if key == "parts" and kwargs["PartNumber"] == 1:
+                    return original(**kwargs)
+                if key == "merged":
+                    original(**kwargs)
+                raise EndpointConnectionError(endpoint_url="interrupted")
+
+            patch.setattr(client, operation, fail)
+            site.call("POST", "uploads/" + key + "/commit", code=503)
+    with pair.db.session() as db:
+        gates.maintenance(db, "draining")
+        report = inspect(pair.source)
+        print("storage", report)
+        assert not report["consistent"] and report["committed"] == 1 and not report["invalid"]
+        assert sorted(r["state"] for r in report["pending"]) == [
+            "incomplete-multipart",
+            "merged-unregistered",
+        ]
+        with pytest.raises(Conflict):
+            gates.maintenance(db, "closed")
+        with pytest.raises(ValueError, match="pending operations"):
+            backup.snapshot(pair.source, "unfinished", "data")
+        backup.abandon(pair.source, "unfinished")
+        assert (
+            db.execute("SELECT count(*) AS n FROM versions WHERE state='ready'").fetchone()["n"]
+            == 1
+        )
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "draining"
+        client.put_object(Bucket=site.objects.final, Key="orphan", Body=b"unregistered")
+        assert inspect(pair.source)["unregistered"] == ["orphan"]
+
+
+def test_default_scope_for_native_batches(pair, site, request_body):
+    from tools.recovery.media import files
+
+    from .test_runs import submission
+
+    observed = {}
+    for action in ("policy", "operator", "script"):
+        cfg = request_body.config
+        if action != "policy":
+            cfg = cfg.model_copy(
+                update=dict(
+                    policy=None,
+                    action_source=action,
+                    participants=tuple(r for r in cfg.participants if r.role == "benchmark"),
+                )
+            )
+        request = request_body.model_copy(update=dict(sources=(), config=cfg))
+        run = site.call("PUT", "requests/" + action, request)
+        uid = uuid4().hex
+        site.tokens["worker"] = Pod(uid)
+        binding = Binding(
+            project_id="lab",
+            run_id=run["run_id"],
+            attempt_id="attempt",
+            pod_uid=uid,
+            config_sha256=run["config_sha256"],
+        )
+        with site.db.session() as db:
+            db.execute("UPDATE runs SET state='running' WHERE id=%s", (run["run_id"],))
+            db.execute(
+                "INSERT INTO instances VALUES ('lab',%s,'attempt',%s,now()+interval '1 hour')",
+                (run["run_id"], uid),
+            )
+        batch = submission(binding)
+        data = [b"score" + action.encode(), b"recording" + action.encode()]
+        members = tuple(
+            Member(path=path, size=len(payload), sha256=sha256(payload).hexdigest())
+            for path, payload in zip(("score.json", "video.mp4"), data, strict=True)
+        )
+        manifest = Manifest(members=members)
+        result = batch.results[0]
+        origin = result.source.model_copy(
+            update=dict(version=manifest.version(action), member=members[0])
+        )
+        payload = batch.model_copy(
+            update=dict(
+                attachments=members,
+                results=(result.model_copy(update=dict(source=origin)),),
+                checkpoints=tuple(
+                    c for c in batch.checkpoints if c.role in {p.role for p in cfg.participants}
+                ),
+            )
+        )
+        site.call("PUT", "batches/" + action, payload, who="worker")
+        for index, content in enumerate(data):
+            site.stage(action, content, index, who="worker")
+        site.call("POST", f"uploads/{action}/commit", who="worker")
+        observed[action] = states(site)[action]
+    assert observed == dict(policy="pending", operator="pending", script="unprotected")
+    pair.configure(site)
+    anchor = pair.capture("daily", "daily")
+    rows = Vault(pair.source).index("daily", anchor)
+    chosen = {(g["version"], member.path) for g, _, member in files(rows) if g["type"] == "object"}
+    assert chosen == {
+        ("policy", "score.json"),
+        ("operator", "score.json"),
+        ("operator", "video.mp4"),
+    }
+    site.call("PUT", "versions/policy/protection?enabled=true")
+    assert states(site)["policy"] == "pending"
+
+
+def test_multipart_readback_and_elapsed(pair, site, monkeypatch):
+    from workbench.storage.objects import PART_SIZE
+
+    data = b"m" * (PART_SIZE + 1024)
+    start = time.perf_counter()
+    ref = send(site, "large", data)
+    upload_seconds = time.perf_counter() - start
+    point = pair.capture("sample")
+    path = Vault(pair.source).blob("nvme", upload(data).manifest.members[0])
+    with path.open("rb") as stream:
+        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    samples = []
+    for _ in range(2):
+        start = time.perf_counter()
+        assert backup.verify(pair.target, "sample", point)["read"]["nvme"] == len(data)
+        samples.append(round(time.perf_counter() - start, 5))
+    fault = backup.now()
+    start = time.perf_counter()
+    target = pair.recover("sample", point, monkeypatch)
+    target.exercise()
+    restore_seconds = time.perf_counter() - start
+    registry = pair.registry()
+    with TestClient(create_app(registry, site.tokens.get)) as api:
+        restored = Site(api, registry, "lab", site.tokens)
+        assert restored.call("GET", "versions/large/members/0?sha256=" + ref["sha256"]) == data
+    print(
+        json.dumps(
+            dict(
+                bytes=len(data),
+                seconds=dict(
+                    upload=round(upload_seconds, 5),
+                    read=samples,
+                    restore_and_exercise=round(restore_seconds, 5),
+                ),
+                fault=fault,
+                boundary=target.index["database"]["boundary"]["at"],
+            )
+        )
+    )

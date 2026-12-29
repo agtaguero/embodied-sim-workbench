@@ -1,0 +1,340 @@
+"""Pin a small control database, export a consistent dump, and compare an empty rebuild."""
+
+import os
+import subprocess
+from hashlib import sha256
+
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
+
+from contracts.api import CreateRun, Manifest
+from contracts.artifacts import Batch, Member
+from workbench.storage.database import Database
+
+# Never restore active authorizations or assert that a copy is still protected.
+FENCES = ("admission", "instances", "recovery_state", "protection_checks")
+
+
+def connect():
+    return Database(os.environ["PG_DSN"]).session()
+
+
+def client(command, *args):
+    """Use the same database as psycopg, without putting a DSN in argv or logs."""
+    params = conninfo_to_dict(os.environ["PG_DSN"])
+    names = {"dbname": "database", "connect_timeout": "connect_timeout"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    for key, value in params.items():
+        if key not in {
+            "host",
+            "port",
+            "dbname",
+            "user",
+            "password",
+            "passfile",
+            "sslmode",
+            "sslrootcert",
+            "sslcert",
+            "sslkey",
+            "connect_timeout",
+        }:
+            raise ValueError("unsupported database connection option")
+        env["PG" + names.get(key, key).upper()] = value
+    if not {"dbname", "user", "host"}.issubset(params):
+        raise ValueError("explicit database, user and host required")
+    subprocess.run(
+        [command, "--no-password", *args], check=True, env=env, stdout=subprocess.DEVNULL
+    )
+
+
+def grants(db):
+    """Password-free declarations for the site's dedicated PostgreSQL cluster."""
+    return {
+        "version": db.info.server_version,
+        "database": db.execute("""SELECT pg_get_userbyid(datdba) AS owner,datacl::text AS acl,
+            pg_encoding_to_char(encoding) AS encoding,datcollate,datctype,t.spcname
+            FROM pg_database d JOIN pg_tablespace t ON d.dattablespace=t.oid
+            WHERE datname=current_database()""").fetchone(),
+        "roles": db.execute("""SELECT rolname,rolsuper,rolinherit,rolcreaterole,rolcreatedb,
+            rolcanlogin,rolreplication,rolconnlimit,rolbypassrls,rolvaliduntil::text
+            FROM pg_roles WHERE rolname !~ '^pg_' ORDER BY rolname""").fetchall(),
+        "memberships": db.execute("""SELECT pg_get_userbyid(roleid) AS role,
+            pg_get_userbyid(member) AS subject,pg_get_userbyid(grantor) AS grantor,
+            admin_option,inherit_option,set_option FROM pg_auth_members
+            WHERE pg_get_userbyid(member) !~ '^pg_' ORDER BY role,subject,grantor""").fetchall(),
+        "tablespaces": db.execute("""SELECT spcname,pg_get_userbyid(spcowner) AS owner,
+            spcacl::text AS acl FROM pg_tablespace WHERE spcname !~ '^pg_' ORDER BY spcname""").fetchall(),
+    }
+
+
+def tables(db):
+    return [
+        r["tablename"]
+        for r in db.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
+        )
+    ]
+
+
+def compare_set(db):
+    """An order-independent count + digest per table, preserving public ACL and identity state."""
+    db.execute("SET TIME ZONE 'UTC'")
+    result = {}
+    for name in tables(db):
+        if name in FENCES:
+            continue
+        query = sql.SQL(
+            'SELECT value FROM (SELECT to_jsonb(t)::text AS value FROM {} t) s ORDER BY value COLLATE "C"'
+        )
+        checksum = sha256()
+        count = 0
+        for row in db.execute(query.format(sql.Identifier("public", name))):
+            checksum.update(row["value"].encode() + b"\n")
+            count += 1
+        result[name] = {"rows": count, "sha256": checksum.hexdigest()}
+    sequences = {}
+    for row in db.execute("SELECT sequencename FROM pg_sequences WHERE schemaname='public'"):
+        name = row["sequencename"]
+        sequences[name] = db.execute(
+            sql.SQL("SELECT last_value,is_called FROM {}").format(sql.Identifier("public", name))
+        ).fetchone()
+    acl = db.execute("""SELECT relname,relkind::text,pg_get_userbyid(relowner) AS owner,
+        relacl::text AS acl,(SELECT spcname FROM pg_tablespace WHERE oid=reltablespace) AS tablespace
+        FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind IN ('r','S','v','m')
+        ORDER BY relname""").fetchall()
+    return dict(tables=result, sequences=sequences, acl=acl)
+
+
+def inventory(db, scope):
+    """Keep enough ownership, lineage and deletion state to audit a surviving copy."""
+
+    def rows(name):
+        return [
+            r["payload"]
+            for r in db.execute(
+                sql.SQL(
+                    "SELECT to_jsonb(t) AS payload FROM {} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier("public", name))
+            )
+        ]
+
+    versions = rows("versions")
+    runs = rows("runs")
+    results = rows("batches")
+    inputs = rows("run_inputs")
+    roles = rows("project_members")
+    versions_by_id = {(v["project"], v["id"]): v for v in versions}
+    indexed = {(b["project"], b["version_id"]): b for b in results}
+    jobs = {(r["project"], r["id"]): r for r in runs}
+    dependencies = {}
+    for item in inputs:
+        dependencies.setdefault((item["project"], item["run_id"]), set()).add(item["version_id"])
+    for row in jobs.values():
+        request = CreateRun.model_validate_json(row["request"])
+        if request.config.digest() != row["config_sha256"]:
+            raise ValueError("inconsistent run binding")
+    selected = {}
+    for key, v in versions_by_id.items():
+        if v["state"] not in ("ready", "hidden"):
+            continue
+        manifest = Manifest.model_validate_json(v["manifest"])
+        if manifest.version(v["id"]).sha256 != v["sha256"]:
+            raise ValueError("inconsistent version")
+        if v["batch"]:
+            batch = Batch.model_validate_json(v["batch"])
+            b = indexed[key]
+            run = jobs[v["project"], b["run_id"]]
+            if (
+                batch.digest() != b["batch_sha256"]
+                or batch.batch_index != b["batch_index"]
+                or Manifest.from_batch(batch) != manifest
+                or batch.binding.run_id != run["id"]
+                or batch.binding.project_id != v["project"]
+                or batch.binding.config_sha256 != run["config_sha256"]
+            ):
+                raise ValueError("inconsistent batch")
+        if scope != "daily" or v["protected"]:
+            selected[key] = "evidence" if scope == "daily" and v["evidence_only"] else "full"
+
+    # A selected export also needs the reviewed and source versions. A trajectory's
+    # metadata includes its previous prefix. Do not inherit their future selection.
+    stack = [k for k, value in selected.items() if value == "full" and k in indexed]
+    while stack:
+        key = stack.pop()
+        b = indexed[key]
+        project, run_id = key[0], b["run_id"]
+        prior = {
+            other["version_id"]
+            for other in results
+            if other["project"] == project
+            and other["run_id"] == run_id
+            and other["batch_index"] < b["batch_index"]
+            and versions_by_id[project, other["version_id"]]["state"] in ("ready", "hidden")
+        }
+        for name in prior | dependencies.get((project, run_id), set()):
+            parent = (project, name)
+            if selected.get(parent) != "full":
+                selected[parent] = "full"
+                if parent in indexed:
+                    stack.append(parent)
+    for key in selected:
+        item = versions_by_id[key]
+        if not item["available"] or item["state"] not in ("ready", "hidden"):
+            raise ValueError("unavailable committed dependency")
+        if not any(r["project"] == key[0] and r["access"] == "owner" for r in roles):
+            raise ValueError("missing project authority")
+    return dict(
+        versions=versions,
+        runs=runs,
+        batches=results,
+        run_inputs=inputs,
+        project_members=roles,
+        dataset_jobs=rows("dataset_jobs"),
+        trajectory_labels=rows("trajectory_labels"),
+        coverage=[dict(project=p, id=i, mode=m) for (p, i), m in sorted(selected.items())],
+    )
+
+
+def pin(db, operation, max_age):
+    with db.transaction():
+        db.execute("SET LOCAL lock_timeout='10s'")
+        db.execute("SELECT pg_advisory_xact_lock(581672)")
+        if not db.execute(
+            """UPDATE recovery_state SET operation=%s,max_age_seconds=%s,
+            issue='copy' WHERE operation IS NULL AND hold IS NULL""",
+            (operation, max_age),
+        ).rowcount:
+            raise RuntimeError("another backup or restoration in progress")
+
+
+def capture(db, folder, scope, operation):
+    db.execute("SET TIME ZONE 'UTC'")
+    if db.execute("""SELECT 1 FROM pg_namespace WHERE nspname !~ '^pg_'
+        AND nspname NOT IN ('public','information_schema')""").fetchone():
+        raise ValueError("a dedicated public-schema database is required")
+    names = tables(db)
+    if not set(FENCES).issubset(names):
+        raise ValueError("migrate the site before capturing it")
+    with db.transaction():
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        db.execute("SET LOCAL lock_timeout='10s'")
+        db.execute(
+            sql.SQL("LOCK TABLE {} IN SHARE MODE").format(
+                sql.SQL(",").join(sql.Identifier("public", t) for t in names)
+            )
+        )
+        boundary = db.execute(
+            """SELECT pg_export_snapshot() AS snapshot,
+            pg_current_snapshot()::text AS transactions,pg_current_wal_lsn()::text AS wal,
+            clock_timestamp()::text AS at,origin::text FROM recovery_state WHERE operation=%s""",
+            (operation,),
+        ).fetchone()
+        if not boundary or tables(db) != names:
+            raise ValueError("changed snapshot fence")
+        gate = db.execute("SELECT to_jsonb(a) AS payload FROM admission a").fetchone()["payload"]
+        pending = db.execute("""SELECT EXISTS(SELECT FROM versions
+            WHERE state IN ('pending','deleting','discarding')) OR EXISTS(SELECT FROM transfers)
+            OR EXISTS(SELECT FROM instances) OR EXISTS(SELECT FROM native_jobs WHERE released IS NULL)
+            OR EXISTS(SELECT FROM runs WHERE state IN ('running','cancelling')) AS busy""").fetchone()
+        if scope != "daily" and (pending["busy"] or gate["window_id"]):
+            raise ValueError("drain pending operations before a full snapshot")
+        payload = inventory(db, scope)
+        snapshots = [
+            r["site"]
+            for r in db.execute("""SELECT DISTINCT d.site FROM dispatch d
+            JOIN runs r ON (d.project,d.run_id)=(r.project,r.id)
+            WHERE r.state NOT IN ('cancelled','completed')""")
+        ]
+        active = db.execute("SELECT * FROM active_bindings ORDER BY project").fetchall()
+        size = db.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"]
+        meta = dict(
+            boundary=boundary,
+            grants=grants(db),
+            bytes=size,
+            check=compare_set(db),
+            gate=gate,
+            pending=pending["busy"],
+            active=active,
+        )
+        client(
+            "pg_dump",
+            "--format=custom",
+            "--snapshot=" + boundary["snapshot"],
+            *("--exclude-table-data=public." + n for n in FENCES),
+            "--file",
+            folder / "database.dump",
+        )
+    path = folder / "database.dump"
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+    client("pg_restore", "--list", path)
+    meta["dump"] = Member.measure(folder, path.name).model_dump()
+    return meta, payload, snapshots
+
+
+def empty(db, meta):
+    db.execute("SET TIME ZONE 'UTC'")
+    if (
+        tables(db)
+        or db.execute("""SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace
+        UNION ALL SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace""").fetchone()
+    ):
+        raise ValueError("restore requires an empty target")
+    if grants(db) != meta["grants"]:
+        raise ValueError("PostgreSQL role, tablespace or privilege declarations differ")
+
+
+def rebuild(db, folder, meta, point):
+    empty(db, meta)
+    path = Member.model_validate(meta["dump"]).verify(folder)
+    client(
+        "pg_restore", "--exit-on-error", "--single-transaction", "--dbname", db.info.dbname, path
+    )
+    with db.transaction():
+        # No admission row exists until this transaction has checked both directions.
+        db.execute("INSERT INTO recovery_state(hold,issue) VALUES (%s,'isolated')", (point,))
+        db.execute("INSERT INTO admission(mode) VALUES ('closed')")
+        if compare_set(db) != meta["check"] or grants(db) != meta["grants"]:
+            raise ValueError("restored table, identity or privilege mismatch")
+        if db.execute("SELECT 1 FROM instances").fetchone():
+            raise ValueError("restored stale authorization")
+
+
+def notice(db, operation, issue, *, point=None, data=None, success=False):
+    """Compare the pinned intent before crediting a copy. Never mark later requests done."""
+    with db.transaction():
+        status = db.execute("SELECT * FROM recovery_state FOR UPDATE").fetchone()
+        if not status or status["operation"] != operation:
+            raise RuntimeError("changed recovery operation")
+        if data:
+            with db.cursor() as cur:
+                cur.executemany(
+                    """INSERT INTO protection_checks AS c
+                    SELECT project,id,protection_epoch,sha256,%s,clock_timestamp(),%s
+                    FROM versions WHERE project=%s AND id=%s AND protected
+                    AND protection_epoch=%s AND sha256=%s
+                    ON CONFLICT(project,version_id) DO UPDATE SET epoch=excluded.epoch,
+                    sha256=excluded.sha256,point=excluded.point,checked_at=excluded.checked_at,
+                    reason=excluded.reason""",
+                    [
+                        (point, issue, v["project"], v["id"], v["protection_epoch"], v["sha256"])
+                        for v in data["business"]["versions"]
+                        if v["protected"]
+                    ],
+                )
+        elif issue:
+            db.execute(
+                """INSERT INTO protection_checks
+                SELECT project,id,protection_epoch,sha256,%s,clock_timestamp(),%s
+                FROM versions WHERE protected AND state IN ('ready','hidden')
+                ON CONFLICT(project,version_id) DO UPDATE SET epoch=excluded.epoch,
+                sha256=excluded.sha256,point=excluded.point,checked_at=excluded.checked_at,
+                reason=excluded.reason""",
+                (point, issue),
+            )
+        timestamp = data["database"]["boundary"]["at"] if data and success else None
+        db.execute(
+            """UPDATE recovery_state SET database_at=coalesce(%s,database_at),
+            issue=%s,operation=CASE WHEN %s THEN NULL ELSE operation END""",
+            (timestamp, issue, success),
+        )

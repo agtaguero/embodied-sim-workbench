@@ -28,6 +28,12 @@ class Objects:
     publisher: object
     stage: str
     final: str
+    prefix: str = ""
+
+    def destination(self, key):
+        # A restored site can use a different physical prefix. Logical keys,
+        # multipart records and staging grants retain the original version IDs.
+        return Member.relative_name(self.prefix) + "/" + key if self.prefix else key
 
     def grant(self, key: str, member: Member) -> Grant:
         url = self.signer.generate_presigned_url(
@@ -39,7 +45,7 @@ class Objects:
 
     def read(self, key, member, output=None):
         try:
-            response = self.publisher.get_object(Bucket=self.final, Key=key)
+            response = self.publisher.get_object(Bucket=self.final, Key=self.destination(key))
         except ClientError as exc:
             if error_code(exc) == "NoSuchKey":
                 return False
@@ -48,8 +54,25 @@ class Objects:
             verify(stream, member, output)
         return True
 
+    def confirmed(self, db, key, member, output=None):
+        """Only settle a checkpoint after a matching read and a consumed upload ID."""
+        if not self.read(key, member, output):
+            return False
+        if member.size > PART_SIZE:
+            row = db.execute(
+                "SELECT upload_id FROM transfers WHERE object_key=%s", (key,)
+            ).fetchone()
+            if row:
+                if row["upload_id"] in self.uploads(key):
+                    raise Mismatch("unresolved multipart upload")
+                db.execute(
+                    "DELETE FROM transfers WHERE object_key=%s AND upload_id=%s",
+                    (key, row["upload_id"]),
+                )
+        return True
+
     def publish(self, db, key, member, output=None):
-        if self.read(key, member, output):
+        if self.confirmed(db, key, member, output):
             return
         response = self.publisher.get_object(Bucket=self.stage, Key=key)
         with closing(response["Body"]) as stream:
@@ -61,25 +84,29 @@ class Objects:
                     self._abort(key, row["upload_id"])
                     db.execute("DELETE FROM transfers WHERE object_key=%s", (key,))
                 raise Mismatch
-            try:
-                if member.size <= PART_SIZE:
-                    content = stream.read()
-                    if len(content) != member.size or sha256(content).hexdigest() != member.sha256:
-                        raise Mismatch
-                    self.publisher.put_object(
-                        Bucket=self.final, Key=key, Body=content, IfNoneMatch="*"
-                    )
-                else:
-                    self._multipart(db, key, member, stream)
-            except ClientError as exc:
-                if exc.response["ResponseMetadata"]["HTTPStatusCode"] not in (409, 412):
-                    raise
+            self.install(db, key, member, stream)
         # Includes the case where another writer won a conditional completion.
-        if not self.read(key, member, output):
+        if not self.confirmed(db, key, member, output):
             raise Mismatch
 
+    def install(self, db, key, member, stream):
+        """Write from a verified publishing or recovery stream. Always read back afterwards."""
+        try:
+            if member.size <= PART_SIZE:
+                content = stream.read()
+                if len(content) != member.size or sha256(content).hexdigest() != member.sha256:
+                    raise Mismatch
+                self.publisher.put_object(
+                    Bucket=self.final, Key=self.destination(key), Body=content, IfNoneMatch="*"
+                )
+            else:
+                self._multipart(db, key, member, stream)
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] not in (409, 412):
+                raise
+
     def _multipart(self, db, key, member, stream):
-        target = {"Bucket": self.final, "Key": key}
+        target = {"Bucket": self.final, "Key": self.destination(key)}
         row = db.execute("SELECT upload_id FROM transfers WHERE object_key=%s", (key,)).fetchone()
         saved = db.execute(
             "SELECT * FROM parts WHERE object_key=%s ORDER BY part_no", (key,)
@@ -141,25 +168,29 @@ class Objects:
 
     def _abort(self, key, upload_id):
         try:
-            self.publisher.abort_multipart_upload(Bucket=self.final, Key=key, UploadId=upload_id)
+            self.publisher.abort_multipart_upload(
+                Bucket=self.final, Key=self.destination(key), UploadId=upload_id
+            )
         except ClientError as exc:
             if error_code(exc) != "NoSuchUpload":
                 raise
 
-    def clear(self, db, key, *, remove_final):
-        # Include abandoned initiations where no upload ID made it into PostgreSQL.
+    def uploads(self, key):
         pages = self.publisher.get_paginator("list_multipart_uploads").paginate(
-            Bucket=self.final, Prefix=key
+            Bucket=self.final, Prefix=self.destination(key)
         )
-        ids = [
+        return [
             obj["UploadId"]
             for page in pages
             for obj in page.get("Uploads", [])
-            if obj["Key"] == key
+            if obj["Key"] == self.destination(key)
         ]
-        for upload_id in ids:
+
+    def clear(self, db, key, *, remove_final):
+        # Include abandoned initiations where no upload ID made it into PostgreSQL.
+        for upload_id in self.uploads(key):
             self._abort(key, upload_id)
         db.execute("DELETE FROM transfers WHERE object_key=%s", (key,))
         self.signer.delete_object(Bucket=self.stage, Key=key)
         if remove_final:
-            self.publisher.delete_object(Bucket=self.final, Key=key)
+            self.publisher.delete_object(Bucket=self.final, Key=self.destination(key))
