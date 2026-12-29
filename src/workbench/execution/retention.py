@@ -10,8 +10,13 @@ from workbench.storage.objects import object_key
 def collect(registry, project, actor, version_id, *, discard=False):
     """Discard is a separate operator decision after ruling out recovery and active writers."""
     with registry.database.session(project, version_id) as db:
+        # The exclusive snapshot fence waits for in-flight deletions, including
+        # S3 cleanup outside the transaction. The durable pin survives a crash.
+        db.execute("SELECT pg_advisory_lock_shared(581672)")
         with db.transaction():
             member(db, project, actor, "manage")
+            if not db.execute("SELECT 1 FROM recovery_state WHERE operation IS NULL").fetchone():
+                raise Conflict("collection suspended for recovery")
             row = lookup(db, project, version_id)
             state = row["state"]
             if state in ("released", "discarded"):
