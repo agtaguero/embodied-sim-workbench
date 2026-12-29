@@ -121,6 +121,30 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
             profiles[0].required_mib(True)
     for container in pod["containers"]:
         assert {v["name"]: v.get("value") for v in container["env"]}["MINIMUM_MIB"] == str(required)
+    license_key = "OMNI_KIT_ACCEPT_EULA"
+    for role in pod["containers"]:
+        injected = [v for v in role["env"] if v["name"] == license_key]
+        if role["name"] == "benchmark" and key == "robodojo":
+            assert injected == [
+                {
+                    "name": license_key,
+                    "valueFrom": {
+                        "configMapKeyRef": {
+                            "name": "workbench-isaac-sim-5-1",
+                            "key": license_key,
+                            "optional": False,
+                        }
+                    },
+                }
+            ]
+        else:
+            assert not injected
+    preparation = specification(candidate, "run", "attempt", True, evaluation=profiles[0])
+    assert all(
+        v["name"] != license_key
+        for c in preparation["spec"]["template"]["spec"]["containers"]
+        for v in c["env"]
+    )
     assert requested == (80 if vectorized else 64)
     assert plans[0].requirements.memory_bytes == requested * 1024**3
     with pytest.raises(ValueError):
