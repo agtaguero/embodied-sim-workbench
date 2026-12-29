@@ -113,7 +113,10 @@ export type Summary = Scores & {
 }
 export type Native = {
   weights:{seed:number;sha256:string}[]; reference:boolean; complete:boolean; filled:number; required:number
-  groups:{group:string; filled:number; required:number; success_rate:number|null; mean_score:number|null}[]
+  groups:{
+    group:string; filled:number; required:number
+    success_rate:number|null; mean_score:number|null; success_std:number|null; score_std:number|null
+  }[]
   cells:{group:string;task:string;seed:number;valid:number;required:number;success_rate:number|null;mean_score:number|null}[]
 }
 export type Report = {
