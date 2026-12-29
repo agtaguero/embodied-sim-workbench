@@ -1,14 +1,60 @@
 """Physical access to trusted, read-only directory entries and verified byte streams."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal, Self
 
+from pydantic import model_validator
+
+from contracts import Contract, Text
 from contracts.api import External, Manifest, Upload
 from contracts.artifacts import Member
 
 BLOCK = 1024 * 1024
+
+
+class ObjectLocation(Contract):
+    """Non-secret physical storage binding of the target, separate from logical keys."""
+
+    stage: Text
+    final: Text
+    prefix: str
+
+    @model_validator(mode="after")
+    def valid(self) -> Self:
+        if self.stage == self.final or any(
+            "/" in b or b.strip() != b for b in (self.stage, self.final)
+        ):
+            raise ValueError("expected separate staging and final buckets")
+        if self.prefix:
+            Member.relative_name(self.prefix)
+        return self
+
+    @classmethod
+    def from_site(cls, settings):
+        return cls(
+            stage=settings["stage"], final=settings["final"], prefix=settings.get("prefix", "")
+        )
+
+
+class BoundCatalog(Contract):
+    format: Literal["workbench-catalog/1"]
+    objects: ObjectLocation
+    entries: dict[str, dict]
+
+
+def read_catalog(path):
+    """Legacy files are bare entry maps. Never guess defaults for a versioned catalog."""
+    value = json.loads(path.read_bytes())
+    if not isinstance(value, dict):
+        raise ValueError("invalid catalog")
+    if all(isinstance(row, dict) and "asset" in row for row in value.values()):
+        return value, None
+    bound = BoundCatalog.model_validate(value)
+    return bound.entries, bound.objects
 
 
 class Mismatch(Exception):

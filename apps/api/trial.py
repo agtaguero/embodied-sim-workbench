@@ -24,7 +24,7 @@ from workbench.datasets.service import for_run
 from workbench.execution import cluster
 from workbench.execution.inspection import inspection, valid_cpu
 from workbench.resources.versions import Registry
-from workbench.storage.content import Entry
+from workbench.storage.content import Entry, ObjectLocation, read_catalog
 from workbench.storage.database import Database
 from workbench.storage.objects import Objects
 
@@ -52,14 +52,16 @@ def database():
     return Database(os.environ["PG_DSN"])
 
 
-def make_registry(db, keys):
+def make_registry(db, keys, *, directory=Path("/config")):
+    entries, location = read_catalog(directory / "catalog.json")
+    location = location or ObjectLocation(stage="stage", final="final", prefix="")
     catalog = {}
-    for name, row in json.loads(Path("/config/catalog.json").read_text()).items():
-        catalog[row["project"], "trial", name] = Entry(
+    for name, row in entries.items():
+        catalog[row["project"], row.get("library", "trial"), name] = Entry(
             Path(row["root"]), Upload.model_validate_json(json.dumps(row["asset"]))
         )
     return Registry(
-        db, catalog, Objects(s3(keys["uploader"]), s3(keys["publisher"]), "stage", "final")
+        db, catalog, Objects(s3(keys["uploader"]), s3(keys["publisher"]), **location.model_dump())
     )
 
 

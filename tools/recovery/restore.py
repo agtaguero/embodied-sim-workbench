@@ -12,6 +12,7 @@ from tools.recovery import dependencies, postgres, sources
 from tools.recovery.backup import report, reserve
 from tools.recovery.media import Vault, atomic, directory, exclusive, files, name, read
 from workbench.storage.capacity import Full, digest, encode, identity, save
+from workbench.storage.content import BoundCatalog, ObjectLocation
 
 
 def trial(config, index):
@@ -210,7 +211,13 @@ class Recovery:
                 atomic(path, lambda out, m=item, s=stream: verify(s, m, out))
             read(path, item)
         compare_buckets(self.store, expected)
-        settings = {"catalog.json": catalog}
+        settings = {
+            "catalog.json": BoundCatalog(
+                format="workbench-catalog/1",
+                objects=ObjectLocation.from_site(self.config["s3"]),
+                entries=catalog,
+            ).model_dump(mode="json")
+        }
         if self.trial:
             settings["trial.json"] = self.trial.model_dump(mode="json")
         if self.index.get("state"):
