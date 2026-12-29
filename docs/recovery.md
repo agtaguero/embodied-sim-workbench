@@ -121,7 +121,7 @@ python -m tools.recovery restore --config /site/target.json --point "$point" --s
 python -m tools.recovery exercise --config /site/target.json --point "$point" --sha256 "$digest"
 ```
 
-`restore` 在业务关闭状态恢复 PG、物化材料和 OCI layout、重新发布并读回对象，按表校对数量和内容摘要。输出含 `catalog.json`，按覆盖范围另含 `materials/`、`original/`、`trial.json`、`source.git`、`images/<摘要>/`、`files/` 和 `state.json`。发布记录按原摘要导入，源站点指针留作比对。恢复完成后记录目标库新生成的 `origin`。补登、演练开放和验收取证时均复核目标来源。旧版未完现场缺少来源时不得凭同名恢复点开放。恢复中断保持封闭并保留现场核查，复建需另用空目标。切勿先在目标运行应用迁移或复用源凭据。
+`restore` 在业务关闭状态恢复 PG、物化材料和 OCI layout、重新发布并读回对象，按表校对数量和内容摘要。目标账号需有创建临时表的权限。恢复进程用独立的会话临时表登记新桶分段，源库的上传 ID 和分段记录原样保留，只供核对。中断时保留现场和未完成分段，另选干净目标重建。输出含 `catalog.json`，按覆盖范围另含 `materials/`、`original/`、`trial.json`、`source.git`、`images/<摘要>/`、`files/` 和 `state.json`。发布记录按原摘要导入，源站点指针留作比对。恢复完成后记录目标库新生成的 `origin`。补登、演练开放和验收取证时均复核目标来源。旧版未完现场缺少来源时不得凭同名恢复点开放。恢复中断保持封闭并保留现场核查，复建需另用空目标。切勿先在目标运行应用迁移或复用源凭据。
 
 将生成的 `catalog.json` 原样只读挂到 API 和回收器的 `/config/catalog.json`。文件采用 `workbench-catalog/1`，同时记录目标暂存桶、正式桶、正式对象前缀和各库条目。应用另配指向同一目标的 `OBJECT_ENDPOINT` 和独立签发的上传、发布凭据。恢复工具凭据不进入目录。演练时核对该映射，后续备份也须与站点配置一致。旧式纯条目目录只适用于应用默认的 `stage`、`final` 桶和空前缀，使用其他映射的旧恢复现场须在新的隔离目标重新恢复并读回。使用该格式前先验证现役和回退应用均支持它。
 
