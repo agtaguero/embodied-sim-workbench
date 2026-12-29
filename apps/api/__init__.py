@@ -7,12 +7,13 @@ from typing import Annotated, BinaryIO, Literal
 
 import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BeforeValidator
 
 from apps.api import assets
+from apps.streaming import Download, MemberResponse
 from contracts import Id, Sha256, Version
 from contracts.api import CreateRun, External, Grant, Inventory, Run, Upload
 from contracts.api.datasets import Export, Inspect
@@ -111,6 +112,7 @@ def create_app(
 
     @router.get("/versions/{version_id}/members/{index}", response_class=StreamingResponse)
     def read(
+        request: Request,
         project: Id,
         version_id: Id,
         index: int,
@@ -119,8 +121,14 @@ def create_app(
         stream: Annotated[BinaryIO, Depends(buffer)],
     ):
         ref = Version(version_id=version_id, sha256=sha256)
-        registry.read(project, auth, ref, index, stream)
-        return StreamingResponse(chunks(stream), media_type="application/octet-stream")
+        transfer = Download(request)
+        registry.read(project, auth, ref, index, stream, select=transfer.select)
+        return MemberResponse(
+            chunks(stream),
+            status_code=transfer.status,
+            headers=transfer.headers,
+            media_type="application/octet-stream",
+        )
 
     @router.delete("/versions/{version_id}")
     def hide(project: Id, version_id: Id, auth: Auth) -> Inventory:

@@ -1,6 +1,6 @@
 {
-  "web": ["apps/web/gateway.py", "contracts/__init__.py", "apps/web/assets_gateway.py"],
-  "control": ["apps/api", "apps/orchestrator", "contracts", "src/workbench"],
+  "web": ["apps/web/gateway.py", "contracts/__init__.py", "apps/web/assets_gateway.py", "apps/streaming.py"],
+  "control": ["apps/api", "apps/orchestrator", "apps/streaming.py", "contracts", "src/workbench"],
   "worker-data": ["contracts", "workers/common", "workers/data"],
   "worker-sim-libero": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/libero.py", "workers/benchmarks/capture.py", "workers/benchmarks/produce.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/libero_eval.py"],
   "worker-sim-robotwin": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robotwin.py", "workers/benchmarks/joint_episode.py", "workers/benchmarks/nvidia_icd.json", "workers/benchmarks/10_nvidia.json"],
