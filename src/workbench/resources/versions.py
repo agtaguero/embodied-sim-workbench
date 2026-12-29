@@ -33,6 +33,16 @@ def references(db, project, version_id):
     )
 
 
+def dependents(db, project, version_id):
+    """Business dependencies survive logical hiding, independently of run history."""
+    return db.execute(
+        """SELECT v.id AS version_id,v.sha256,v.kind,v.state FROM asset_dependencies d
+        JOIN versions v ON (v.project,v.id)=(d.project,d.version_id)
+        WHERE d.project=%s AND d.dependency=%s AND v.state<>'released' ORDER BY v.id""",
+        (project, version_id),
+    ).fetchall()
+
+
 def inventory(db, row):
     if not row["registered_at"]:
         raise Missing
@@ -97,7 +107,9 @@ class Registry:
     catalog: Catalog
     objects: Objects
 
-    def register(self, project, identify, version_id, external: External):
+    def register(
+        self, project, identify, version_id, external: External, *, protect=False, kind=None
+    ):
         with self.database.session(project, version_id) as db:
             actor = identify()
             with db.transaction():
@@ -112,6 +124,8 @@ class Registry:
                 raise Conflict("version already bound")
             try:
                 entry = locate(self.catalog, project, external)
+                if kind and entry.asset.kind != kind:
+                    raise Conflict("wrong catalog kind")
                 manifest = entry.asset.manifest
                 if manifest.version(version_id).sha256 != external.sha256 or (
                     existing
@@ -134,8 +148,8 @@ class Registry:
                 owner = member(db, project, actor, "write")
                 db.execute(
                     """INSERT INTO versions
-                    (project,id,owner_id,kind,sha256,manifest,external_entry,state,registered_at)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,'ready',now())
+                    (project,id,owner_id,kind,sha256,manifest,external_entry,state,registered_at,protected)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,'ready',now(),%s)
                     ON CONFLICT (project,id) DO UPDATE SET available=true""",
                     (
                         project,
@@ -145,6 +159,7 @@ class Registry:
                         external.sha256,
                         manifest.model_dump_json(),
                         location,
+                        protect,
                     ),
                 )
                 return inventory(db, lookup(db, project, version_id))
@@ -305,7 +320,7 @@ class Registry:
                 )
                 raise
 
-    def change(self, project, actor, version_id, *, protect=None, expected=None):
+    def change(self, project, actor, version_id, *, protect=None, expected=None, guard=None):
         with self.database.session(project, version_id) as db, db.transaction():
             member(db, project, actor, "manage")
             row = lookup(db, project, version_id)
@@ -313,6 +328,8 @@ class Registry:
                 raise Conflict("version digest mismatch")
             if row["state"] not in ("ready", "hidden"):
                 raise Conflict("version not retained")
+            if guard:
+                guard(db, row)
             if protect is None:
                 db.execute(
                     "UPDATE versions SET state='hidden' WHERE project=%s AND id=%s",
