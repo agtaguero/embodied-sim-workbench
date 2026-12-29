@@ -1,27 +1,12 @@
 """XPolicyLab Pi_05 inference for the two 6+1 dual-arm joint profiles."""
 
 import os
-import shutil
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 
 from workers.common.session import event
-
-
-def checkpoint(root, relative, weights):
-    from contracts.api import Manifest
-    from contracts.artifacts import Member
-
-    path = root / relative
-    names = sorted(str(p.relative_to(root)) for p in path.rglob("*") if p.is_file())
-    if not names:
-        raise ValueError("missing XPolicyLab checkpoint")
-    manifest = Manifest(members=tuple(Member.measure(root, name) for name in names))
-    if manifest.digest() != weights:
-        raise ValueError("checkpoint differs from the selected XPolicyLab weights")
-    return path
+from workers.policies.inputs import checkpoint, tokenizer
 
 
 def policy_input(obs, image_shape):
@@ -86,12 +71,7 @@ def checked_output(transform, stats):
 
 def load_joint(case, root, relative, dataset, asset, image_shape):
     model_root = checkpoint(root, relative, case["weights"])
-    cache = Path(os.environ["OPENPI_DATA_HOME"]) / "big_vision"
-    cache.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(
-        root.parent / "tokenizer/paligemma_tokenizer.model",
-        cache / "paligemma_tokenizer.model",
-    )
+    tokenizer(root.parent)
 
     import jax
     from openpi.policies import policy_config
