@@ -29,7 +29,7 @@ from workbench.execution import queue
 from workbench.execution.retention import collect
 from workbench.resources.protection import summary
 from workbench.resources.versions import Registry
-from workbench.storage.capacity import Capacity, Full, identity, save
+from workbench.storage.capacity import Capacity, Full, identity, load, save
 from workbench.storage.content import Entry, Mismatch
 from workbench.storage.database import Database
 from workbench.storage.objects import Objects, object_key
@@ -281,6 +281,13 @@ def test_two_disk_daily_supplement(site, pair, monkeypatch):
         supplement()
     with pair.other.session() as db:
         db.execute("UPDATE project_members SET access='owner' WHERE subject='alice'")
+    with pair.other.session() as db:
+        origin = db.execute("SELECT origin FROM recovery_state").fetchone()["origin"]
+        db.execute("UPDATE recovery_state SET origin=gen_random_uuid()")
+    with pytest.raises(ValueError, match="prior, isolated"):
+        supplement()
+    with pair.other.session() as db:
+        db.execute("UPDATE recovery_state SET origin=%s", (origin,))
     assert not supplement()["existing"]
     assert supplement()["existing"]
     registry = pair.registry()
@@ -345,7 +352,13 @@ def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
     with pytest.raises(ValueError, match="retired"):
         backup.verify(pair.source, "first", first)
     backup.verify(pair.target, "second", second)
-    recovery = pair.recover("second", second, monkeypatch)
+    # psycopg and pg_restore must resolve to the same target even when PGHOSTADDR
+    # overrides the host name and the child starts with a clean environment.
+    with pair.other.session() as db, monkeypatch.context() as patch:
+        patch.setenv("PGHOSTADDR", db.info.hostaddr)
+        patch.setattr(pair, "other", Database(pair.other.dsn.replace("host=db2", "host=127.0.0.1")))
+        recovery = pair.recover("second", second, patch)
+    monkeypatch.setenv("PG_DSN", pair.other.dsn)
     with pair.other.session() as db:
         versions = db.execute("SELECT id,state FROM versions ORDER BY id").fetchall()
         assert {v["id"]: v["state"] for v in versions} == dict(
@@ -353,6 +366,31 @@ def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
         )
         db.execute("SET ROLE recovery_user")
         assert db.execute("SELECT count(*) AS n FROM versions").fetchone()["n"] == 4
+    with pair.other.session() as db:
+        origin = db.execute("SELECT origin FROM recovery_state").fetchone()["origin"]
+        db.execute("UPDATE recovery_state SET origin=gen_random_uuid()")
+    with pytest.raises(ValueError, match="target restoration"):
+        recovery.exercise()
+    with pair.other.session() as db:
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+        db.execute("UPDATE recovery_state SET origin=%s", (origin,))
+    alternate = dict(
+        pair.target,
+        capacity=dict(pair.target["capacity"], volumes=pair.source["capacity"]["volumes"]),
+    )
+    with pytest.raises(ValueError, match="target restoration"):
+        Recovery(alternate, "second", second).exercise()
+
+    def no_space(*args):
+        raise OSError("exercise record unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tools.recovery.restore.save", no_space)
+        with pytest.raises(OSError):
+            recovery.exercise()
+    with pair.other.session() as db:
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+        assert db.execute("SELECT hold FROM recovery_state").fetchone()["hold"] == "second"
     assert recovery.exercise()["target"] == "isolated"
     with TestClient(create_app(pair.registry(), site.tokens.get)) as api:
         restored = Site(api, pair.registry(), "lab", site.tokens)
@@ -362,6 +400,216 @@ def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
                 "GET", "versions/material/members/0?sha256=" + asset.manifest.members[0].sha256
             )
             == b"source"
+        )
+
+
+def test_target_interrupted_reservation_release(site, pair, monkeypatch):
+    send(site, "key", b"restored")
+    point = pair.capture("target")
+    monkeypatch.setenv("PG_DSN", pair.other.dsn)
+    recovery = Recovery(pair.target, "target", point)
+
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted reservation release")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Capacity, "release", interrupted)
+        with pytest.raises(OSError):
+            recovery.restore()
+    assert load(recovery.records.pointer)["pending"]["phase"] == "restore"
+    assert (
+        "restore-" + point
+        in load(Path(pair.target["capacity"]["root"]) / "reservations.json")["operations"]
+    )
+    with pytest.raises(ValueError, match="target restoration"):
+        recovery.exercise()
+    with pair.other.session() as db:
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+
+
+def test_recovery_authority_and_interrupted_release(site, pair, monkeypatch):
+    source = pair.source
+    marker = Path(source["records"]) / "recovery.json"
+    ledger = Path(source["capacity"]["root"]) / "reservations.json"
+    vault = Vault(source)
+    send(site, "key", b"protected")
+    backup.snapshot(source, "pinned", "data")
+    pair.other.initialize()
+    original = load(marker)
+    operation = original["operation"]
+
+    def reject(config):
+        for command in (backup.copy, backup.abandon):
+            with pytest.raises(ValueError, match="source"):
+                command(config, "pinned")
+        assert load(marker) == original
+        assert operation in load(ledger)["operations"]
+        assert not any((vault.folder(s, "pinned") / "abandoned.json").exists() for s in vault.sides)
+
+    with monkeypatch.context() as patch:
+        patch.setenv("PG_DSN", pair.other.dsn)
+        reject(source)
+    reject(dict(source, archive=pair.target["archive"]))
+    reject(dict(source, capacity=pair.target["capacity"]))
+    # Even the correct archive volumes do not authorize a different reservation ledger.
+    root = folder(pair.nvme / "other-ledger")
+    Capacity(root, source["capacity"]["volumes"]).initialize()
+    reject(dict(source, capacity=dict(source["capacity"], root=str(root))))
+    save(marker, {k: v for k, v in dict(original, schema=1).items() if k != "source"})
+    with pytest.raises(ValueError, match="source"):
+        backup.abandon(source, "pinned")
+    save(marker, original)
+    with pair.db.session() as db:
+        assert (
+            db.execute("SELECT operation FROM recovery_state").fetchone()["operation"] == operation
+        )
+        db.execute("UPDATE recovery_state SET operation=NULL")
+    with pytest.raises(RuntimeError, match="changed backup"):
+        backup.abandon(source, "pinned")
+    with pair.db.session() as db:
+        db.execute("UPDATE recovery_state SET operation=%s", (operation,))
+
+    def failed(*args, **kwargs):
+        raise OSError("interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Capacity, "release", failed)
+        with pytest.raises(OSError):
+            backup.abandon(source, "pinned")
+    assert load(marker)["phase"] == "abandoning" and operation in load(ledger)["operations"]
+    assert backup.abandon(source, "pinned")["abandoned"]
+    assert not marker.exists() and not load(ledger)["operations"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup.postgres, "pin", failed)
+        with pytest.raises(OSError):
+            backup.snapshot(source, "early", "daily")
+    assert load(marker)["phase"] == "pinning"
+    assert backup.abandon(source, "early")["abandoned"]
+
+    original_folder = Vault.folder
+
+    def half(self, side, point, *, create=False):
+        if side == "hdd" and create:
+            raise OSError("interruption")
+        return original_folder(self, side, point, create=create)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Vault, "folder", half)
+        with pytest.raises(OSError):
+            backup.snapshot(source, "half", "daily")
+    backup.abandon(source, "half")
+    assert all(
+        load(vault.folder(side, "half") / "abandoned.json")["point"] == "half"
+        for side in vault.sides
+    )
+    backup.snapshot(source, "full", "daily")
+    with monkeypatch.context() as patch:
+        patch.setattr(Capacity, "release", failed)
+        with pytest.raises(OSError):
+            backup.copy(source, "full")
+    archived = load(marker)
+    assert archived["phase"] == "archived"
+    with pair.db.session() as db:
+        db.execute("UPDATE recovery_state SET operation='unrelated'")
+    with pytest.raises(RuntimeError, match="changed backup"):
+        backup.copy(source, "full")
+    assert load(marker) == archived and archived["operation"] in load(ledger)["operations"]
+    with pair.db.session() as db:
+        db.execute("UPDATE recovery_state SET operation=NULL")
+    first = backup.copy(source, "full")["sha256"]
+    assert first == archived["sha256"] and not load(ledger)["operations"]
+    pair.capture("next")
+    with Vault(pair.target).lease(), pytest.raises(BlockingIOError):
+        backup.retire(source, "full", first)
+    assert not marker.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "cleanup", failed)
+        with pytest.raises(OSError):
+            backup.retire(source, "full", first)
+    assert load(marker)["phase"] == "retire"
+    with monkeypatch.context() as patch:
+        patch.setenv("PG_DSN", pair.other.dsn)
+        with pytest.raises(ValueError, match="source"):
+            backup.retire(source, "full", first)
+    assert backup.retire(source, "full", first)["retired"]
+
+
+def test_recovery_origin_and_media_isolation(site, pair, monkeypatch):
+    source = pair.source
+    send(site, "key", b"original")
+    expected = pair.capture("current")
+    pair.other.initialize()
+    for database in (pair.db, pair.other):
+        with database.session() as db:
+            db.execute("UPDATE recovery_state SET verified_point='current'")
+    vault = Vault(source)
+    alternate = dict(source, capacity=pair.target["capacity"])
+    for side in vault.sides:
+        shutil.copytree(vault.root(side), Vault(alternate).root(side), dirs_exist_ok=True)
+    # Visibility of identical bytes does not convey authority to mutate either site.
+    assert backup.verify(alternate, "current", expected)["covered"] == 1
+    evidence = folder(pair.nvme / "evidence")
+    receipt = acceptance.record(evidence / "witness.json", {"schema": "unverified"})
+
+    def reject(config):
+        with pytest.raises(ValueError, match="source"):
+            backup.retire(config, "current", expected)
+        with pytest.raises(ValueError, match="source"):
+            backup.audit(config, "current", expected)
+        with pytest.raises(ValueError, match="source"):
+            acceptance.accept(config, "current", expected, evidence, receipt, "alice")
+
+    reject(alternate)
+    reject(dict(source, archive=pair.target["archive"]))
+    reject(dict(source, records=pair.target["records"]))
+    reject(dict(source, site=pair.target["site"]))
+    with pytest.raises(ValueError, match="approved digest"):
+        backup.audit(source, "current", "f" * 64)
+    with pytest.raises(ValueError, match="referenced"):
+        backup.retire(source, "current", expected)
+    with pytest.raises(ValueError, match="witness"):
+        acceptance.accept(source, "current", expected, evidence, receipt, "alice")
+    with monkeypatch.context() as patch:
+        patch.setenv("PG_DSN", pair.other.dsn)
+        reject(source)
+        with pytest.raises(ValueError, match="source"):
+            backup.snapshot(source, "another", "daily")
+    assert not (Path(source["records"]) / "recovery.json").exists()
+    legacy = vault.index("current", expected)
+    legacy.pop("authority")
+    legacy["point"] = "legacy"
+    legacy["database"]["boundary"].pop("origin")
+    for side in vault.sides:
+        vault.folder(side, "legacy", create=True)
+    shutil.copyfile(
+        vault.folder("hdd", "current") / "database.dump",
+        vault.folder("hdd", "legacy") / "database.dump",
+    )
+    older = vault.persist(legacy, "manifest.json")
+    assert not backup.verify(pair.target, "legacy", older)["write_authority"]
+    with pytest.raises(ValueError, match="source"):
+        backup.audit(source, "legacy", older)
+    manifest = vault.folder("hdd", "current") / "manifest.json"
+    manifest.write_bytes(b"damaged")
+    with monkeypatch.context() as patch:
+        patch.setenv("PG_DSN", pair.other.dsn)
+        with pytest.raises(ValueError, match="source"):
+            backup.audit(source, "current", expected)
+    assert states(site)["key"] == "protected"
+    for database in (pair.db, pair.other):
+        with database.session() as db:
+            assert db.execute("SELECT issue,verified_point FROM recovery_state").fetchone() == {
+                "issue": None,
+                "verified_point": "current",
+            }
+    with pytest.raises(ValueError):
+        backup.audit(source, "current", expected)
+    assert states(site)["key"] == "incomplete"
+    with pair.db.session() as db:
+        assert (
+            db.execute("SELECT verified_point FROM recovery_state").fetchone()["verified_point"]
+            is None
         )
 
 
@@ -619,6 +867,9 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
     pair.source["images"][node] = "/oci/node"
     release(node)
     expected = pair.capture("new", "site")
+    guarded = dict(pair.source, infrastructure_images={"db": uv.replace("offline/", "local/")})
+    with pytest.raises(ValueError, match="referenced image"):
+        backup.retire(guarded, "old", old)
     for key, anchor, role in (("old", old, uv), ("new", expected, node)):
         snapshot = Vault(pair.source).index(key, anchor)
         assert [g["image"] for g in snapshot["groups"] if g["type"] == "image"] == [role]

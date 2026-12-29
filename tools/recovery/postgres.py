@@ -5,7 +5,7 @@ import subprocess
 from hashlib import sha256
 
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from contracts.api import CreateRun, Manifest
 from contracts.artifacts import Batch, Member
@@ -19,8 +19,8 @@ def connect():
     return Database(os.environ["PG_DSN"]).session()
 
 
-def client(command, *args):
-    """Use the same database as psycopg, without putting a DSN in argv or logs."""
+def client(db, command, *args):
+    """Use psycopg's peer without putting credentials in argv or logs."""
     params = conninfo_to_dict(os.environ["PG_DSN"])
     names = {"dbname": "database", "connect_timeout": "connect_timeout"}
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
@@ -42,6 +42,14 @@ def client(command, *args):
         env["PG" + names.get(key, key).upper()] = value
     if not {"dbname", "user", "host"}.issubset(params):
         raise ValueError("explicit database, user and host required")
+    # libpq can select an address or port via the environment, DNS or a host list.
+    # Pin the child to the peer whose snapshot or empty target we just checked.
+    info = db.info
+    env.update(PGHOST=info.host, PGPORT=str(info.port), PGUSER=info.user, PGDATABASE=info.dbname)
+    if info.hostaddr:
+        env["PGHOSTADDR"] = info.hostaddr
+    if "--list" not in args:
+        args = ("--dbname", make_conninfo(dbname=info.dbname), *args)
     subprocess.run(
         [command, "--no-password", *args], check=True, env=env, stdout=subprocess.DEVNULL
     )
@@ -257,6 +265,7 @@ def capture(db, folder, scope, operation):
             active=active,
         )
         client(
+            db,
             "pg_dump",
             "--format=custom",
             "--snapshot=" + boundary["snapshot"],
@@ -267,7 +276,7 @@ def capture(db, folder, scope, operation):
     path = folder / "database.dump"
     with path.open("rb") as stream:
         os.fsync(stream.fileno())
-    client("pg_restore", "--list", path)
+    client(db, "pg_restore", "--list", path)
     meta["dump"] = Member.measure(folder, path.name).model_dump()
     return meta, payload, snapshots
 
@@ -287,9 +296,7 @@ def empty(db, meta):
 def rebuild(db, folder, meta, point):
     empty(db, meta)
     path = Member.model_validate(meta["dump"]).verify(folder)
-    client(
-        "pg_restore", "--exit-on-error", "--single-transaction", "--dbname", db.info.dbname, path
-    )
+    client(db, "pg_restore", "--exit-on-error", "--single-transaction", path)
     with db.transaction():
         # No admission row exists until this transaction has checked both directions.
         db.execute("INSERT INTO recovery_state(hold,issue) VALUES (%s,'isolated')", (point,))

@@ -60,17 +60,22 @@ def reconcile(config, point, expected, project, key, *, survivor=None):
     recovery = Recovery(config, point, expected, survivor=survivor)
     index = recovery.index
     records = recovery.records
-    with exclusive(records), records.exclusive(reconcile=True) as state, connect() as db:
+    with (
+        recovery.lease(),
+        exclusive(records),
+        records.exclusive(reconcile=True, reclaim=True) as state,
+        connect() as db,
+    ):
         prior = state["pending"]
-        if (
-            not prior
-            or prior["phase"] != "restored"
-            or prior["binding"] != recovery.pending["binding"]
-            or prior["output"] != recovery.pending["output"]
-            or prior.get("survivor") != survivor
+        if not prior or prior != dict(
+            recovery.pending,
+            point=prior["point"],
+            sha256=prior["sha256"],
+            phase="restored",
+            origin=recovery.target_origin(db, prior["point"]),
         ):
             raise ValueError("expected the prior, isolated recovery target")
-        base = recovery.vault.index(prior["point"], prior["sha256"])
+        base = recovery.vault.active(prior["point"], prior["sha256"])
         older = base["database"]["boundary"]
         newer = index["database"]["boundary"]
         if (

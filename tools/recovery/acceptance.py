@@ -12,7 +12,8 @@ from contracts.api.trial import Trial
 from contracts.artifacts import Member
 from tools.delivery.records import Records
 from tools.recovery import postgres, rehearsal, sources
-from tools.recovery.backup import now, verify
+from tools.recovery.authority import Source
+from tools.recovery.backup import now
 from tools.recovery.media import Vault, checksum, directory, exclusive, name, sync
 from workbench.execution.runs import snapshot
 from workbench.storage.capacity import encode, save
@@ -334,23 +335,30 @@ def evaluate(index, root, project, template, *, db=None, store=None, prior=None)
 def witness(config, point, expected, root, project):
     records = Records(config["records"])
     root = directory(root, private=True)
-    with exclusive(records), records.exclusive() as state, postgres.connect() as db:
+    with (
+        exclusive(records),
+        records.exclusive(reclaim=True) as state,
+        postgres.connect() as db,
+        Vault(config).lease() as vault,
+    ):
+        fence = db.execute(
+            "SELECT origin::text FROM recovery_state WHERE hold IS NULL AND operation IS NULL"
+        ).fetchone()
         if (
-            state.get("exercise") != {"point": point, "sha256": expected}
+            not fence
+            or state.get("exercise")
+            != {"point": point, "sha256": expected, "origin": fence["origin"]}
             or config.get("isolated") is not True
         ):
             raise ValueError("exercise the independent target first")
-        vault = Vault(config)
-        index = vault.index(point, expected)
+        index = vault.active(point, expected)
         vault.check(index)
         template = (
             Trial.model_validate_json((Path(config["output"]) / "trial.json").read_bytes())
             if index["trial"]
             else None
         )
-        origin = db.execute(
-            "SELECT origin::text FROM recovery_state WHERE hold IS NULL"
-        ).fetchone()["origin"]
+        origin = fence["origin"]
         if origin == index["database"]["boundary"]["origin"]:
             raise ValueError("source database is not an exercise target")
         if (
@@ -385,10 +393,17 @@ def accept(config, point, expected, root, receipt, approver):
         raise ValueError("unapproved witness")
     proof = json.loads(raw.verify(root).read_bytes())
     records = Records(config["records"])
-    with exclusive(records), records.exclusive(), postgres.connect() as db:
-        verify(config, point, expected)
-        vault = Vault(config)
-        index = vault.index(point, expected)
+    with (
+        exclusive(records),
+        records.exclusive(reclaim=True) as state,
+        postgres.connect() as db,
+        (source := Source(config, records, db)).vault.lease() as vault,
+    ):
+        source.idle(state)
+        source.receipt(point, expected)
+        index = vault.active(point, expected)
+        source.check(index)
+        vault.check(index)
         if (
             proof["schema"] != "recovery-witness/1"
             or proof["point"] != point
