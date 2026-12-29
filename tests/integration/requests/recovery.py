@@ -1215,6 +1215,16 @@ def test_maintenance_reads_restored_prefix(pair, site, monkeypatch):
     with pair.other.session() as db:
         assert storage.sample(db, sample, reader)["sha256"] == sha256(data).hexdigest()
         assert storage.review(db, reader)["consistent"]
+        # A staging multipart upload is invisible to list_objects_v2. Its key
+        # can even match a committed final object without being safe to ignore.
+        client = reader.publisher
+        key = object_key("lab", "protected", manifest.digest(), 0)
+        upload_id = client.create_multipart_upload(Bucket=reader.stage, Key=key)["UploadId"]
+        incident = storage.review(db, reader)
+        assert incident["staging_multipart"] == [key] and not incident["consistent"]
+        client.abort_multipart_upload(Bucket=reader.stage, Key=key, UploadId=upload_id)
+        assert storage.review(db, reader)["consistent"]
+
         with pytest.raises(Conflict, match="sample missing"):
             storage.sample(db, sample, unprefixed)
         assert not storage.review(db, unprefixed)["consistent"]
