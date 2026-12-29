@@ -1620,3 +1620,138 @@ def check_production(site, db, trial, paused, demonstrations, manifests, prior_r
         assert run["config_sha256"] == demo.request.config.digest()
         dispatch(run["run_id"], production[key])
     return catalog, resumed.digest()
+
+
+def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, monkeypatch):
+    """An expired transfer must not strand drain after the original instance is lost."""
+    from botocore.exceptions import EndpointConnectionError
+
+    from tools.delivery.storage import Maintenance, Resolution
+    from tools.recovery.inspection import inspect
+    from workbench.access import Denied
+
+    settings = pair.source
+    payload = b"copy independently checked"
+    send(site, "sample", payload)
+    owner = "alice"
+    content = b"expired pending material"
+    ref = site.call("PUT", "uploads/blocked", upload(content))
+    site.stage("blocked", content)
+    send(site, "retiring", b"retiring data", protect=False)
+    site.call("DELETE", "versions/retiring")
+    with pair.db.session() as db:
+        db.execute("UPDATE versions SET grant_until=now()-interval '6 minutes'")
+    client = site.objects.publisher
+
+    def lose(**kwargs):
+        raise EndpointConnectionError(endpoint_url="lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(site.objects.signer, "delete_object", lose)
+        with pytest.raises(EndpointConnectionError):
+            collect(site.registry, "lab", User(owner), "retiring")
+    policy = dict(
+        settings,
+        storage=dict(
+            instance="lost",
+            service="c" * 64,
+            observe=["fixture"],
+            volume=dict(path=str(pair.nvme), identity=identity(pair.nvme)),
+            sample=dict(
+                project="lab", version="sample", manifest=upload(payload).manifest.digest(), index=0
+            ),
+        ),
+    )
+    approval = None
+
+    def observer(argv, inputs, target, *, context):
+        return dict(
+            passed=True,
+            target=target,
+            context=context,
+            evidence="isolated sample",
+            single_instance=True,
+            instance="fresh",
+            ready=True,
+            writable_volume=True,
+            requests_idle=True,
+            old_stopped=True,
+            bindings_valid=True,
+            denial=True,
+            logs_reconciled=True,
+            authority_reconciled=True,
+            references_reconciled=True,
+            approval=approval,
+        )
+
+    command = Maintenance(policy, pair.db, site.objects, observer)
+    assert command.execute("drain", "lost-1") == "draining"
+    with pytest.raises(Conflict, match="waiting"):
+        command.execute("close", "lost-1")
+    path = tmp_path / "review"
+    action = tmp_path / "decision"
+
+    def decide(state="pending", user=owner):
+        nonlocal approval
+        path.write_text(json.dumps(inspect(settings)))
+        deleting = state == "deleting"
+        version = site.call("GET", "versions/retiring")["version"] if deleting else ref
+        request = Resolution.model_validate_json(
+            json.dumps(
+                dict(
+                    site=settings["site"],
+                    operation="lost-1",
+                    instance="fresh",
+                    owner=user,
+                    project="lab",
+                    version=version,
+                    manifest=upload(b"retiring data" if deleting else content).manifest.digest(),
+                    state=state,
+                    review=sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+        )
+        action.write_bytes(request.canonical_bytes())
+        approval = request.digest()
+
+    def resolve():
+        return command.execute("resolve", "lost-1", attended=True, audit=path, decision=action)
+
+    decide()
+    with pytest.raises(ValueError, match="attended"):
+        command.execute("resolve", "lost-1", audit=path, decision=action)
+    approval = "0" * 64
+    with pytest.raises(Conflict, match="independent decision"):
+        resolve()
+    decide(user="bob")
+    with pytest.raises(Denied):
+        resolve()
+    decide()
+    with pytest.raises(Conflict, match="pending submission retained"):
+        resolve()
+    with pair.db.session() as db:
+        db.execute("UPDATE versions SET expires_at=now()-interval '6 minutes' WHERE id='blocked'")
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    decide()
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "delete_object", lose)
+        with pytest.raises(EndpointConnectionError):
+            resolve()
+    with pytest.raises(Conflict, match="changed storage review"):
+        resolve()
+    decide("discarding")
+    assert resolve() == "discarded"
+    decide("deleting")
+    assert resolve() == "released"
+    with pair.db.session() as db:
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "draining"
+        rows = db.execute("SELECT id,state FROM versions ORDER BY id").fetchall()
+        assert [(r["id"], r["state"]) for r in rows] == [
+            ("blocked", "discarded"),
+            ("retiring", "released"),
+            ("sample", "ready"),
+        ]
+    assert command.execute("close", "lost-1") == "closed"
+    result = inspect(settings)
+    assert result["committed"] == 1 and result["consistent"]

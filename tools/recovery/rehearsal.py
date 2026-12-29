@@ -17,6 +17,7 @@ CASES = {
     "test_trajectory_delivery_scope",
     "test_git_and_oci_closure",
     "test_storage_incident_pending_and_committed",
+    "test_reviewed_abandonment_never_reopens_or_publishes",
     "test_default_scope_for_native_batches",
     "test_multipart_readback_and_elapsed",
     "test_daily_restore_preserves_consumed_source_checkpoint",
@@ -66,6 +67,7 @@ def software():
             "src/workbench/benchmarks/evaluation.py",
             "src/workbench/benchmarks/production.py",
             "src/workbench/execution/runs.py",
+            "src/workbench/execution/retention.py",
         )
     )
     return {path: sha256((root / path).read_bytes()).hexdigest() for path in paths}
