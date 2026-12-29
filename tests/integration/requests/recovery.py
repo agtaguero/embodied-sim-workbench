@@ -1832,6 +1832,7 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
 
 def test_parallel_scene_copy_retries_only_checked_content(pair):
     from threading import Barrier, Lock, get_ident
+    from types import SimpleNamespace
 
     source = folder(pair.nvme / "scene")
     rows = []
@@ -1858,9 +1859,11 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
             raise OSError("injected local read failure")
 
     total = 45 * 4096
+    block = os.statvfs(vault.root("hdd")).f_frsize
+    budget = 45 * (4096 + (-4096 % block))
     with vault.lease():
         with pytest.raises(OSError, match="injected local"):
-            vault.copy(index, interrupted, {"hdd": total})
+            vault.copy(index, interrupted, {"hdd": budget})
         assert 2 <= len(seen) < 45
         path = vault.blob("hdd", Member.model_validate(rows[5]))
         assert not path.exists()
@@ -1870,7 +1873,7 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
         first.write_bytes(b"damaged")
         with pytest.raises(Full):
             vault.copy(index, reader, {"hdd": 4095})
-        result = vault.copy(index, reader, {"hdd": total})
+        result = vault.copy(index, reader, {"hdd": budget})
         assert result["hdd"] >= 8192 and result["reused"] and sum(result.values()) == total
         assert vault.copy(index, reader, {"hdd": 0}) == {"reused": total}
         caller = get_ident()
@@ -1882,5 +1885,27 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
         (source / "object").write_bytes(b"other")
         key = Member.measure(source, "object")
         objects = dict(groups=[dict(type="object", backup="hdd", members=[key.model_dump()])])
-        assert vault.copy(objects, object_reader, {"hdd": 5}) == {"hdd": 5}
+        with pytest.raises(Full, match="approved backup peak"):
+            vault.copy(objects, object_reader, {"hdd": block - 1})
+        assert vault.copy(objects, object_reader, {"hdd": block}) == {"hdd": 5}
         assert vault.blob("hdd", key).read_bytes() == b"other"
+
+        tiny = []
+        for i in range(12):
+            name = f"tiny-{i}"
+            (source / name).write_bytes(i.to_bytes(4, "big"))
+            tiny.append(Member.measure(source, name).model_dump())
+        scenes = dict(groups=[dict(type="inputs", backup="hdd", members=tiny)])
+        with pytest.raises(Full, match="approved backup peak"):
+            vault.copy(scenes, reader, {"hdd": 11 * block + 4})
+        assert not vault.blob("hdd", Member.model_validate(tiny[-1])).exists()
+        with (
+            patch(
+                "tools.recovery.media.os.statvfs",
+                return_value=SimpleNamespace(f_files=1, f_favail=0, f_frsize=block),
+            ),
+            pytest.raises(Full, match="inodes"),
+        ):
+            vault.copy(scenes, reader, {"hdd": block})
+        assert vault.copy(scenes, reader, {"hdd": block}) == {"reused": 44, "hdd": 4}
+        assert vault.copy(scenes, reader, {"hdd": 0}) == {"reused": 48}
