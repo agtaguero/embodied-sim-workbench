@@ -1,7 +1,7 @@
 import {useEffect, useRef, useState} from 'react'
 import {read, status} from './run.ts'
 import {
-  comparisonRows, conditions, coverage, groupTitle, initial, names, plan, prepare, scenarioKey,
+  comparisonRows, conditions, coverage, elapsed, groupTitle, initial, names, plan, prepare, scenarioKey,
   type Benchmark, type Catalogue, type Draft, type Listing, type Provider, type Report,
   type Scope, type Selection, type Summary,
 } from './evaluation.ts'
@@ -45,6 +45,11 @@ const descriptions:Record<Provider,string> = {
   robotwin:'从 100000 开始筛选原生种子。常规和随机场景分别统计。',
   robocasa:'按预训练场景与任务步数上限评测，分别统计已见和未见任务。',
   robodojo:'每个种子使用匹配权重。泛化任务区分基础与随机布局，分别统计成功率和完成得分。',
+}
+
+const candidate:Partial<Record<Provider,string>> = {
+  robotwin:'ALOHA AgileX 第 29,999 步为候选参考权重，配套训练配置仍待核实。',
+  robocasa:'多任务评测采用 pretrain 划分，候选参考权重为 pi05_pretrain_human300 第 75,000 步。',
 }
 
 function Materials({bench}:{bench:Benchmark}) {
@@ -207,7 +212,7 @@ function Settings({bench,draft,change,result,open}:Configure & {open:OpenReport}
       {title(selected[0].task)}
       <small>{groupTitle(selected[0].group)} · 种子 {selected[0].seed}</small>
     </p>}
-    <h3>已核验权重 <small>已选 {profiles.length} 套</small></h3>
+    <h3>已绑定权重 <small>已选 {profiles.length} 套</small></h3>
     {programs.map(p=><div key={p.digest}>
       {bench.programs.length>1 && <small>种子 {p.program.scenarios[0].seed}</small>}
       {!p.profiles.length && <p className="warning">尚未绑定匹配权重</p>}
@@ -258,7 +263,7 @@ function Planner({bench,binding,open}:{bench:Benchmark;binding:string|null;open:
   const [draft,set]=useState(()=>initial(bench))
   const settings={bench,draft,change:(patch:Partial<Draft>)=>set(prev=>({...prev,...patch})),result:plan(bench,binding,draft)}
   return <>
-    <p className="description">{descriptions[bench.id]}</p>
+    <p className="description">{descriptions[bench.id]}{candidate[bench.id]}</p>
     {bench.reason && <p className="warning">{bench.reason}</p>}
     <div className="planner">
       <Scenarios {...settings}/>
@@ -354,11 +359,12 @@ function RunRow({row,open,origin}:{row:Summary;open:(id:string)=>void;origin?:st
         <summary>{row.weights.version_id} · <code>{row.weights.sha256.slice(0,10)}</code></summary>
         <p>权重 <code>{row.weights.sha256}</code></p>
         <p>协议 <code>{row.protocol}</code></p>
-        <p>对照条件 <code>{row.comparison}</code></p>
-        <p>有效回合用时 {row.seconds.toFixed(2)} 秒{row.vectorized && ' · 向量环境'}</p>
+        {row.comparison ? <p>对照条件 <code>{row.comparison}</code></p> :
+          row.valid>0 && <p className="warning">记录缺少可核对的场景信息，无法跨权重对照。</p>}
         <p>成功 {row.successes} 回合 · 原生失败 {row.native_failures} 回合 · 缺 {row.missing} 回合</p>
         {row.benchmark==='robotwin' && <p>筛除 {row.screened} 个原生种子</p>}
       </details>
+      <small>{elapsed(row)}</small>
       {row.failure && <p className="warning">{row.failure}</p>}
     </div>
     <Scores row={row}/>
@@ -393,8 +399,13 @@ function ReportRows({report,other,open}:{report:Report;other?:Report;open:(id:st
         {compare?'本批任务':'跨权重对照'}
       </button>
     </div>
+    <p className="note">
+      用时含重置、等待策略和录像，不含仿真器启动与提交。
+      {report.benchmark==='libero' && '向量批从共同起点计到最后一个环境结束。'}
+      {report.benchmark==='robotwin' && 'RoboTwin 的用时还包含专家筛选种子。'}
+    </p>
     {compare ? <>
-      <p className="note">仅并列同任务、同种子、同协议和相同运行条件的不同权重。实际有效回合数可能不同。</p>
+      <p className="note">仅对照任务、协议、运行条件相同，且已提交的场景与指令顺序一致的不同权重。</p>
       {!pairs.length && <p className="notice">当前没有可对照的权重。可在评测记录中选择另一批评测。</p>}
       {pairs.map(rr=><div key={rr[0].run_id} className="pair">
         <h3>{title(rr[0].task)} <small>{groupTitle(rr[0].group)} · 种子 {rr[0].seed} · 每套 {rr[0].requested} 回合</small></h3>
@@ -481,7 +492,7 @@ export function EvaluationReport({id,other,open,back}:{
         </div>
         <div className="estimate"><b>{number(valid)}</b> / {number(requested)} 个有效回合 <small>· 尚缺 {number(requested-valid)} 回合</small></div>
         <progress value={valid} max={requested} aria-label="有效回合进度"/>
-        <p className="note">仅统计已提交的有效回合。未执行和中断部分不计入失败，结果仅代表本次运行。</p>
+        <p className="note">仅统计已提交的有效回合。未执行和中断部分不计入失败。参考权重表示文件摘要与协议清单一致。{candidate[report.benchmark]}本次结果尚未经官方核验。</p>
       </section>
       <NativeResults report={report}/>
       <section>

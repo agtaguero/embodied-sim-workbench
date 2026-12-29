@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {comparisonRows, conditions, coverage, initial, plan, prepare, scenarioKey} from './evaluation.ts'
+import {comparisonRows, conditions, coverage, elapsed, initial, plan, prepare, scenarioKey} from './evaluation.ts'
 import {taskName} from './run.ts'
 
 const model=(digest,reference=false)=>({digest,reference,weights:{sha256:digest}})
@@ -85,7 +85,7 @@ const reports=conditions(suite).map(r=>({
   maximum:r.repetitions,requested:r.repetitions,valid:0,
 }))
 const report=runs=>({benchmark:suite.id,runs})
-const first=reports[0]
+const first={...reports[0],valid:3}
 const other={...first,run_id:'other',weights:{sha256:'different'}}
 
 test('full scope requires each model to cover the entire matching protocol, irrespective of execution progress',()=>{
@@ -100,9 +100,9 @@ test('full scope requires each model to cover the entire matching protocol, irre
 test('only distinct weights under identical comparison conditions can be paired',()=>{
   assert.notEqual(scenarioKey(reports[0]),scenarioKey(reports[1]))
   assert.deepEqual(comparisonRows(report([first,other])),[[first,other]])
-  assert.deepEqual(comparisonRows(report(reports),report([other])),[[first,other]])
+  assert.deepEqual(comparisonRows(report([first,...reports.slice(1)]),report([other])),[[first,other]])
   for (const change of [{comparison:'other'},{weights:first.weights},{task:'other'},
-    {protocol:'other'},{requested:1},{group:'other'},{benchmark:'robotwin'},{seed:2}]) {
+    {protocol:'other'},{requested:1},{valid:2},{group:'other'},{benchmark:'robotwin'},{seed:2}]) {
     assert.deepEqual(comparisonRows(report([first]),report([{...other,...change}])),[])
   }
   assert.deepEqual(comparisonRows(report([first,other]),report([])),[])
@@ -120,4 +120,15 @@ test('reopening an unchanged review preserves the exact request, a new selection
 test('missing comparison identities fail closed and a repeated report is never paired with itself',()=>{
   assert.deepEqual(comparisonRows(report([{...first,comparison:null},{...other,comparison:null}])),[])
   assert.deepEqual(comparisonRows(report([first,other]),report([first,other])),[])
+})
+
+test('comparison requires at least one observed episode',()=>{
+  assert.deepEqual(comparisonRows(report([{...first,valid:0},{...other,valid:0}])),[])
+})
+
+test('timing distinguishes a parallel batch from the serial sum and no committed results',()=>{
+  const row={valid:20,seconds:12.375,vectorized:true}
+  assert.equal(elapsed(row),'向量批用时 12.38 秒')
+  assert.equal(elapsed({...row,vectorized:false}),'串行回合合计 12.38 秒')
+  assert.equal(elapsed({...row,valid:0,seconds:0}),'暂无有效回合计时')
 })

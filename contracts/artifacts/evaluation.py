@@ -2,8 +2,25 @@
 
 import json
 import re
+from hashlib import sha256
 
 from contracts.artifacts import Measurement
+
+
+def _scene_sha256(record):
+    """Bind reproducible scene inputs independently of the model and its outcome."""
+    provider = record["benchmark"]
+    if provider == "libero":
+        return record["initial_sha256"]
+    if provider == "robodojo":
+        return record["layout_sha256"]
+    if provider == "robocasa":
+        kitchen = [record[k] for k in ("split", "layout_id", "style_id")]
+        return sha256(json.dumps(kitchen, separators=(",", ":")).encode()).hexdigest()
+    if provider == "robotwin":
+        # The accepted expert-screened seed is already persisted as native_seed.
+        return None
+    raise ValueError("unknown native benchmark")
 
 
 def measure(record):
@@ -16,6 +33,7 @@ def measure(record):
         observation_count=record["observation_count"],
         requests=record["requests"],
         seconds=record["timing"]["seconds"],
+        scene_sha256=_scene_sha256(record),
         native_seed=record.get("native_seed"),
         next_seed=record.get("next_seed"),
         screened=len(skipped) if skipped is not None else None,
@@ -83,8 +101,13 @@ def check_record(payload, batch, result, config):
             _counter(skip, "seed") != start + n for n, skip in enumerate(row["skipped"])
         ):
             raise ValueError("noncontiguous seed screening")
+    observed = measure(row)
+    if measurement.scene_sha256 is None:
+        # Older workers can still finish their pinned upload. The report excludes
+        # any comparison that would need an unrecorded scene identity.
+        observed = observed.model_copy(update={"scene_sha256": None})
     if (
-        measure(row) != measurement
+        observed != measurement
         or _counter(row, "steps") != result.steps
         or row["binding"] != batch.binding.model_dump(mode="json")
         or row["benchmark"] != plan.benchmark

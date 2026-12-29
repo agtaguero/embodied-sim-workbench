@@ -72,7 +72,17 @@ def listing(db, project, actor, before, limit):
     ).fetchall()
 
 
-def comparison_key(cfg, outcomes=()):
+def comparison_key(cfg, outcomes):
+    """Only compare identical committed scene and prompt sequences, in episode order."""
+    if not outcomes:
+        return None
+    twin = cfg.evaluation.benchmark == "robotwin"
+    conditions = []
+    for measurement in outcomes:
+        scene = measurement.native_seed if twin else measurement.scene_sha256
+        if scene is None:
+            return None
+        conditions.append((scene, measurement.instruction))
     # Exclude model, its normalization and launch files, never task/seed, action mapping,
     # benchmark runtime, scene identity, repeat count or start conditions.
     attrs = cfg.model_dump(mode="json")
@@ -86,9 +96,7 @@ def comparison_key(cfg, outcomes=()):
     for work in attrs["work"]:
         work["initial_condition"] = work["initial_condition"]["sha256"]
     del attrs["evaluation"]["retain"]
-    if cfg.evaluation.benchmark == "robotwin":
-        # An identical seed-search rule need not accept the same native scenes.
-        attrs["accepted_seeds"] = [m.native_seed for m in outcomes]
+    attrs["observed_conditions"] = conditions
     return sha256(json.dumps(attrs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -123,7 +131,11 @@ def summarize(runs):
             screened=sum(m.screened or 0 for m in outcomes),
             successes=sum(int(m.success) for m in outcomes),
             score_sum=sum(m.score for m in outcomes),
-            seconds=sum(m.seconds for m in outcomes),
+            # All vector slots use the same start clock and stop independently.
+            # Serial episodes, including committed prefixes before a resume, do not overlap.
+            seconds=max((m.seconds for m in outcomes), default=0.0)
+            if cfg.evaluation.vectorized
+            else sum(m.seconds for m in outcomes),
         )
         row.update(
             native_failures=valid - row["successes"],

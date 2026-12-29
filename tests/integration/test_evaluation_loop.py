@@ -231,14 +231,22 @@ def test_stream_seal_readback_and_resume(
                         {"settled_ns": 250_000_001},
                         {"first_decision_ns": -1},
                         {"initial_sha256": "broken"},
+                        {"initial_sha256": "e" * 64},
                     ],
                     "robotwin": [{"physics_steps": 1}, {"skipped": [dict(seed=100005)]}],
-                    "robocasa": [{"split": "test"}, {"style_id": True}, {"layout_id": -1}],
+                    "robocasa": [
+                        {"split": "test"},
+                        {"style_id": True},
+                        {"layout_id": -1},
+                        {"style_id": 21},
+                        {"layout_id": 26},
+                    ],
                     "robodojo": [
                         {"layout_id": 1},
                         {"layout_id": False},
                         {"physics_steps": 19},
                         {"layout_sha256": "missing"},
+                        {"layout_sha256": "e" * 64},
                     ],
                 }[provider]
             )

@@ -129,6 +129,58 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         specification(site, "a", "b", False, evaluation=profiles[0])
 
 
+def result_for_comparison(scene):
+    return Measurement(
+        success=False,
+        score=0.0,
+        instruction="Move the object",
+        frame_count=600,
+        observation_count=601,
+        requests=120,
+        seconds=2.5,
+        native_seed=7,
+        scene_sha256=scene,
+    )
+
+
+def test_comparison_needs_observed_scenes_and_prompts_and_ignores_outcome(staged_evaluation, site):
+    p = staged_evaluation[0](site)
+    _, body = matrix(site, (p,))
+    cfg = p.request(body.cases[0].model_copy(update={"count": 2})).config
+    first = result_for_comparison("1" * 64)
+    second = result_for_comparison("2" * 64)
+    key = comparison_key(cfg, [first, second])
+    assert key
+    assert comparison_key(cfg, []) is None
+    old = result_for_comparison(None)
+    assert comparison_key(cfg, [first, old]) is None
+    assert b"scene_sha256" not in old.canonical_bytes()
+    assert (
+        Measurement.model_validate_json(old.canonical_bytes()).canonical_bytes()
+        == old.canonical_bytes()
+    )
+    assert key != comparison_key(cfg, [first])
+    assert key != comparison_key(cfg, [second, first])
+    assert key != comparison_key(cfg, [first, first])
+    different = second.model_copy(update={"instruction": "Another task"})
+    assert key != comparison_key(cfg, [first, different])
+    success = second.model_copy(update={"success": True, "score": 1.0, "seconds": 1.0})
+    assert key == comparison_key(cfg, [first, success])
+
+
+def test_vector_reports_last_finish_not_summed_slot_durations(staged_evaluation, site):
+    p = staged_evaluation[0](site)
+    _, body = matrix(site, (p,))
+    cfg = p.request(body.cases[0]).config
+    item = {"benchmark": "libero"}
+    results = [result_for_comparison("2" * 64) for _ in range(20)]
+    results[2] = results[2].model_copy(update={"seconds": 4.25})
+    [empty] = summarize([(item, cfg, [])])["runs"]
+    [full] = summarize([(item, cfg, results)])["runs"]
+    assert empty["seconds"] == 0 and empty["comparison"] is None
+    assert full["seconds"] == 4.25 and full["comparison"]
+
+
 def test_inventory_corruption_and_model_comparison(staged_evaluation, site, tmp_path):
     install, _, folder = staged_evaluation
     p = install(site)
@@ -137,8 +189,10 @@ def test_inventory_corruption_and_model_comparison(staged_evaluation, site, tmp_
     selected = body.cases[0].model_copy(update={"count": 1, "retain": 0})
     request = p.request(selected)
     assert activated.retained(request) == ("episode-0",)
-    assert comparison_key(request.config) == comparison_key(other.request(selected).config)
-    assert comparison_key(request.config) != comparison_key(p.request(body.cases[0]).config)
+    measured = result_for_comparison("b" * 64)
+    key = comparison_key(request.config, [measured])
+    assert key and key == comparison_key(other.request(selected).config, [measured])
+    assert key != comparison_key(p.request(body.cases[0]).config, [measured])
     assert not request.config.evaluation.vectorized
     assert request.config.layout.cameras[0].height == 128
     incoming = p.inputs
