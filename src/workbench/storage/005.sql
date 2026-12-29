@@ -13,7 +13,10 @@ CREATE TABLE trajectory_labels (
     work_id text NOT NULL,
     family text NOT NULL,
     split text NOT NULL,
+    fingerprint text,
     PRIMARY KEY(project,version_id,work_id),
     FOREIGN KEY(project,version_id) REFERENCES versions
 );
 CREATE INDEX trajectory_families ON trajectory_labels(project,family,split);
+CREATE INDEX trajectory_fingerprints ON trajectory_labels(project,fingerprint,split)
+    WHERE fingerprint IS NOT NULL;

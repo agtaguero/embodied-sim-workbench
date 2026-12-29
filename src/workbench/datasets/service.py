@@ -158,11 +158,11 @@ def check_families(db, project, plan):
         for c, e in zip(plan.expected, plan.episodes, strict=True)
     ]
     if db.execute(
-        """SELECT 1 FROM trajectory_labels WHERE project=%s AND family=ANY(%s)
-                    AND split<>%s LIMIT 1""",
-        (project, families, plan.expected[0].split),
+        """SELECT 1 FROM trajectory_labels WHERE project=%s AND split<>%s
+                    AND (family=ANY(%s) OR fingerprint=ANY(%s)) LIMIT 1""",
+        (project, plan.expected[0].split, families, [c.fingerprint for c in plan.expected]),
     ).fetchone():
-        raise Conflict("parent crosses dataset splits")
+        raise Conflict("parent or content crosses dataset splits")
 
 
 def for_run(db, project, run_id):
@@ -244,6 +244,7 @@ def register(db, batch, labels, payload):
                         e.result.work_id,
                         c.parent_id or e.result.trajectory.trajectory_id,
                         c.split,
+                        c.fingerprint,
                     )
                 )
         db.execute(
@@ -252,15 +253,17 @@ def register(db, batch, labels, payload):
         )
     if labels:
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("families/" + project,))
-        for version, work, family, split in labels:
+        for version, work, family, split, fingerprint in labels:
             saved = db.execute(
-                """INSERT INTO trajectory_labels VALUES (%s,%s,%s,%s,%s)
-              ON CONFLICT (project,version_id,work_id) DO UPDATE SET split=EXCLUDED.split
-              WHERE (trajectory_labels.family,trajectory_labels.split)=(EXCLUDED.family,EXCLUDED.split)
+                """INSERT INTO trajectory_labels AS existing VALUES (%s,%s,%s,%s,%s,%s)
+              ON CONFLICT (project,version_id,work_id) DO UPDATE
+              SET fingerprint=coalesce(existing.fingerprint, EXCLUDED.fingerprint)
+              WHERE (existing.family,existing.split)=(EXCLUDED.family,EXCLUDED.split)
+              AND (existing.fingerprint IS NULL OR existing.fingerprint=EXCLUDED.fingerprint)
               RETURNING family""",
-                (project, version, work, family, split),
+                (project, version, work, family, split, fingerprint),
             ).fetchone()
             if not saved:
-                raise Conflict("changed trajectory family")
+                raise Conflict("changed trajectory family or content")
         if plan:
             check_families(db, project, plan)

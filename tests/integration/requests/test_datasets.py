@@ -209,16 +209,19 @@ def test_gateway_dataset_routes(site, library, enabled, monkeypatch, tmp_path):
         )
 
 
-def test_source_hidden_or_parent_conflict_after_review(site, library):
+@pytest.mark.parametrize("relation", ["family", "content"])
+def test_source_hidden_or_split_conflict_after_review(site, library, relation):
     run = site.call("PUT", "datasets/quality/job", library)
     ref = finish(site, run, "checked")
     body = {"review": ref, "indices": [0], "name": "subset"}
     with site.db.session() as db:
         db.execute(
             """INSERT INTO trajectory_labels
-                   SELECT project,'trajectory-1','another',family,'eval'
+                   SELECT project,'trajectory-1','another',
+                     CASE WHEN %s THEN family ELSE 'different-parent' END,'eval',
+                     CASE WHEN %s THEN fingerprint END
                    FROM trajectory_labels WHERE project=%s AND version_id='trajectory-0'""",
-            (site.project,),
+            (relation == "family", relation == "content", site.project),
         )
     site.call("PUT", "datasets/export/order", body, code=409)
     with site.db.session() as db:
@@ -228,3 +231,23 @@ def test_source_hidden_or_parent_conflict_after_review(site, library):
     site.call("DELETE", "versions/trajectory-0")
     site.call("PUT", "datasets/export/order", body, code=409)
     assert len(site.call("GET", "datasets")["episodes"]) == 1
+
+
+def test_revoked_editor_cannot_read_bound_source(site, library, monkeypatch):
+    run = site.call("PUT", "datasets/quality/user", library, who="editor")
+    item, _, _ = assign(site, run)
+    original = site.objects.read
+
+    def revoke(*args):
+        result = original(*args)
+        with site.db.session() as db:
+            db.execute(
+                "DELETE FROM project_members WHERE project=%s AND subject='carol'", (site.project,)
+            )
+        return result
+
+    monkeypatch.setattr(type(site.objects), "read", lambda self, *args: revoke(*args))
+    site.call("GET", "dataset-inputs/0/0", who="worker", code=403)
+    site.call("POST", "runs/" + run["run_id"] + "/cancel")
+    with site.db.session() as db:
+        free(db, item, "cancelled")

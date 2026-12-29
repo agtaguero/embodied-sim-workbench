@@ -1,6 +1,7 @@
 """The consumers see the exported archive only, never the drafts or source run."""
 
 import json
+import shutil
 from dataclasses import replace
 from zipfile import ZipFile
 
@@ -146,12 +147,26 @@ def test_training_archive_reordered_and_read_independently(pair, task, tmp_path)
         offset += n
 
 
-def test_content_duplicate_despite_different_id_and_version(pair):
+def test_content_duplicate_despite_different_id_and_version(pair, tmp_path):
     plan, roots = pair
     e = plan.episodes[0]
-    other = e.model_copy(update={"version": plan.episodes[1].version})
+    copied = tmp_path / "copied"
+    shutil.copytree(roots[0], copied)
+    ref = e.result.trajectory
+    path = ref.sidecar.verify(copied)
+    side = Sidecar.model_validate_json(path.read_bytes())
+    path.write_bytes(side.model_copy(update={"trajectory_id": "other"}).canonical_bytes())
+    ref = ref.model_copy(
+        update={"trajectory_id": "other", "sidecar": Member.measure(copied, ref.sidecar.path)}
+    )
+    other = e.model_copy(
+        update={
+            "version": plan.episodes[1].version,
+            "result": e.result.model_copy(update={"trajectory": ref}),
+        }
+    )
     dup = plan.model_copy(update={"episodes": (e, other)})
-    checks = reviews(dup, [roots[0], roots[0]])
+    checks = reviews(dup, [roots[0], copied])
     assert checks[1].duplicate_of == 0 and not checks[0].issues
     with pytest.raises(ValueError, match="unsafe"):
         selected(dup, checks)

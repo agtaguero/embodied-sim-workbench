@@ -245,6 +245,7 @@ class Registry:
                                     result.work_id,
                                     side.parent_id or side.trajectory_id,
                                     side.split,
+                                    None,
                                 )
                             )
                 else:
