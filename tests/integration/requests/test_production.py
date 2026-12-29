@@ -198,3 +198,54 @@ def test_native_gateway_and_pinned_worker_assignment(site, native_site, tmp_path
             ),
         ).json() == {"yielding": "paused"}
         free(db, job, "paused")
+
+
+def test_aged_background_run_takes_device_from_preview(site, native_site):
+    (native,) = native_site.production
+    run = site.call("PUT", "production/" + native.digest() + "/interactive")
+    waiting = site.call("PUT", "requests/background", native_site.default)
+    with site.db.session() as db:
+        for _ in range(2):
+            free(db, registered(site, db, "prepare"), "succeeded")
+        owner = registered(site, db, "device")
+        assert owner.key[1] == run["run_id"]
+        uid = uuid4().hex
+        site.tokens["worker"] = Pod(uid)
+        bind(db, owner.key, owner.attempt, uid, False)
+        assert queue.boundary(db, owner.key, True, 300) is None
+        db.execute(
+            "UPDATE dispatch SET ready_at=clock_timestamp()-interval '6 minutes' WHERE project=%s AND run_id=%s",
+            (site.project, waiting["run_id"]),
+        )
+        assert queue.boundary(db, owner.key, True, 300) == "priority"
+        path = "runs/" + run["run_id"]
+        frame = dict(
+            attempt=owner.attempt,
+            sequence=0,
+            phase="preview",
+            recording_seconds=120,
+            steps=0,
+            limit=80,
+            jpeg="/9j/2Q==",
+        )
+        assert site.call("POST", path + "/exchange", frame, who="worker") == {
+            "yielding": "priority"
+        }
+        site.call(
+            "POST",
+            path + "/control",
+            dict(
+                attempt=owner.attempt,
+                sequence=1,
+                kind="start",
+                expires_ms=time.time_ns() // 1000000 + 800,
+                action=[],
+            ),
+            code=409,
+        )
+        free(db, owner, "priority")
+        assert site.call("GET", path)["results"] == []
+        background = registered(site, db, "device")
+        assert background.key[1] == waiting["run_id"]
+        site.call("POST", path + "/exchange", frame, who="worker", code=404)
+        free(db, background, "role-error")
