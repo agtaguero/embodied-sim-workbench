@@ -1,10 +1,11 @@
-"""LIBERO Spatial, OpenPI example controls. Simulator image uses Python 3.8."""
+"""LIBERO with OpenPI example controls. Simulator image uses Python 3.8."""
 
 import json
 import os
 import random
 from collections import deque
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 from workers.common.device import admit
@@ -46,12 +47,13 @@ def policy_input(frame, prompt):
     return {**views, "observation/state": frame["state"], "prompt": prompt}
 
 
-def episode(stream, task, item, index, retain, env, initial, directory):
+def episode(stream, task, item, index, retain, env, initial, directory, *, limit=220, timing=None):
     import imageio
     import numpy as np
     from examples.libero.main import LIBERO_DUMMY_ACTION
     from openpi_client import msgpack_numpy
 
+    started = perf_counter()
     reset_id = uuid4().hex
     env.reset()
     obs = env.set_init_state(initial)
@@ -59,6 +61,7 @@ def episode(stream, task, item, index, retain, env, initial, directory):
         obs, _, done, _ = env.step(LIBERO_DUMMY_ACTION)
         if done or env.env.done:
             raise RuntimeError("unexpected termination during settling")
+    reset_seconds = perf_counter() - started
     event("reset", index=index, reset_id=reset_id)
     plan = deque()
     times = []
@@ -93,12 +96,16 @@ def episode(stream, task, item, index, retain, env, initial, directory):
     controller.scale_action = scaled
     name = item["work_id"]
     video = directory / (name + ".mp4")
+    before_video = perf_counter()
     writer = imageio.get_writer(str(video), fps=20, codec="libx264", pixelformat="yuv420p")
+    recording = perf_counter() - before_video
     try:
-        for step in range(220):
+        for step in range(limit):
             frame = observe(obs)
             times.append(round(env.sim.data.time * 1e9))
+            before_video = perf_counter()
             writer.append_data(frame["image"])
+            recording += perf_counter() - before_video
             if retain:
                 np.savez(directory / f"frame-{index}-{step}.npz", **frame)
             if not plan:
@@ -123,7 +130,9 @@ def episode(stream, task, item, index, retain, env, initial, directory):
             if success or env.env.done:
                 break
     finally:
+        before_video = perf_counter()
         writer.close()
+        recording += perf_counter() - before_video
         gripper.format_action = original
         controller.scale_action = scale
     times.append(round(env.sim.data.time * 1e9))
@@ -153,6 +162,8 @@ def episode(stream, task, item, index, retain, env, initial, directory):
             scaled_arm=np.asarray(arm),
         )
     (directory / (name + ".json")).write_text(json.dumps(native, allow_nan=False))
+    if timing is not None:
+        timing.update(seconds=perf_counter() - started, reset=reset_seconds, recording=recording)
     event("episode", **native)
     return len(actions)
 

@@ -11,9 +11,10 @@ from contracts.execution import (
     RunConfig,
     WorkItem,
 )
+from workbench.benchmarks.libero_tasks import LIBERO_TASKS
 
-TASK = "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate"
 SUITE = "libero_spatial"
+TASK = LIBERO_TASKS[SUITE][0]
 WORK = ("episode-0", "episode-1")
 
 
