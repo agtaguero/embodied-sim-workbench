@@ -13,6 +13,10 @@ from workbench.access import Conflict
 from workbench.execution import gates
 
 
+class DrainDeadline(Conflict):
+    """The gate is draining and no migration or application update has begun."""
+
+
 def installed(db):
     """Only a genuinely empty database may lack a gate during first installation."""
     if db.execute("SELECT to_regclass('admission') AS gate").fetchone()["gate"]:
@@ -30,7 +34,20 @@ def schema(db):
     ]
 
 
-def close(db, *, first, seconds):
+def ownership(db, operation, *, claim=False, release=False):
+    """Serialize with recovery under the admission row lock, including across restarts."""
+    if not db.execute("SELECT to_regclass('recovery_state') AS fence").fetchone()["fence"]:
+        # Only migrations from versions before the recovery fence take this path.
+        return
+    owner = "application:" + operation if operation else None
+    row = db.execute("SELECT hold FROM recovery_state FOR UPDATE").fetchone()
+    if not row or row["hold"] != owner and not (claim and row["hold"] is None):
+        raise Conflict("maintenance ownership changed")
+    if claim or release:
+        db.execute("UPDATE recovery_state SET hold=%s", (owner if claim else None,))
+
+
+def close(db, *, first, seconds, operation=None):
     if not installed(db):
         if first:
             return "empty"
@@ -45,14 +62,17 @@ def close(db, *, first, seconds):
             raise Conflict("site already reserved or suspended")
         if row["mode"] == "open":
             gates.maintenance(db, "draining")
+        ownership(db, operation, claim=True)
     deadline = time.monotonic() + seconds
     while True:
         try:
-            gates.maintenance(db, "closed")
+            with db.transaction():
+                gates.maintenance(db, "closed")
+                ownership(db, operation)
             return "closed"
-        except Conflict:
+        except Conflict as exc:
             if time.monotonic() >= deadline:
-                raise
+                raise DrainDeadline(str(exc)) from exc
             time.sleep(min(1.0, max(0, deadline - time.monotonic())))
 
 
@@ -105,12 +125,14 @@ def binding(directory, target, images):
     return trial
 
 
-def activate(db, trial, target, previous, *, rollback=False):
+def activate(db, trial, target, previous, *, rollback=False, operation=None):
     """Validate and switch the entire execution template together with reopening."""
     with db.transaction():
         gate = db.execute("SELECT * FROM admission FOR UPDATE").fetchone()
         if not gate or gate["window_id"]:
             raise Conflict("site gate missing or reserved")
+        # An idempotent retry after COMMIT may see an already open station.
+        ownership(db, operation if gate["mode"] != "open" else None)
         if target.get("schema"):
             actual = schema(db)
             if actual[: len(target["schema"])] != target["schema"]:
@@ -139,20 +161,42 @@ def activate(db, trial, target, previous, *, rollback=False):
         if trial:
             gates.activate(db, trial, old)
         if gate["mode"] != "open":
+            ownership(db, operation, release=True)
             gates.maintenance(db, "open")
         return "open"
 
 
-def migrate(database, target):
+def abandon(db, operation):
+    """No deployed baseline. Remove only our own hold without opening the site."""
+    if not installed(db):
+        return "empty"
+    with db.transaction():
+        row = db.execute("SELECT * FROM admission FOR UPDATE").fetchone()
+        if row["mode"] == "open" or row["window_id"]:
+            raise Conflict("unexpected active site")
+        ownership(db, operation, release=True)
+        gates.maintenance(db, "closed")
+    return "closed"
+
+
+def migrate(database, target, *, operation=None):
     from workbench.storage import database as module
 
     expected = target["schema"]
     if not expected or migrations(Path(module.__file__).parent) != expected:
         raise ValueError("run migrations from the verified control version")
+    with database.session() as db, db.transaction():
+        if installed(db):
+            row = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
+            if row["mode"] != "closed":
+                raise RuntimeError("close the existing gate before migration")
+            ownership(db, operation)
     database.initialize(closed=True)
-    with database.session() as db:
-        if schema(db) != expected:
-            raise Conflict("migration did not establish the expected schema")
+    with database.session() as db, db.transaction():
+        row = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
+        if row["mode"] != "closed" or schema(db) != expected:
+            raise Conflict("migration did not establish the expected schema and admission")
+        ownership(db, operation, claim=True)
     return expected
 
 
@@ -173,16 +217,33 @@ def main():
     context = json.loads(os.environ["WB_CONTEXT"])
     if context["action"] != args.action or not context["operation"] or args.seconds < 0:
         parser.error("expected a matching site transaction")
+    operation = context["operation"]
     if args.action == "migrate":
-        evidence = migrate(database, target)
+        evidence = migrate(database, target, operation=operation)
     else:
         with database.session() as db:
             if args.action == "closed":
-                evidence = close(db, first=context["previous"] is None, seconds=args.seconds)
+                try:
+                    evidence = close(
+                        db,
+                        first=context["previous"] is None,
+                        seconds=args.seconds,
+                        operation=operation,
+                    )
+                except DrainDeadline as exc:
+                    print(json.dumps(dict(passed=False, deferred=True, evidence=str(exc))))
+                    return
+            elif args.action == "rollback" and context["previous"] is None:
+                evidence = abandon(db, operation)
             else:
                 trial = binding(args.bindings, target, json.loads(os.environ["WB_IMAGES"]))
                 evidence = activate(
-                    db, trial, target, context["previous"], rollback=args.action == "rollback"
+                    db,
+                    trial,
+                    target,
+                    context["previous"],
+                    rollback=args.action == "rollback",
+                    operation=operation,
                 )
     print(json.dumps(dict(passed=True, evidence=evidence)))
 

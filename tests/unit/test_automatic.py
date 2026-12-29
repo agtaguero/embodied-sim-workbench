@@ -303,3 +303,49 @@ def test_site_and_recovery_locks_do_not_confuse_snapshots_with_reclamation(lab):
         pass
     with lab.store.exclusive() as state:
         assert state["pending"] is None
+
+
+def test_timeout_rechecks_the_prior_application_and_withdraws_only_this_drain(lab, monkeypatch):
+    lab.authorize()
+    existing = lab.controller.auto()
+    lab.main(2)
+    lab.v = 2
+
+    def defer(argv, *args, **kwargs):
+        if argv == ["closed"]:
+            return dict(passed=False, deferred=True, evidence="unexpired grants")
+        return lab.check(argv, *args, **kwargs)
+
+    monkeypatch.setattr(automatic, "run_check", defer)
+    result = lab.controller.auto()
+    assert result["status"] == "withdrawn" and result["active"] == existing["active"]
+    assert lab.events[-3:] == ["rollback", "probe", "open"]
+    assert lab.state["automation"]["paused"] and not lab.state["delivery"]
+    assert len(lab.history) == 1
+
+
+def test_helm_client_error_after_deployment_requires_live_confirmation(lab):
+    import subprocess
+
+    lab.authorize()
+    lab.actions["apply"] = subprocess.CalledProcessError(1, ["helm"])
+    assert lab.controller.auto()["status"] == "released"
+    assert lab.events[-2:] == ["probe", "open"]
+    assert lab.events.count("apply") == 1
+
+
+def test_cleanup_failure_preserves_confirmation_and_never_replays_deployment(lab, monkeypatch):
+    lab.authorize()
+    original = lab.controller.ledger.release
+
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        raise InterruptedError
+
+    monkeypatch.setattr(lab.controller.ledger, "release", interrupt)
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    assert lab.state["delivery"]["phase"] == "cleanup" and lab.state["active"]
+    monkeypatch.setattr(lab.controller.ledger, "release", original)
+    assert lab.reconcile()["status"] == "released"
+    assert lab.events.count("apply") == 1 and lab.events.count("open") == 1

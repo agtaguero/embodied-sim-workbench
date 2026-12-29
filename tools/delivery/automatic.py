@@ -9,16 +9,10 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from tools.delivery.build import Registry, build, command, export, verify_inputs
-from tools.delivery.records import Records
+from tools.delivery.records import Records, pinned
 from tools.delivery.release import Helm, changes, qualify, release, run_check, settings
 from tools.delivery.transaction import Rollout, require_live
 from workbench.storage.capacity import Capacity, digest, load, save
-
-
-def pinned(tool):
-    if not tool or not re.fullmatch(r"[^\s@]+@sha256:[a-f0-9]{64}", tool):
-        raise ValueError("a pinned tool manifest is required")
-    return tool
 
 
 def head():
@@ -51,8 +45,8 @@ def check_records(store, state):
 
 def select_tool(store, config, candidate, *, takeover=False):
     """Only the current tool can admit a candidate. Recovery only restores its predecessor."""
-    with store.exclusive() as state:
-        if state.get("delivery"):
+    with store.invocation() as owned, store.exclusive(reclaim=True) as state:
+        if not owned or state.get("delivery"):
             raise RuntimeError("delivery not reconciled")
         tools = state["tools"]
         current = tools["current"]
@@ -163,6 +157,13 @@ class Delivery:
             desired["target"],
             context=context,
         )
+        if (
+            action == "closed"
+            and result.get("passed") is False
+            and result.get("deferred") is True
+            and result.get("evidence")
+        ):
+            return False
         accepted(result, action)
 
     def references(self):
@@ -225,7 +226,7 @@ class Delivery:
                     proof = qualify(self.store, builds, self.target, self.config["checks"], check)
                     self.job["qualification"] = proof
                     self.stage("release")
-                    release(
+                    promoted = release(
                         self.store,
                         self.registry,
                         Helm(self.config, tree),
@@ -238,6 +239,8 @@ class Delivery:
                         source=self.job["source"],
                         policy=self.job["policy"],
                     )
+            if changed and not promoted:
+                return self.complete("withdrawn")
             return self.complete("released" if changed else "unchanged")
 
     def complete(self, status):

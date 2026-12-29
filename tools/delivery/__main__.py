@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tools.delivery.automatic import Delivery, pinned, select_tool
+from tools.delivery.automatic import Delivery, select_tool
 from tools.delivery.build import Registry, build, export, verify_inputs
-from tools.delivery.records import Records
+from tools.delivery.records import Records, pinned
 from tools.delivery.release import Helm, qualify, release, run_check, settings
 from workbench.storage.capacity import Capacity, load, save
 
@@ -95,7 +95,7 @@ def main():
 
 def manual(args, config, store, ledger):
     capacity = config["capacity"]
-    registry = Registry(config["registry"])
+    registry = Registry(config["registry"], readback=config["work"])
     operation = f"{args.action}-{args.operation}"
     ledger.reserve(operation, capacity[args.action], large=args.action == "build", exclusive=True)
     with TemporaryDirectory(dir=config["work"]) as work:

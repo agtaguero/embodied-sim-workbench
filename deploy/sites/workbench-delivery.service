@@ -1,0 +1,14 @@
+[Unit]
+Description=Check the approved local workbench main branch
+After=local-fs.target docker.service
+RequiresMountsFor=/srv/workbench
+
+[Service]
+Type=oneshot
+User=workbench-ops
+EnvironmentFile=/etc/workbench/delivery.env
+ExecStart=/opt/workbench/auto.sh
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
