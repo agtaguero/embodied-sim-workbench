@@ -257,6 +257,36 @@ def _check_targets(manager, action):
     return grippers
 
 
+def _reset(env, seeds):
+    # 72891601 spells the material prefix differently from utils.path in
+    # 90cdf710. Translate only these fields of the freshly decoded layout.
+    # The native resolver expands the alias without editing the pinned JSON.
+    manager = env.seed_manager
+    read = manager.get_seed_scene_info
+
+    def scene(seed):
+        layout = read(seed)
+        for kind, field, suffix in (
+            ("Garment", "visual_usd_path", r"Garment/(?:train|test)/[A-Za-z0-9]+_1K_JPG\.usd"),
+            ("Fluid", "visual_mdl_path", r"Fluid/Linen_(?:Blue|Red|Yellow)\.mdl"),
+        ):
+            for instances in layout.get(kind, {}).values():
+                for instance in instances:
+                    visual = instance.get("visual") or {}
+                    path = visual.get(field)
+                    if isinstance(path, str) and re.fullmatch(
+                        r"\$Robodojo_ASSETS/Material/" + suffix, path
+                    ):
+                        visual[field] = path.replace("$Robodojo_ASSETS/", "$RoboDojo_ASSETS/", 1)
+        return layout
+
+    manager.get_seed_scene_info = scene
+    try:
+        env.reset(seed=seeds)
+    finally:
+        manager.get_seed_scene_info = read
+
+
 def _episode(env, case, episode, directory, expected):
     layout, checksum = _checked_layout(case, expected=expected)
     index = case["index"]
@@ -279,7 +309,7 @@ def _episode(env, case, episode, directory, expected):
     if seeds != [index]:
         raise ValueError("unexpected native layout order")
     started = perf_counter()
-    env.reset(seed=seeds)
+    _reset(env, seeds)
     reset = perf_counter() - started
     if not math.isclose(env.sim.physics_dt, 0.004, rel_tol=1e-6):
         raise ValueError("unexpected RoboDojo simulation rate")
