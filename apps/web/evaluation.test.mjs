@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {comparisonRows, conditions, coverage, elapsed, initial, plan, prepare, scenarioKey} from './evaluation.ts'
+import {comparisonRows, conditions, coverage, elapsed, initial, plan, prepare, scenarioKey, submitEvaluation} from './evaluation.ts'
 import {taskName} from './run.ts'
 
 const model=(digest,reference=false)=>({digest,reference,weights:{sha256:digest}})
@@ -141,4 +141,21 @@ test('timing distinguishes a parallel batch from the serial sum and no committed
   assert.equal(elapsed(row),'向量批用时 12.38 秒')
   assert.equal(elapsed({...row,vectorized:false}),'串行回合合计 12.38 秒')
   assert.equal(elapsed({...row,valid:0,seconds:0}),'暂无有效回合计时')
+})
+
+test('a lost reply followed by maintenance keeps the same key for read-only verification',async()=>{
+  const pending=prepare(request(weights).selection)
+  const calls=[]
+  const send=async(url,options)=>{
+    calls.push([url,options.body])
+    if(calls.length===1) throw Error('lost response after commit')
+    if(calls.length===2) return new Response(null,{status:409})
+    return Response.json({key:pending.key})
+  }
+  assert.deepEqual(await submitEvaluation(pending,send),{key:pending.key,accepted:false,blocked:false})
+  const retry=prepare(request(weights).selection,pending)
+  assert.deepEqual(await submitEvaluation(retry,send),{key:pending.key,accepted:false,blocked:true})
+  assert.deepEqual(await submitEvaluation(retry,send),{key:pending.key,accepted:true,blocked:false})
+  assert.deepEqual(calls,Array(3).fill(['/api/evaluations/'+pending.key,pending.body]))
+  assert.equal((await submitEvaluation(retry,async()=>Response.json({key:'wrong'}))).accepted,false)
 })

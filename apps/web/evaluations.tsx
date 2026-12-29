@@ -1,7 +1,7 @@
 import {useEffect, useRef, useState} from 'react'
 import {read, status} from './run.ts'
 import {
-  comparisonRows, conditions, coverage, elapsed, groupTitle, initial, names, plan, prepare, scenarioKey,
+  comparisonRows, conditions, coverage, elapsed, groupTitle, initial, names, plan, prepare, scenarioKey, submitEvaluation,
   type Benchmark, type Catalogue, type Draft, type Listing, type Provider, type Report,
   type Scope, type Selection, type Summary,
 } from './evaluation.ts'
@@ -152,7 +152,7 @@ function Review({result,selection,request,close,open}:{
   result:Plan; selection:Selection; request:ReturnType<typeof prepare>; close:()=>void; open:OpenReport
 }) {
   const dialog=useRef<HTMLDialogElement>(null)
-  const {key,body}=request
+  const {key}=request
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   const [blocked,block]=useState(false)
@@ -160,20 +160,13 @@ function Review({result,selection,request,close,open}:{
   async function submit() {
     setBusy(true)
     setError('')
-    try {
-      const response=await fetch('/api/evaluations/'+key,{
-        method:'PUT',headers:{'Content-Type':'application/json'},body,
-      })
-      if ([403,404,409,412,422].includes(response.status)) {
-        block(true)
-        setError('本站未接受该配置。请核对权限、可用权重和站点绑定，刷新目录后重选。')
-        return
-      }
-      if (!response.ok || (await response.json()).key!==key) throw Error()
-      open(key)
-    } catch {
-      setError('尚未确认提交结果。请重试原请求，或在评测记录中核对编号 '+key+'。')
-    } finally {setBusy(false)}
+    const reply=await submitEvaluation(request)
+    setBusy(false)
+    if (reply.accepted) return open(key)
+    block(reply.blocked)
+    setError(reply.blocked
+      ? '本次提交受阻。请先按编号核对是否已受理，再检查权限、站点状态和可用配置。'
+      : '尚未确认提交结果。请核对原编号，或使用同一编号重试。')
   }
   return <dialog ref={dialog} onCancel={e=>{e.preventDefault();if (!busy) close()}} aria-labelledby="confirm-title">
     <h2 id="confirm-title">核对{result.full?'完整协议':'本次抽样'}</h2>
@@ -187,10 +180,11 @@ function Review({result,selection,request,close,open}:{
         {c.task} · {groupTitle(c.group)} · 种子 {c.seed} · {c.count} 回合{c.retain!==null?' · 留存第 '+(c.retain+1)+' 回合':''}
       </p>)}
     </div>
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error}<br/>评测编号 <code>{key}</code></p>}
     <div className="controls">
       <button className="quiet" disabled={busy} onClick={close}>返回修改</button>
-      <button disabled={busy || blocked} onClick={submit}>{busy?'提交中…':error && !blocked?'重试原请求':'确认提交 '+number(result.episodes)+' 个回合'}</button>
+      {error && <button className="quiet" disabled={busy} onClick={()=>open(key)}>按编号核对</button>}
+      {!blocked && <button disabled={busy} onClick={submit}>{busy?'提交中…':error?'重试原请求':'确认提交 '+number(result.episodes)+' 个回合'}</button>}
     </div>
   </dialog>
 }
