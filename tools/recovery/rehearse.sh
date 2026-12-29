@@ -66,7 +66,7 @@ for side in "" 2; do
         --mount "type=bind,src=$WEED,dst=/weed,readonly" \
         --mount "type=bind,src=$nvme/s3$side.json,dst=/s3.json,readonly" \
         "$python" /weed server -dir=/data -ip="sea$side" -ip.bind=0.0.0.0 -s3 -s3.config=/s3.json \
-        -s3.iam=false -master.volumeSizeLimitMB=32 -volume.max=150)")
+        -s3.iam=false -master.volumeSizeLimitMB=32 -volume.max=224)")
 done
 mounts=()
 for dir in apps workers contracts src tests tools; do

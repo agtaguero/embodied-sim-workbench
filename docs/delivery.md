@@ -306,7 +306,7 @@ python -m tools.delivery "$SITE" auto
 
 #### 值守命令
 
-[存储维护入口](../tools/delivery/storage.py)只控制准入和审计，不发起存储停启。私有站点 JSON 使用同一 `site` 与 `records`。在 `storage` 中登记原实例 UID `instance`、已核实的服务配置摘要 `service`、`volume.path` 和 `volume.identity`、`endpoint`、暂存桶 `stage`、正式桶 `bucket`、观测命令数组 `observe`。用 `sample` 固定受保护版本的 `project`、`version`、清单摘要 `manifest` 和成员下标 `index`。设置 `PG_DSN`，复查时 `WB_STORAGE_READER` 指向只含 `accessKey` 与 `secretKey` 的受限文件，须能列举和读取两桶及相关分段。
+[存储维护入口](../tools/delivery/storage.py)只控制准入和审计，不发起存储停启。私有站点 JSON 使用同一 `site` 与 `records`。在 `storage` 中登记原实例 UID `instance`、已核实的服务配置摘要 `service`、`volume.path` 和 `volume.identity`、`endpoint`、暂存桶 `stage`、正式桶 `bucket`、最终对象键前缀 `prefix` 和观测命令数组 `observe`。恢复站点须与核准的 `s3.stage`、`s3.final` 和 `s3.prefix` 一致。无前缀时可省略，暂存键始终不加前缀。用 `sample` 固定受保护版本的 `project`、`version`、清单摘要 `manifest` 和成员下标 `index`。设置 `PG_DSN`，复查时 `WB_STORAGE_READER` 指向只含 `accessKey` 与 `secretKey` 的受限文件，须能列举和读取两桶及相关分段。
 
 1. 用唯一 ID 依次执行 `python -m tools.delivery.storage "$SITE" drain --operation "$OP"` 和同形式的 `close`。暂停自动发布，持久记录维护归属。恢复点占用、尚有实例、未释放任务、分段、未决对象、回收或授权未到期时不能交接。只在交接前且原实例健康时允许 `defer` 撤回。
 2. 由独立的站点观测命令核对实际卷、唯一实例、就绪和可写性，返回原样的 `target` 与 `context`、实测 `instance` 和证据。交接还要求请求和分段均已排空、元数据写回已确认。缺证据则 `handoff --attended` 拒绝交接。人工维护后 `reopen --attended` 要求不同的新实例、旧实例确已停止、正常关闭及无重放证据、绑定核对、隔离写入和越权拒绝均通过。核对字段见[维护测试](../tests/integration/requests/test_site_storage.py)，测试夹具不能作为现场观测。

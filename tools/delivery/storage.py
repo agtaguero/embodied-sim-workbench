@@ -13,6 +13,7 @@ from tools.delivery.release import run_check
 from workbench.access import Conflict
 from workbench.execution import gates
 from workbench.storage.capacity import digest, identity, load, save
+from workbench.storage.content import ObjectLocation
 from workbench.storage.objects import Objects, object_key
 
 
@@ -324,7 +325,8 @@ def client(config):
             retries={"max_attempts": 0},
         ),
     )
-    return Objects(None, reader, config["stage"], config["bucket"])
+    location = ObjectLocation.from_site(dict(config, final=config["bucket"]))
+    return Objects(None, reader, **location.model_dump())
 
 
 def main():

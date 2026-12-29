@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from contextlib import contextmanager
 from hashlib import sha256
 
 from psycopg import sql
@@ -305,6 +306,32 @@ def rebuild(db, folder, meta, point):
             raise ValueError("restored table, identity or privilege mismatch")
         if db.execute("SELECT 1 FROM instances").fetchone():
             raise ValueError("restored stale authorization")
+
+
+@contextmanager
+def publication_journal(db):
+    """A fresh target cannot resume uploads from the source S3 instance.
+
+    The publisher uses unqualified journal names. Only this connection sees the
+    temporary tables, and no transaction stays open during object transfers.
+    Interrupted restores require a fresh target. The dump's public rows remain
+    intact for comparison, including historical consumed upload IDs.
+    """
+    previous = db.execute("SHOW search_path").fetchone()["search_path"]
+    with db.transaction():
+        db.execute("CREATE TEMP TABLE transfers (LIKE public.transfers INCLUDING ALL)")
+        db.execute("CREATE TEMP TABLE parts (LIKE public.parts INCLUDING ALL)")
+        db.execute("""ALTER TABLE pg_temp.parts ADD FOREIGN KEY (object_key)
+                    REFERENCES pg_temp.transfers (object_key) ON DELETE CASCADE""")
+        db.execute("SET search_path TO pg_temp, public")
+    try:
+        yield
+        if db.execute("SELECT FROM pg_temp.transfers LIMIT 1").fetchone() is not None:
+            raise ValueError("incomplete recovery publication")
+    finally:
+        with db.transaction():
+            db.execute("SELECT set_config('search_path', %s, false)", (previous,))
+            db.execute("DROP TABLE pg_temp.parts, pg_temp.transfers")
 
 
 def notice(db, operation, issue, *, point=None, data=None, success=False):

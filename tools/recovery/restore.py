@@ -270,7 +270,8 @@ class Recovery:
             postgres.rebuild(
                 db, self.vault.folder("hdd", self.point), self.index["database"], self.point
             )
-            installed = self.materialize(db)
+            with postgres.publication_journal(db):
+                installed = self.materialize(db)
             if postgres.compare_set(db) != self.index["database"]["check"]:
                 raise ValueError("database changed during restore")
             if self.index["scope"] == "daily":

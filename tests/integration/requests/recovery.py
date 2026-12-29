@@ -1119,3 +1119,65 @@ def test_multipart_readback_and_elapsed(pair, site, monkeypatch):
             )
         )
     )
+
+
+def test_daily_restore_preserves_consumed_source_checkpoint(pair, site, monkeypatch):
+    from workbench.storage.objects import PART_SIZE
+
+    data = b"j" * PART_SIZE + b"last"
+    member = upload(data).manifest.members[0]
+    key = object_key("lab", "consumed", upload(data).manifest.digest(), 0)
+
+    # Prior publishers read back a completed upload without clearing its checkpoint.
+    def read_only(self, db, key, member, output=None):
+        return self.read(key, member, output)
+
+    def checkpoint(db):
+        return db.execute(
+            """SELECT * FROM transfers JOIN parts USING (object_key)
+            WHERE object_key=%s ORDER BY part_no""",
+            (key,),
+        ).fetchall()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Objects, "confirmed", read_only)
+        send(site, "consumed", data)
+    with pair.db.session() as db:
+        saved = checkpoint(db)
+        assert len(saved) == 2 and not site.objects.uploads(key)
+    point = pair.capture("consumed", "daily")
+    pair.recover("consumed", point, monkeypatch)
+    restored = store(pair.target)
+    assert restored.read(key, member) and not restored.uploads(key)
+    with pair.other.session() as db:
+        assert checkpoint(db) == saved
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+        assert db.execute("SELECT available FROM versions WHERE id='consumed'").fetchone()[
+            "available"
+        ]
+
+
+def test_maintenance_reads_restored_prefix(pair, site, monkeypatch):
+    from tools.delivery import storage
+
+    data = b"sample from source"
+    send(site, "protected", data)
+    with pair.db.session() as db:
+        db.execute("UPDATE versions SET grant_until=now() - interval '1 second'")
+    point = pair.capture("maintenance")
+    pair.recover("maintenance", point, monkeypatch)
+    manifest = upload(data).manifest
+    sample = dict(project="lab", version="protected", manifest=manifest.digest(), index=0)
+    settings = pair.target["s3"]
+    monkeypatch.setenv("WB_STORAGE_READER", settings["credentials"])
+    config = dict(endpoint=settings["endpoint"], stage=settings["stage"], bucket=settings["final"])
+    unprefixed = storage.client(config)
+    reader = storage.client(dict(config, prefix=settings["prefix"]))
+    with pair.other.session() as db:
+        assert storage.sample(db, sample, reader)["sha256"] == sha256(data).hexdigest()
+        assert storage.review(db, reader)["consistent"]
+        with pytest.raises(Conflict, match="sample missing"):
+            storage.sample(db, sample, unprefixed)
+        assert not storage.review(db, unprefixed)["consistent"]
+    with pytest.raises(ValueError):
+        storage.client(dict(config, prefix="../bad"))
