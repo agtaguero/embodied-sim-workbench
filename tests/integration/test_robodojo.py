@@ -273,7 +273,9 @@ def test_first_action_event_requires_a_verified_post_action_frame(
         step_lim=50,
         obs_manager=SimpleNamespace(collect_freq=25, collect_interval=10),
         seed_manager=SimpleNamespace(
-            seed_info={3: dict(scene_layout=layout)}, get_seeds=lambda max_count: [3]
+            seed_info={3: dict(scene_layout=layout)},
+            get_seeds=lambda max_count: [3],
+            get_seed_scene_info=pytest.fail,
         ),
         reset=lambda seed: None,
         sim=SimpleNamespace(physics_dt=0.004, _sim_step_counter=301),
@@ -286,3 +288,60 @@ def test_first_action_event_requires_a_verified_post_action_frame(
         dojo._episode(env, case, client, tmp_path, "fixture")
     assert events == ([("first-action", 3)] if clock == 311 else [])
     np.testing.assert_array_equal(targets, client.actions[: len(targets)])
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_reset_adapts_only_known_material_aliases_and_restores_reader(tmp_path, abort):
+    wrong = "$Robodojo_ASSETS/Material/"
+    right = "$RoboDojo_ASSETS/Material/"
+    train = "Garment/train/Leather020_1K_JPG.usd"
+    test = "Garment/test/Fabric045_1K_JPG.usd"
+    fluid = "Fluid/Linen_Blue.mdl"
+    others = [
+        right + train,
+        "$ROBODOJO_ASSETS/Material/" + train,
+        "other/" + wrong + train,
+        wrong + "Garment/train/../test/Fabric045_1K_JPG.usd",
+        wrong + train + ".bak",
+        wrong + fluid,
+        None,
+    ]
+    data = {
+        "Garment": {
+            "Top_Long": [
+                {"visual": {"visual_usd_path": path}}
+                for path in [wrong + train, wrong + test, *others]
+            ]
+        },
+        "Fluid": {"water": [{"visual": {"visual_mdl_path": wrong + fluid}}]},
+        "Rigid": {"box": [{"visual": {"visual_usd_path": wrong + train}}]},
+    }
+    path = tmp_path / "scene.json"
+    path.write_text(json.dumps(data))
+    checksum = dojo.digest(path.read_bytes())
+
+    def read(index):
+        assert index == 3
+        return json.loads(path.read_bytes())
+
+    manager = SimpleNamespace(get_seed_scene_info=read)
+    scenes = []
+
+    def reset(*, seed):
+        scenes.append(manager.get_seed_scene_info(seed[0]))
+        if abort:
+            raise RuntimeError("native reset")
+
+    env = SimpleNamespace(seed_manager=manager, reset=reset)
+    if abort:
+        with pytest.raises(RuntimeError, match="native reset"):
+            dojo._reset(env, [3])
+    else:
+        dojo._reset(env, [3])
+    assert manager.get_seed_scene_info is read
+    assert dojo.digest(path.read_bytes()) == checksum and read(3) == data
+    (scene,) = scenes
+    paths = [entry["visual"]["visual_usd_path"] for entry in scene["Garment"]["Top_Long"]]
+    assert paths == [right + train, right + test, *others]
+    assert scene["Fluid"]["water"][0]["visual"]["visual_mdl_path"] == right + fluid
+    assert scene["Rigid"] == data["Rigid"]
