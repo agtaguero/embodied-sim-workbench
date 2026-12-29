@@ -510,3 +510,62 @@ def test_migrate_v8_with_existing_dispatch_and_rollback_an_unsafe_attempt(site, 
         assert db.execute("SELECT count(*) AS n FROM evaluation_runs").fetchone()["n"] == 0
         [row] = queue.listing(db, site.project, site.tokens["owner"], 100, 1)
         assert row["run_id"] == "existing" and row["evaluation_key"] is None
+
+
+def test_select_native_batch_scope_from_current_receipt(site, installed, tmp_path, monkeypatch):
+    from apps.web.gateway import gateway
+
+    from .test_scheduler import trial_api
+
+    with site.db.session() as db:
+        job, binding, cfg = live(site, installed, db)
+        batch = native(tmp_path, binding, cfg)
+        submit(site, tmp_path, batch, "sealed")
+        free(db, job, "succeeded")
+        db.execute("INSERT INTO project_members VALUES (%s,'operator','owner')", (site.project,))
+        db.execute(
+            """INSERT INTO protection_checks
+            (project,version_id,epoch,sha256,point,checked_at)
+            SELECT project,id,protection_epoch,sha256,'daily',now()
+            FROM versions WHERE project=%s AND id='sealed'""",
+            (site.project,),
+        )
+
+    def state():
+        rows = site.call("GET", "protection")["versions"]
+        (row,) = (r for r in rows if r["version_id"] == "sealed")
+        return row["scope"], row["epoch"], row["state"]
+
+    path = f"runs/{binding.run_id}/protection"
+    ref = batch.results[0].source.version.model_dump()
+    body = dict(version=ref, epoch=0, scope="full")
+    assert state() == ("evidence", 0, "protected")
+    for who in ("reader", "editor", "worker"):
+        site.call("PUT", path, body, who=who, code=403)
+    site.call("PUT", "runs/wrong/protection", body, code=409)
+    site.call("PUT", path, dict(body, version=dict(ref, sha256="0" * 64)), code=409)
+    site.call("PUT", path, dict(body, version=installed.recipe.model_dump()), code=409)
+    site.call("PUT", path, dict(body, scope="other"), code=422)
+    origin = "http://127.0.0.1:8111"
+    app = trial_api(site, installed, monkeypatch, tmp_path)
+    with (
+        TestClient(app, headers={"Authorization": "Bearer local"}) as upstream,
+        TestClient(
+            gateway(upstream, origin, tmp_path, tmp_path, "testclient"),
+            base_url=origin,
+            headers={"Origin": origin},
+        ) as web,
+    ):
+        url = "/api/" + path
+        assert web.put(url, json=body, headers={"Origin": "https://example.org"}).status_code == 403
+        assert web.put(url, json=body).raise_for_status().json() == ref
+        assert state() == ("full", 1, "pending")
+        assert web.put(url, json=dict(body, scope="none")).status_code == 409
+        assert state() == ("full", 1, "pending")
+        assert (
+            web.put(url, json=dict(body, scope="evidence", epoch=1)).raise_for_status().json()
+            == ref
+        )
+        assert state() == ("evidence", 2, "pending")
+        assert web.put(url, json=dict(body, scope="none", epoch=2)).raise_for_status().json() == ref
+        assert state() == ("none", 3, "unprotected")

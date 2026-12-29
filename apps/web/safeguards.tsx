@@ -1,6 +1,6 @@
 import {createContext, useContext, useEffect, useState, type ReactNode} from 'react'
 import {read, type Version} from './run.ts'
-import {backupAge, counts, receipt, states, type Report, type Receipt} from './protection.ts'
+import {backupAge, batchChoices, counts, receipt, scopes, states, type Report, type Receipt, type Scope} from './protection.ts'
 
 type Summary = Report & {totals: ReturnType<typeof counts>}
 type State = {report?: Summary; failed: boolean; refresh: () => void}
@@ -46,9 +46,56 @@ export function ReceiptLine({version, selected}: {version:Version; selected?:boo
   return row ? <Checked row={row}/> : <small>{failed || report ? '保护状态待核实' : '正在读取保护记录…'}</small>
 }
 
+export function BatchProtection({version,runId,evaluation}: {version:Version; runId:string; evaluation:boolean}) {
+  const {report,refresh}=useProtection()
+  const row=receipt(report,version)
+  const choices=batchChoices(row,evaluation)
+  const [intent,plan]=useState<{epoch:number;scope:Scope}>()
+  const [busy,pending]=useState(false)
+  const [message,notify]=useState('')
+  const scope=intent && intent.epoch===row?.epoch && choices.includes(intent.scope) ? intent.scope : undefined
+  async function confirm() {
+    if (!row || !scope || busy) return
+    pending(true)
+    try {
+      const updated=await read<Version>('/api/runs/'+encodeURIComponent(runId)+'/protection',{
+        method:'PUT', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({version,scope,epoch:row.epoch}),
+      })
+      if (updated.version_id!==version.version_id || updated.sha256!==version.sha256) throw Error()
+      notify(scope==='none'?'已取消本批选择，已有副本和原件保留。':'已登记，请按最新读回记录核对保护状态。')
+    } catch {
+      notify('未确认本批变更，请核对权限和最新保护记录。')
+    } finally {
+      refresh()
+      plan(undefined)
+      pending(false)
+    }
+  }
+  return <div className="batch-protection">
+    <ReceiptLine version={version}/>
+    {scope ? <>
+      <p>{scope==='full'?'将本批全部附件及所需依赖纳入日常保护，包含录像。':
+        scope==='evidence'?'仅保留本批评测证据。日常保护将不再包含本批普通录像。':
+        '取消本批日常保护选择。已保存的原件和副本仍会保留。'}</p>
+      <div className="controls">
+        <button disabled={busy} onClick={confirm}>确认{scopes[scope]}</button>
+        <button className="mode" disabled={busy} onClick={()=>plan(undefined)}>返回</button>
+      </div>
+    </> : row && choices.length>0 && <div className="controls">
+      {choices.map(option=><button key={option} className="mode" disabled={busy}
+        onClick={()=>{notify('');plan({epoch:row.epoch,scope:option})}}>
+        {option==='none'?'取消保护选择':scopes[option]}
+      </button>)}
+    </div>}
+    {message && <small role="status">{message}</small>}
+  </div>
+}
+
 function Checked({row}: {row: Receipt}) {
   return <span className="receipt">
     <b data-state={row.state}>{states[row.state]}</b>
+    {row.scope && row.scope!=='none' && <small>{scopes[row.scope]}</small>}
     {row.checked_at && <small>核对于 {time(row.checked_at)}</small>}
     {row.reason && <small>{row.reason}</small>}
   </span>

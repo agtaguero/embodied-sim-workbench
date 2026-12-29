@@ -3,14 +3,14 @@ import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
 import {ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
-import {Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
+import {BatchProtection, Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import {Assets} from './assets.tsx'
 import {Benchmarks, Records, EvaluationReport} from './evaluations.tsx'
 import {groupTitle} from './evaluation.ts'
 import './style.css'
 import './evaluation.css'
 
-function Results({result,open}: {open:(id:string)=>void; result: Run['results'][number]}) {
+function Results({result,open,run}: {run:Run; open:(id:string)=>void; result: Run['results'][number]}) {
   const [files, setFiles] = useState<Awaited<ReturnType<typeof resultFiles>>>()
   const [error, setError] = useState('')
   const {version, batch, attachment_state} = result
@@ -30,7 +30,9 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
   return <section className="results">
     <h2>已提交结果 <small>批次 {batch.batch_index+1}</small></h2>
     <p>结果版本 <code>{version.version_id}</code></p>
-    {['ready','hidden'].includes(attachment_state) && <ReceiptLine version={version}/>}
+    {['ready','hidden'].includes(attachment_state) && (run.request.requirements.gpus===1
+      ? <BatchProtection version={version} runId={run.run_id} evaluation={!!run.request.config.evaluation}/>
+      : <ReceiptLine version={version}/>)}
     {files?.notice && <p role="status">{files.notice}</p>}
     {error && <p role="alert">{error}</p>}
     <div className="episodes">{batch.results.map((episode, i) => {
@@ -84,7 +86,7 @@ function RunResults({run,open}:{run:Run;open:(id:string)=>void}) {
       <small>结果批次 {start+1} – {Math.min(start+10,count)} / {count}</small>
       <button disabled={start+10>=count} onClick={()=>move(page+1)}>下一页</button>
     </div>}
-    {run.results.slice(start,start+10).map(r=><Results key={r.version.version_id+':'+r.attachment_state} result={r} open={open}/>)}
+    {run.results.slice(start,start+10).map(r=><Results key={r.version.version_id+':'+r.attachment_state} result={r} open={open} run={run}/>)}
   </>
 }
 

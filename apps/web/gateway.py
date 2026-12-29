@@ -164,6 +164,12 @@ def gateway(client, origin, preview, dist, peer):
     def receipts():
         return proxy("GET", "protection")
 
+    @app.put("/api/runs/{run_id}/protection")
+    async def batch_protection(run_id: Id, request: Request):
+        return await run_in_threadpool(
+            proxy, "PUT", f"runs/{run_id}/protection", **await limited_json(request, 2048)
+        )
+
     @app.get("/api/datasets/{version}")
     def dataset(version: Id, sha256: Sha256):
         return proxy("GET", "datasets/" + version, params={"sha256": sha256})
