@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from functools import lru_cache
+from statistics import fmean, pstdev
 
 from contracts.api import Manifest
 from contracts.api.evaluation import Program
@@ -168,7 +169,11 @@ def checkpoint(key, files):
         if m.path.startswith(prefix)
     )
     norms = [m for m in members if m.path.endswith("/norm_stats.json")]
-    if len(norms) != 1 or len(members) < 2:
+    if (
+        len(norms) != 1
+        or not norms[0].size
+        or not any(m != norms[0] and m.size and "params" in m.path.split("/") for m in members)
+    ):
         raise ValueError("expected one complete model and its normalization")
     return Manifest(members=members), norms[0]
 
@@ -285,3 +290,92 @@ def resolve(site, selection):
     if len(used) != len(selection.profiles) or selection.interactive and len(plans) != 1:
         raise ValueError("unmatched model or invalid priority")
     return plans
+
+
+def native(rows):
+    """Score complete task/seed cells separately from observed episode means."""
+    if not rows:
+        return []
+    key = rows[0]["benchmark"]
+    required = defaultdict(list)
+    conditions = {}
+    for program in programs(key):
+        protocol = program.digest()
+        for case in program.scenarios:
+            task = case.task
+            if key == "robodojo" and case.group == "Generalization":
+                task = task.removesuffix("_random")
+            condition = case.group, case.task, case.seed
+            required[case.group, task, case.seed].append((condition, case.repetitions))
+            conditions[condition] = (protocol, case.repetitions, program.reference_weights)
+
+    models = defaultdict(dict)
+    for row in rows:
+        condition = row["group"], row["task"], row["seed"]
+        known = conditions.get(condition)
+        if not known or (row["protocol"], row["maximum"]) != known[:2]:
+            # Keep historical observations readable without imposing a newer protocol.
+            return []
+        weights = row["weights"].sha256
+        # Only the pinned per-seed mapping establishes that distinct checkpoints
+        # form one RoboDojo policy. Other models must stay separate.
+        model = None if weights == known[2] else weights
+        if condition in models[model]:
+            raise ValueError("duplicate native task result")
+        models[model][condition] = row
+
+    tables = []
+    for model, results in models.items():
+        cells = []
+        for (group, task, seed), parts in required.items():
+            observed = [results[k] for k, _ in parts if k in results]
+            count = sum(n for _, n in parts)
+            valid = sum(r["valid"] for r in observed)
+            # A complete Generalization cell needs both the base and random 25,
+            # even when only one variant was selected by the user.
+            complete = all(k in results and results[k]["valid"] == n for k, n in parts)
+            cells.append(
+                dict(
+                    group=group,
+                    task=task,
+                    seed=seed,
+                    required=count,
+                    valid=valid,
+                    success_rate=sum(r["successes"] for r in observed) / count
+                    if complete
+                    else None,
+                    mean_score=sum(r["score_sum"] for r in observed) / count if complete else None,
+                )
+            )
+        weights = {r["seed"]: r["weights"].sha256 for r in results.values()}
+        filled = sum(c["success_rate"] is not None for c in cells)
+        tables.append(
+            dict(
+                reference=model is None,
+                weights=[dict(seed=s, sha256=h) for s, h in sorted(weights.items())],
+                filled=filled,
+                required=len(cells),
+                complete=filled == len(cells),
+                groups=dimensions(cells),
+                cells=cells,
+            )
+        )
+    return tables
+
+
+def dimensions(cells):
+    """Match RoboDojo's policy_seed_summary: per-seed task means, then mean and population SD."""
+    output = []
+    for name in dict.fromkeys(c["group"] for c in cells):
+        selected = [c for c in cells if c["group"] == name]
+        seeds = defaultdict(list)
+        for cell in selected:
+            if cell["success_rate"] is not None:
+                seeds[cell["seed"]].append(cell)
+        group = dict(group=name, filled=sum(map(len, seeds.values())), required=len(selected))
+        for metric, spread in (("success_rate", "success_std"), ("mean_score", "score_std")):
+            scores = [fmean(c[metric] for c in rows) for rows in seeds.values()]
+            group[metric] = fmean(scores) if scores else None
+            group[spread] = pstdev(scores) if scores else None
+        output.append(group)
+    return output

@@ -58,6 +58,8 @@ class Selection(Contract):
             {(c.group, c.task, c.seed) for c in self.cases}
         ) != len(self.cases):
             raise ValueError("duplicate weight or task")
-        if self.interactive and (len(self.cases) > 1 or self.cases[0].count != 1):
+        if self.interactive and (
+            len(self.profiles) != 1 or len(self.cases) != 1 or self.cases[0].count != 1
+        ):
             raise ValueError("interactive priority is only for a single episode")
         return self

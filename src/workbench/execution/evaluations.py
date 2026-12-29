@@ -1,5 +1,6 @@
 """One transaction per submitted matrix. Results count only committed native observations."""
 
+import json
 from collections import defaultdict
 from hashlib import sha256
 from uuid import uuid4
@@ -7,7 +8,7 @@ from uuid import uuid4
 from contracts.api import CreateRun
 from contracts.artifacts import Batch
 from workbench.access import Conflict, Missing, member
-from workbench.benchmarks.evaluation import resolve
+from workbench.benchmarks.evaluation import native, resolve
 from workbench.execution import queue
 
 
@@ -71,7 +72,7 @@ def listing(db, project, actor, before, limit):
     ).fetchall()
 
 
-def comparison_key(cfg):
+def comparison_key(cfg, outcomes=()):
     # Exclude model, its normalization and launch files, never task/seed, action mapping,
     # benchmark runtime, scene identity, repeat count or start conditions.
     attrs = cfg.model_dump(mode="json")
@@ -85,8 +86,9 @@ def comparison_key(cfg):
     for work in attrs["work"]:
         work["initial_condition"] = work["initial_condition"]["sha256"]
     del attrs["evaluation"]["retain"]
-    import json
-
+    if cfg.evaluation.benchmark == "robotwin":
+        # An identical seed-search rule need not accept the same native scenes.
+        attrs["accepted_seeds"] = [m.native_seed for m in outcomes]
     return sha256(json.dumps(attrs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -94,10 +96,17 @@ def summarize(runs):
     groups = defaultdict(list)
     rows = []
     for item, cfg, outcomes in runs:
-        case = cfg.evaluation.scenario
-        if len(outcomes) > len(cfg.work) or any(m is None for m in outcomes):
-            raise Conflict("invalid stored native measurement")
         valid = len(outcomes)
+        if (
+            not cfg.evaluation
+            or cfg.evaluation.benchmark != item["benchmark"]
+            or valid > len(cfg.work)
+            or cfg.evaluation.vectorized
+            and valid not in (0, len(cfg.work))
+            or any(m is None for m in outcomes)
+        ):
+            raise Conflict("invalid stored native measurement")
+        case = cfg.evaluation.scenario
         row = dict(
             **item,
             group=case.group,
@@ -106,14 +115,18 @@ def summarize(runs):
             maximum=case.repetitions,
             weights=cfg.policy.weights,
             protocol=cfg.protocol.sha256,
-            comparison=comparison_key(cfg),
+            comparison=comparison_key(cfg, outcomes),
             requested=len(cfg.work),
             valid=valid,
+            missing=len(cfg.work) - valid,
+            vectorized=cfg.evaluation.vectorized,
+            screened=sum(m.screened or 0 for m in outcomes),
             successes=sum(int(m.success) for m in outcomes),
             score_sum=sum(m.score for m in outcomes),
             seconds=sum(m.seconds for m in outcomes),
         )
         row.update(
+            native_failures=valid - row["successes"],
             success_rate=row["successes"] / valid if valid else None,
             mean_score=row["score_sum"] / valid if valid else None,
         )
@@ -133,11 +146,15 @@ def summarize(runs):
                 requested=requested,
                 valid=valid,
                 missing=requested - valid,
+                native_failures=sum(i["native_failures"] for i in items),
                 success_rate=sum(i["successes"] for i in items) / valid if valid else None,
                 mean_score=sum(i["score_sum"] for i in items) / valid if valid else None,
             )
         )
-    return dict(runs=rows, groups=totals)
+    try:
+        return dict(runs=rows, groups=totals, native=native(rows))
+    except ValueError as exc:
+        raise Conflict("invalid native task matrix") from exc
 
 
 def report(db, project, actor, key):
