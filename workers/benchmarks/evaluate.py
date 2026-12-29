@@ -19,6 +19,8 @@ from workers.common.session import (
 def engine(provider):
     if provider == "libero":
         from workers.benchmarks import libero_eval as implementation
+
+        implementation.configure_processes()
     elif provider == "robotwin":
         from workers.benchmarks import robotwin as implementation
     elif provider == "robocasa":

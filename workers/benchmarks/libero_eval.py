@@ -1,6 +1,7 @@
 """LIBERO f78abd68 standalone success-rate protocol with OpenPI Pi 0.5 controls."""
 
 import io
+import multiprocessing
 import re
 from contextlib import ExitStack, closing
 from functools import partial
@@ -19,6 +20,16 @@ SUITES = {
     "libero_goal": "44b9261eb1ee70b251fbf8e6f5533051dc2fd445e3d6b10dfce585d508995a32",
     "libero_10": "a75c9d0cff7892b7f6d227a80fae1daf1e03512bf25c86f5a7709b7146f8ce96",
 }
+
+
+def configure_processes():
+    # Importing LIBERO creates an EGL display in the parent. The simulator must
+    # open its own driver context, including for single-slot SubprocVectorEnv.
+    method = multiprocessing.get_start_method(allow_none=True)
+    if method is None:
+        multiprocessing.set_start_method("spawn")
+    elif method != "spawn":
+        raise RuntimeError("standalone LIBERO requires spawn before EGL initialization")
 
 
 def _task(group, name):

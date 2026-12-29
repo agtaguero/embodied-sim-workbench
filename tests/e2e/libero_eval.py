@@ -106,4 +106,5 @@ if __name__ == "__main__":
     if args.mode == "inputs":
         inputs()
     else:
+        native.configure_processes()
         probe(args.directory, args.index)
