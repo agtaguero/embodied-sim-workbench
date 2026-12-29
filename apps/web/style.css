@@ -110,3 +110,13 @@ textarea:focus {outline:2px solid #00786b}
 .library details {margin-block:12px}
 .library .references {font-size:14px; max-height:150px; overflow-y:auto; color:#52666a}
 .library .record em {display:inline-block}
+
+.safeguards .grid {grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr))}
+.receipt-row {display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); align-items:center; gap:16px; padding:16px 0; border-top:1px solid #e1e9e9}
+.receipt-row code {display:block; font-size:12px; color:#5b7074; margin-top:4px}
+.receipt {display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; margin-block:6px; font-size:14px}
+[data-state=protected] {color:#006d63}
+[data-state=pending] {color:#88510b}
+[data-state=incomplete] {color:#a33a25}
+[data-state=unprotected] {color:#52666a}
+@media(max-width:600px){.receipt-row {grid-template-columns:1fr; gap:4px}}

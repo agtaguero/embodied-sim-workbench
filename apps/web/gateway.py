@@ -113,6 +113,10 @@ def gateway(client, origin, preview, dist, peer):
     def datasets():
         return proxy("GET", "datasets")
 
+    @app.get("/api/protection")
+    def receipts():
+        return proxy("GET", "protection")
+
     @app.get("/api/datasets/{version}")
     def dataset(version: Id, sha256: Sha256):
         return proxy("GET", "datasets/" + version, params={"sha256": sha256})

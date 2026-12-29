@@ -3,6 +3,7 @@ import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
 import {outcome, taskName, read, memberUrl, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
+import {Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import './style.css'
 
 function Results({result,open}: {open:(id:string)=>void; result: Run['results'][number]}) {
@@ -23,6 +24,7 @@ function Results({result,open}: {open:(id:string)=>void; result: Run['results'][
   return <section className="results">
     <h2>已提交结果 <small>批次 {batch.batch_index+1}</small></h2>
     <p>结果版本 <code>{version.version_id}</code></p>
+    <ReceiptLine version={version}/>
     {error && <p role="alert">{error}</p>}
     <div className="episodes">{batch.results.map((episode, i) => {
       const name = episode.work_id
@@ -162,7 +164,6 @@ function DetailPanel({run, info}: {run: Run; info: Detail}) {
       <code>Job {a.job_name} · {a.job_uid}<br/>Pod {a.pod_uid ?? '等待绑定'}</code>
       {a.log?.map((l,i) => <p className="note" key={i}>{new Date(l.at*1000).toLocaleTimeString()}　{l.role} · {l.event}</p>)}
     </details>)}
-    <p className="note">跨盘保护未启用 · 暂无完整恢复点</p>
   </section>
 }
 
@@ -178,7 +179,7 @@ function Report({url}: {url: string}) {
 
 function App() {
   const [info, setInfo] = useState<Detail>()
-  const [view, setView] = useState<'gpu'|'produce'|'datasets'|'cpu'|'list'>('gpu')
+  const [view, setView] = useState<'gpu'|'produce'|'datasets'|'cpu'|'list'|'protection'>('gpu')
   const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
   const [keep, setKeep] = useState(false)
@@ -241,11 +242,13 @@ function App() {
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
       <span className="site">开发环境</span></div></header>
     <main>
-      {trial?.scheduled && <nav>{(['gpu','produce','datasets','cpu','list'] as const).map((v,i) =>
+      {trial?.scheduled && <nav>{(['gpu','produce','datasets','cpu','list','protection'] as const).map((v,i) =>
         <button key={v} aria-pressed={!id && view===v} onClick={() => {show(''); setView(v)}}>
-          {['新建评测','数据生产','数据集','文件检查','任务列表'][i]}</button>)}</nav>}
+          {['新建评测','数据生产','数据集','文件检查','任务列表','保护与恢复'][i]}</button>)}</nav>}
+      <ProtectionProvider key={id || 'tab:'+view} active={!!id || ['protection','datasets'].includes(view)}>
       {error && <p role="alert">{error}</p>}
       {id && trial?.scheduled ? info && run ? <DetailPanel run={run} info={info}/> : <p>正在查询任务…</p> :
+       view==='protection' ? <Protection/> :
        view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show}/> : view==='list' ? <History open={show}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
        <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
@@ -281,7 +284,7 @@ function App() {
       </div>
       <p className="note">采用 OpenPI 示例配置，仅用于开发验证。{trial?.scheduled ? '提交后自动排队。' : '由本机编排器手动派发。'}</p></>}
       {id && run?.results.map(r => <Results key={r.version.version_id} result={r} open={show}/>)}
-
+      </ProtectionProvider>
     </main>
   </>
 }
