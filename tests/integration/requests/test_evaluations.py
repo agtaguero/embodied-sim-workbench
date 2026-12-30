@@ -69,7 +69,7 @@ def selection(site):
     profile = site.evaluations[0]
     s = profile.program.scenarios[0]
     return Selection(
-        benchmark="libero",
+        benchmark=profile.program.benchmark,
         binding=site.digest(),
         profiles=(profile.digest(),),
         cases=(Choice(group=s.group, task=s.task, seed=s.seed, count=1),),
@@ -506,10 +506,7 @@ def submit(site, tmp, batch, upload):
         assert site.call("POST", f"uploads/{upload}/commit", who="worker") == expected
 
 
-@pytest.mark.parametrize(("count", "minimum"), [(19, 13824), (20, 24048)])
-def test_workload_memory_threshold_is_enforced_before_and_after_allocation(
-    site, installed, count, minimum
-):
+def assert_memory_threshold(site, installed, count, minimum):
     class Card:
         remaining = minimum - 1
 
@@ -517,8 +514,6 @@ def test_workload_memory_threshold_is_enforced_before_and_after_allocation(
             assert idle
             return self.remaining
 
-    profile = site.call("GET", "benchmarks")["benchmarks"][0]["programs"][0]["profiles"][0]
-    assert profile["minimum_mib"] == 13824 and profile["vectorized_mib"] == 24048
     body = selection(installed)
     choice = body.cases[0].model_copy(update={"count": count})
     site.call("PUT", "evaluations/budget", body.model_copy(update={"cases": (choice,)}))
@@ -533,6 +528,29 @@ def test_workload_memory_threshold_is_enforced_before_and_after_allocation(
             env = {v["name"]: v.get("value") for v in container["env"]}
             assert int(env["MINIMUM_MIB"]) == minimum
         free(db, job, "interrupted")
+
+
+@pytest.mark.parametrize(("count", "minimum"), [(19, 13824), (20, 24048)])
+def test_workload_memory_threshold_is_enforced_before_and_after_allocation(
+    site, installed, count, minimum
+):
+    profile = site.call("GET", "benchmarks")["benchmarks"][0]["programs"][0]["profiles"][0]
+    assert profile["minimum_mib"] == 13824 and profile["vectorized_mib"] == 24048
+    assert_memory_threshold(site, installed, count, minimum)
+
+
+def test_robodojo_preserves_the_bound_profile_and_enforces_the_measured_floor(
+    site, enabled, staged_evaluation
+):
+    install, records, _ = staged_evaluation
+    profile = install(enabled, "robodojo", 0)
+    assert profile.minimum_mib == 22500
+    with evaluation_api(site, enabled, (profile,), records) as candidate:
+        catalog = site.call("GET", "benchmarks")["benchmarks"]
+        dojo = next(item for item in catalog if item["id"] == "robodojo")
+        [entry] = dojo["programs"][0]["profiles"]
+        assert entry["digest"] == profile.digest() and entry["minimum_mib"] == 23040
+        assert_memory_threshold(site, candidate, 1, 23040)
 
 
 def test_full_libero_vector_commits_once_and_cannot_yield_a_partial_prefix(

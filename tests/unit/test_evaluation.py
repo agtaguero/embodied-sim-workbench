@@ -114,7 +114,7 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
     requested = sum(
         int(c["resources"]["requests"]["memory"].removesuffix("Gi")) for c in pod["containers"]
     )
-    required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 22500}[key]
+    required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 23040}[key]
     assert profiles[0].required_mib(vectorized) == required
     stricter = profiles[0].model_copy(update={"minimum_mib": 30000})
     assert stricter.required_mib(vectorized) == 30000
