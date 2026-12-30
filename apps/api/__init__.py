@@ -83,6 +83,25 @@ def create_app(
 
     Auth = Annotated[Callable, Depends(credentials)]
 
+    def authorize_run(db, project, actor, run_id):
+        """An allowed endpoint must not mutate a run outside this installation."""
+        if not site or not site.evaluation_only:
+            return
+        member(db, project, actor)
+        row = db.execute(
+            """SELECT r.request FROM runs r JOIN active_bindings a USING (project)
+            WHERE r.project=%s AND r.id=%s AND a.template=%s FOR SHARE OF a""",
+            (project, run_id, site.digest()),
+        ).fetchone()
+        if project != site.inputs.project or not row:
+            raise Denied
+        try:
+            profile = site.profile(CreateRun.model_validate_json(row["request"]))
+        except ValueError as exc:
+            raise Denied from exc
+        if not profile:
+            raise Denied
+
     @app.exception_handler(Denied)
     def denied(request, exc):
         return JSONResponse({"detail": "not authorized"}, 403)
@@ -162,8 +181,10 @@ def create_app(
     def batch_protection(
         project: Id, run_id: Id, body: Annotated[BatchChoice, wire(BatchChoice)], auth: Auth
     ) -> Version:
+        actor = auth()
         with registry.database.session(project, body.version.version_id) as db, db.transaction():
-            return protection.select_batch(db, project, auth(), run_id, body)
+            authorize_run(db, project, actor, run_id)
+            return protection.select_batch(db, project, actor, run_id, body)
 
     @router.put("/uploads/{upload_id}")
     def reserve(
@@ -336,6 +357,7 @@ def create_app(
     def control(project: Id, run_id: Id, action: Literal["pause", "resume", "retry"], auth: Auth):
         actor = auth()
         with registry.database.session() as db, db.transaction():
+            authorize_run(db, project, actor, run_id)
             queue.command(db, (project, run_id), actor, action)
             return queue.status(db, (project, run_id), actor)
 
@@ -350,6 +372,7 @@ def create_app(
     def cancel(project: Id, run_id: Id, auth: Auth) -> Run:
         actor = auth()
         with registry.database.session() as db, db.transaction():
+            authorize_run(db, project, actor, run_id)
             return runs.cancel(db, project, actor, run_id)
 
     assets.mount(router, registry, site, Auth, wire)
