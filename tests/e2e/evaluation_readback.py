@@ -9,6 +9,7 @@ selected layouts against the original environment without mounting its assets.
 
 import argparse
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 from zipfile import ZipFile
@@ -23,7 +24,7 @@ from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
 from workbench.benchmarks import evaluation
 from workbench.execution.batches import check_batch
-from workers.benchmarks import robodojo
+from workers.benchmarks import garment_check, robodojo
 from workers.common.session import canonical
 
 
@@ -236,7 +237,7 @@ def fixed(root, cfg, batches, sources, row, record, original):
     )
 
 
-def dojo_layouts(path, cfg, program):
+def dojo_inventory(path, cfg, program):
     if program.benchmark != "robodojo" or path.resolve() != path.absolute():
         raise ValueError("expected a direct RoboDojo inventory")
     content = path.read_bytes()
@@ -246,10 +247,36 @@ def dojo_layouts(path, cfg, program):
     if manifest.canonical_bytes() != content:
         raise ValueError("noncanonical RoboDojo inventory")
     evaluation.validate_scenes(program, manifest)
-    scenario = cfg.evaluation.scenario
-    prefix = f"{robodojo.LAYOUT_ROOT}/{scenario.seed}/{scenario.task}_"
-    layouts = {m.path: m.sha256 for m in manifest.members if m.path.startswith(prefix)}
-    return tuple(layouts.get(f"{prefix}{i}.json") for i in range(len(cfg.work)))
+    return {m.path: m.sha256 for m in manifest.members}
+
+
+def check_dojo_scene(files, scenario, index, record):
+    name = f"{robodojo.LAYOUT_ROOT}/{scenario.seed}/{scenario.task}_{index}.json"
+    if files.get(name) != record["layout_sha256"]:
+        raise ValueError("different RoboDojo layout")
+    split = garment_check.FOLD.get(scenario.task)
+    if split is None:
+        if "garment" in record:
+            raise ValueError("unexpected garment evidence")
+        return
+    # With just the inventory we can check membership in the correct split.
+    # The actual layout-to-material selection is checked in the live stage.
+    evidence = record.get("garment")
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("material"), str):
+        raise ValueError("missing garment evidence")
+    match = re.fullmatch(r"([A-Za-z0-9]+)_1K_JPG\.usd", evidence["material"])
+    folder = f"Assets/Material/Garment/{split}/"
+    if not match or folder + evidence["material"] not in files:
+        raise ValueError("different garment material")
+    folder += match[1] + "_1K-JPG/"
+    textures = {k: files.get(folder + k) for k in ("BaseColor.jpg", "Roughness.jpg")}
+    if (
+        None in textures.values()
+        or evidence.get("textures") != textures
+        or type(evidence.get("subsets")) is not int
+        or evidence["subsets"] not in (0, 2)
+    ):
+        raise ValueError("invalid garment textures or face subsets")
 
 
 def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
@@ -290,7 +317,7 @@ def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
         or {p.role for p in cfg.participants} != {"benchmark", "policy"}
     ):
         raise ValueError("different evaluation protocol or layout")
-    layouts = dojo_layouts(inventory, cfg, program) if inventory else None
+    scene_files = dojo_inventory(inventory, cfg, program) if inventory else None
     history = ()
     sources = {}
     receipts = []
@@ -335,8 +362,8 @@ def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
                     and record.get("assets") == robodojo.ASSETS
                 ):
                     raise ValueError("different RoboDojo revision")
-                if layouts is not None and layouts[source.episode] != record["layout_sha256"]:
-                    raise ValueError("different RoboDojo layout")
+                if scene_files is not None:
+                    check_dojo_scene(scene_files, plan.scenario, source.episode, record)
             m = row.measurement
             movie(root / (row.work_id + ".mp4"), cfg, m.frame_count)
             if source.episode == plan.retain:

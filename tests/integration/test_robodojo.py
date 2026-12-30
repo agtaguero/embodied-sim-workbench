@@ -2,14 +2,52 @@
 
 import json
 import sys
+from hashlib import sha256
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from e2e import robodojo as simulator
 
+from tools import robodojo_assets as assets
 from workers.benchmarks import robodojo as dojo
 from workers.benchmarks.garment_check import selection, validate_garment
+
+
+def test_overlay_receipt_is_recoverable_only_for_the_exact_tree(tmp_path, monkeypatch):
+    # Synthetic payloads exercise the offline path checks without importing USD.
+    data = b"layer"
+    checksum = sha256(data).hexdigest()
+    monkeypatch.setattr(assets, "DERIVED", dict.fromkeys(assets.SOURCES, checksum))
+    monkeypatch.setattr(assets, "LOCAL", checksum)
+    monkeypatch.setattr(assets, "MDL_FILES", dict.fromkeys(assets.MDL_FILES, checksum))
+    root = tmp_path / "output"
+    names = set(assets.layers()) | {f"{assets.STAND}/Base/{key}" for key in assets.MDL_FILES}
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    receipt = assets.inventory(root)
+    assert [r["path"] for r in receipt] == sorted(names)
+    assert len(receipt) == 16 and {r["sha256"] for r in receipt} == {checksum}
+    layout = root / dojo.LAYOUT_ROOT / "0/fold_clothes_0.json"
+    layout.parent.mkdir(parents=True)
+    layout.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="unexpected overlay entry"):
+        assets.inventory(root)
+    layout.unlink()
+    for folder in layout.parents:
+        if folder.name == "Assets":
+            break
+        folder.rmdir()
+    path = root / assets.STAND / "object.usd"
+    path.write_bytes(b"Layer")
+    with pytest.raises(ValueError, match="wrong derivative"):
+        assets.inventory(root)
+    path.unlink()
+    path.symlink_to(root / sorted(names)[0])
+    with pytest.raises(ValueError, match="unexpected overlay entry"):
+        assets.inventory(root)
 
 
 def test_probe_rejects_successful_exit_without_a_fresh_report(tmp_path, monkeypatch):
