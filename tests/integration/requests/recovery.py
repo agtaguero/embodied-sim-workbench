@@ -276,21 +276,31 @@ def states(site):
         return {row["version_id"]: row["state"] for row in summary(db, site.project)["versions"]}
 
 
-def test_daily_snapshot_guard(site, pair, monkeypatch):
+def test_daily_snapshot_guard(site, pair, monkeypatch, tmp_path):
     from psycopg import errors
     from psycopg.conninfo import make_conninfo
 
     from tools.recovery import postgres
 
     password = uuid4().hex
+    credential = tmp_path / "receipts"
+    credential.write_text(uuid4().hex)
+    credential.chmod(0o600)
+    monkeypatch.setenv("PG_RECEIPT_PASSWORD_FILE", str(credential))
     for database in (pair.db, pair.other):
         with database.session() as db:
             db.execute(
                 sql.SQL("CREATE ROLE wb_backup LOGIN PASSWORD {}").format(sql.Literal(password))
             )
+            db.execute(
+                sql.SQL("CREATE ROLE wb_receipts LOGIN PASSWORD {}").format(
+                    sql.Literal(credential.read_text())
+                )
+            )
     script = Path(postgres.__file__).with_name("backup.sql").read_text()
     with pair.db.session() as db:
         db.execute(script)
+        db.execute("UPDATE recovery_state SET max_age_seconds=1")
     send(site, "protected", b"daily")
     pair.source["snapshot_guard"] = "wb_snapshot_guard"
     with pytest.raises(ValueError, match="backup role"):
@@ -302,11 +312,40 @@ def test_daily_snapshot_guard(site, pair, monkeypatch):
             db.execute("UPDATE public.versions SET protected=false")
         with pytest.raises(errors.InsufficientPrivilege):
             db.execute("UPDATE public.recovery_state SET verified_point='forged'")
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("UPDATE public.recovery_state SET database_at=now(),issue=NULL")
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("INSERT INTO public.protection_checks DEFAULT VALUES")
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("UPDATE public.protection_checks SET reason=NULL,checked_at=now()")
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("SELECT public.wb_notice('faked',NULL,now(),'[]')")
+        with postgres.receipts(db, pair.source) as writer:
+            with pytest.raises(errors.InsufficientPrivilege):
+                writer.execute("SELECT public.wb_pin('forged',1)")
+            with pytest.raises(errors.InsufficientPrivilege):
+                writer.execute("SELECT operation FROM public.recovery_state")
+            with pytest.raises(errors.InsufficientPrivilege):
+                writer.execute("UPDATE public.protection_checks SET reason=NULL")
+            with pytest.raises(errors.RaiseException, match="changed recovery operation"):
+                writer.execute("SELECT public.wb_notice('unbound',NULL,now(),'[]')")
+        with pytest.raises(RuntimeError, match="age policy"):
+            postgres.pin(db, "backup-" + uuid4().hex + ":other", 86400, guarded=True)
         with pytest.raises(errors.ObjectNotInPrerequisiteState):
             db.execute("UPDATE public.wb_snapshot_guard SET reserved=0")
         with pytest.raises(ValueError, match="table locks"):
             postgres.check_guard(db, postgres.tables(db), locked=True)
     with pair.db.session() as db:
+        db.execute("GRANT UPDATE(checked_at) ON protection_checks TO wb_receipts")
+        with pytest.raises(ValueError, match="backup grants"):
+            backup.snapshot(pair.source, "writer", "daily")
+        db.execute("REVOKE UPDATE(checked_at) ON protection_checks FROM wb_receipts")
+        db.execute("GRANT EXECUTE ON FUNCTION wb_notice(text,text,timestamptz,jsonb) TO wb_backup")
+        with pytest.raises(ValueError, match="backup role"):
+            backup.snapshot(pair.source, "forge", "daily")
+        db.execute(
+            "REVOKE EXECUTE ON FUNCTION wb_notice(text,text,timestamptz,jsonb) FROM wb_backup"
+        )
         db.execute("GRANT UPDATE(state) ON versions TO wb_backup")
         with pytest.raises(ValueError, match="backup grants"):
             backup.snapshot(pair.source, "broad", "daily")
@@ -367,6 +406,19 @@ def test_daily_snapshot_guard(site, pair, monkeypatch):
                 "issue": "mismatch",
                 "verified_point": remaining,
             }
+    backup.snapshot(pair.source, "pending", "daily")
+    with postgres.connect() as db, postgres.receipts(db, pair.source) as writer:
+        op = db.execute("SELECT operation FROM recovery_state").fetchone()["operation"]
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("SELECT public.wb_notice(%s,NULL,now(),'[]')", (op,))
+        with pytest.raises(errors.RaiseException, match="changed recovery operation"):
+            writer.execute("SELECT public.wb_notice(%s,NULL,now(),'[]')", (op + "x",))
+        with pytest.raises(errors.RaiseException, match="invalid snapshot boundary"):
+            writer.execute("SELECT public.wb_notice(%s,NULL,'infinity','[]')", (op,))
+    site.call("PUT", "versions/protected/protection?enabled=false")
+    site.call("PUT", "versions/protected/protection?enabled=true")
+    backup.copy(pair.source, "pending")
+    assert states(site) == {"protected": "pending"}
 
 
 def test_two_disk_daily_supplement(site, pair, monkeypatch):

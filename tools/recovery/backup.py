@@ -80,7 +80,10 @@ def snapshot(config, point, scope):
         raise ValueError("invalid protection scope")
     records = Records(config["records"])
     marker = records.root / "recovery.json"
-    operation = "backup-" + uuid4().hex
+    guarded = config.get("snapshot_guard") is not None
+    if guarded and scope != "daily":
+        raise ValueError("invalid daily backup guard")
+    operation = "backup-" + uuid4().hex + (":" + name(point) if guarded else "")
     status = dict(
         schema=2,
         phase="pinning",
@@ -92,19 +95,15 @@ def snapshot(config, point, scope):
         exclusive(records),
         records.exclusive(reclaim=True) as state,
         postgres.connect() as db,
+        postgres.receipts(db, config) as writer,
         (source := Source(config, records, db)).vault.lease() as vault,
     ):
         source.idle(state)
-        guard = config.get("snapshot_guard")
-        if guard is not None:
-            if scope != "daily" or guard != "wb_snapshot_guard":
-                raise ValueError("invalid daily backup guard")
-            postgres.check_guard(db, postgres.tables(db))
         status["source"] = source.identity
         if any((vault.root(side) / "points" / point).exists() for side in vault.sides):
             raise ValueError("point name already used")
         save(marker, status)
-        postgres.pin(db, operation, config.get("max_age_seconds"))
+        postgres.pin(db, operation, config.get("max_age_seconds"), guarded=guarded)
         try:
             status["phase"] = "snapshot"
             save(marker, status)
@@ -137,7 +136,7 @@ def snapshot(config, point, scope):
             if storage > config["capacity"]["snapshot"][config.get("hdd", "hdd")]:
                 raise Full("database larger than declared backup peak")
             index["database"], index["business"], snapshots = postgres.capture(
-                db, folder, scope, operation, guarded=guard is not None
+                db, folder, scope, operation, guarded=guarded
             )
             source.check(index)
             sources.bind(config, vault, index, snapshots, required)
@@ -145,7 +144,7 @@ def snapshot(config, point, scope):
             plan = vault.persist(index, "plan.json")
             save(marker, dict(status, phase="copy", plan=plan))
         except Exception as error:
-            postgres.notice(db, operation, issue(error), point=point)
+            postgres.notice(writer, operation, issue(error), point=point)
             raise
         return dict(point=point, scope=scope, plan=plan, boundary=index["database"]["boundary"])
 
@@ -155,6 +154,7 @@ def copy(config, point):
     with (
         exclusive(records),
         postgres.connect() as db,
+        postgres.receipts(db, config) as writer,
         (source := Source(config, records, db)).vault.lease() as vault,
     ):
         with records.exclusive():
@@ -198,13 +198,13 @@ def copy(config, point):
             expected = vault.persist(index, "manifest.json")
         except Exception as error:
             if row["phase"] != "archived":
-                postgres.notice(db, operation, issue(error), point=point, data=index)
+                postgres.notice(writer, operation, issue(error), point=point, data=index)
             raise
         with records.exclusive():
             source.receipt(point, expected, publish=True)
             save(records.root / "recovery.json", dict(row, phase="archived", sha256=expected))
             if fence["operation"] == operation:
-                postgres.notice(db, operation, None, point=point, data=index, success=True)
+                postgres.notice(writer, operation, None, point=point, data=index, success=True)
             source.ledger.release(operation, confirmed=True)
             cleanup(records)
         return report(index, expected)
@@ -217,6 +217,7 @@ def abandon(config, point):
         exclusive(records),
         records.exclusive(),
         postgres.connect() as db,
+        postgres.receipts(db, config) as writer,
         (source := Source(config, records, db)).vault.lease() as vault,
     ):
         row = pending(source, point)
@@ -254,7 +255,7 @@ def abandon(config, point):
                 folder = folders.get(side) or vault.folder(side, point, create=True)
                 save(folder / "abandoned.json", tombstone)
         if fence["operation"] == operation:
-            postgres.notice(db, operation, "abandoned", point=point, success=True)
+            postgres.notice(writer, operation, "abandoned", point=point, success=True)
         source.ledger.release(operation, confirmed=True)
         cleanup(records)
         return dict(point=point, abandoned=True)
@@ -301,41 +302,38 @@ def audit(config, point, expected):
     with (
         exclusive(records),
         postgres.connect() as db,
+        postgres.receipts(db, config) as writer,
         (source := Source(config, records, db)).vault.lease() as vault,
     ):
         with records.exclusive(reclaim=True) as state:
             source.idle(state)
             source.receipt(point, expected)
-            guarded = config.get("snapshot_guard") is not None
-            if guarded:
-                if config["snapshot_guard"] != "wb_snapshot_guard":
-                    raise ValueError("invalid daily backup guard")
-                postgres.check_guard(db, postgres.tables(db))
         try:
             return _verify(vault, point, expected)
         except Exception as error:
             code = issue(error)
-            with records.exclusive(reclaim=True), db.transaction():
-                if not db.execute(
+            with records.exclusive(reclaim=True), writer.transaction():
+                if writer is not db:
+                    writer.execute(
+                        "SELECT public.wb_invalidate_point(%s,%s,%s)",
+                        (source.identity["origin"], point, code),
+                    )
+                elif not db.execute(
                     """SELECT 1 FROM recovery_state WHERE origin::text=%s
                     AND operation IS NULL AND hold IS NULL FOR UPDATE""",
                     (source.identity["origin"],),
                 ).fetchone():
                     raise ValueError("database changed during audit") from error
-                db.execute(
-                    "UPDATE protection_checks SET reason=%s,checked_at=clock_timestamp() WHERE point=%s",
-                    (code, point),
-                )
-                db.execute("UPDATE recovery_state SET issue=%s", (code,))
-                if guarded:
-                    db.execute(
-                        "SELECT public.wb_invalidate_point(%s::uuid, %s::text)",
-                        (source.identity["origin"], point),
-                    )
                 else:
                     db.execute(
-                        "UPDATE recovery_state SET verified_point=NULL WHERE verified_point=%s",
-                        (point,),
+                        """UPDATE protection_checks SET reason=%s,checked_at=clock_timestamp()
+                        WHERE point=%s""",
+                        (code, point),
+                    )
+                    db.execute(
+                        """UPDATE recovery_state SET issue=%s,verified_point=
+                        CASE WHEN verified_point=%s THEN NULL ELSE verified_point END""",
+                        (code, point),
                     )
             raise
 
