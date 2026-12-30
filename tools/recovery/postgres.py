@@ -5,9 +5,11 @@ import subprocess
 from collections import defaultdict
 from contextlib import contextmanager
 from hashlib import sha256
+from pathlib import Path
 
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.types.json import Jsonb
 
 from contracts.api import CreateRun, Manifest
 from contracts.api.evaluation import Choice, Selection
@@ -308,10 +310,16 @@ def inventory(db, scope):
     )
 
 
-def pin(db, operation, max_age):
+def pin(db, operation, max_age, *, guarded=False):
     with db.transaction():
         db.execute("SET LOCAL lock_timeout='10s'")
         db.execute("SELECT pg_advisory_xact_lock(581672)")
+        if guarded:
+            if not db.execute(
+                "SELECT public.wb_pin(%s,%s) AS acquired", (operation, max_age)
+            ).fetchone()["acquired"]:
+                raise RuntimeError("busy or unexpected backup age policy")
+            return
         if not db.execute(
             """UPDATE recovery_state SET operation=%s,max_age_seconds=%s,
             issue='copy' WHERE operation IS NULL AND hold IS NULL""",
@@ -333,14 +341,23 @@ def check_guard(db, names, *, locked=False):
     """Only the empty, non-updatable view in backup.sql may supply the table locks."""
     with db.transaction():
         db.execute("SET LOCAL search_path = pg_catalog")
-        role = db.execute("""SELECT oid FROM pg_roles r WHERE rolname='wb_backup'
-            AND rolname=session_user AND rolname=current_user
-            AND has_function_privilege(to_regprocedure('public.wb_invalidate_point(uuid,text)'),
-                'EXECUTE') AND NOT
-            (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
-             OR has_schema_privilege('public','CREATE')
-             OR has_database_privilege(current_database(),'CREATE')
-             OR EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid))""").fetchone()
+        role = (
+            db.execute("""SELECT count(*) AS valid FROM pg_roles r
+            WHERE r.rolname IN ('wb_backup','wb_receipts') AND rolcanlogin
+            AND session_user='wb_backup' AND current_user=session_user
+            AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
+                OR has_schema_privilege(r.oid,'public','CREATE')
+                OR has_database_privilege(r.oid,current_database(),'CREATE')
+                OR EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid))
+            AND has_function_privilege(r.oid,to_regprocedure('public.wb_pin(text,bigint)'),
+                'EXECUTE') = (r.rolname='wb_backup')
+            AND has_function_privilege(r.oid,to_regprocedure(
+                'public.wb_notice(text,text,timestamptz,jsonb)'),'EXECUTE') = (r.rolname='wb_receipts')
+            AND has_function_privilege(r.oid,to_regprocedure(
+                'public.wb_invalidate_point(uuid,text,text)'),'EXECUTE') = (r.rolname='wb_receipts')
+            """).fetchone()["valid"]
+            == 2
+        )
         view = db.execute("""SELECT pg_get_viewdef(c.oid) AS body FROM pg_class c
             WHERE relnamespace='public'::regnamespace AND relname='wb_snapshot_guard'
             AND relkind='v' AND reloptions IS NULL AND pg_relation_is_updatable(c.oid,true)=0
@@ -354,29 +371,17 @@ def check_guard(db, names, *, locked=False):
         if not role or not view or " ".join(view["body"].split()) != expected + ";":
             raise ValueError("unexpected backup role or guard view")
         # Check effective rights, including grants on individual columns.
-        columns = db.execute("""SELECT relname,attname,
-            has_column_privilege(c.oid,a.attnum,'INSERT') AS addable,
-            has_column_privilege(c.oid,a.attnum,'UPDATE') AS editable
-            FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
-            WHERE relnamespace='public'::regnamespace AND relkind IN ('r','p')
-            AND attnum>0 AND NOT attisdropped""").fetchall()
-        allowed = {
-            "recovery_state": {"operation", "max_age_seconds", "issue", "database_at"},
-            "protection_checks": {"epoch", "sha256", "point", "checked_at", "reason"},
-        }
-        if (
-            any(
-                row["addable"] != (row["relname"] == "protection_checks")
-                or row["editable"] != (row["attname"] in allowed.get(row["relname"], ()))
-                for row in columns
-            )
-            or db.execute("""SELECT 1 AS forbidden FROM pg_class c
-            WHERE relnamespace='public'::regnamespace
-            AND ((relkind IN ('r','p') AND (NOT has_table_privilege(c.oid,'SELECT')
-                OR has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')))
-            OR (relkind='S' AND (NOT has_sequence_privilege(c.oid,'SELECT')
-                OR has_sequence_privilege(c.oid,'USAGE,UPDATE'))))""").fetchone()
-        ):
+        if db.execute("""SELECT 1 AS forbidden FROM pg_class c
+            CROSS JOIN pg_roles r WHERE r.rolname IN ('wb_backup','wb_receipts')
+            AND relnamespace='public'::regnamespace
+            AND ((relkind IN ('r','p') AND (
+                has_table_privilege(r.oid,c.oid,'SELECT') <> (r.rolname='wb_backup')
+                OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')
+                OR (r.rolname='wb_receipts' AND has_any_column_privilege(r.oid,c.oid,'SELECT'))
+                OR has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER')))
+            OR (relkind='S' AND (
+                has_sequence_privilege(r.oid,c.oid,'SELECT') <> (r.rolname='wb_backup')
+                OR has_sequence_privilege(r.oid,c.oid,'USAGE,UPDATE'))))""").fetchone():
             raise ValueError("unexpected backup grants")
         if locked:
             held = db.execute("""SELECT relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
@@ -387,6 +392,48 @@ def check_guard(db, names, *, locked=False):
             if {row["relname"] for row in held} != set(names):
                 raise ValueError("missing backup table locks")
         db.execute("SET LOCAL search_path = pg_catalog, public")
+
+
+@contextmanager
+def receipts(db, config):
+    """Use the same PG peer, with a separate login only for trusted receipt decisions."""
+    guard = config.get("snapshot_guard")
+    if guard is None:
+        yield db
+        return
+    if guard != "wb_snapshot_guard":
+        raise ValueError("invalid daily backup guard")
+    check_guard(db, tables(db))
+    path = Path(os.environ["PG_RECEIPT_PASSWORD_FILE"])
+    if (
+        not path.is_absolute()
+        or path.is_symlink()
+        or not path.is_file()
+        or path.stat().st_mode & 0o077
+    ):
+        raise ValueError("expected private receipt credential")
+    peer = db.info
+    password = path.read_text().rstrip("\n")
+    if not password:
+        raise ValueError("missing receipt credential")
+    dsn = make_conninfo(
+        os.environ["PG_DSN"],
+        user="wb_receipts",
+        password=password,
+        dbname=peer.dbname,
+        host=peer.host,
+        hostaddr=peer.hostaddr or None,
+        port=peer.port,
+    )
+    with Database(dsn).session() as writer:
+        if (
+            writer.info.user != "wb_receipts"
+            or not writer.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname='wb_receipts' AND current_user=rolname AND session_user=rolname"
+            ).fetchone()
+        ):
+            raise ValueError("unexpected receipt role")
+        yield writer
 
 
 def capture(db, folder, scope, operation, *, guarded=False):
@@ -509,6 +556,21 @@ def publication_journal(db):
 
 def notice(db, operation, issue, *, point=None, data=None, success=False):
     """Compare the pinned intent before crediting a copy. Never mark later requests done."""
+    if db.info.user == "wb_receipts":
+        if not operation.endswith(":" + point) or success != (issue in (None, "abandoned")):
+            raise ValueError("invalid guarded backup notice")
+        rows = None
+        if data:
+            rows = Jsonb(
+                [
+                    {k: v[k] for k in ("project", "id", "protection_epoch", "sha256")}
+                    for v in data["business"]["versions"]
+                    if v["protected"]
+                ]
+            )
+        boundary = data["database"]["boundary"]["at"] if data and success else None
+        db.execute("SELECT public.wb_notice(%s,%s,%s,%s)", (operation, issue, boundary, rows))
+        return
     with db.transaction():
         status = db.execute("SELECT * FROM recovery_state FOR UPDATE").fetchone()
         if not status or status["operation"] != operation:
