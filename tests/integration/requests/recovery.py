@@ -300,6 +300,8 @@ def test_daily_snapshot_guard(site, pair, monkeypatch):
     with postgres.connect() as db:
         with pytest.raises(errors.InsufficientPrivilege):
             db.execute("UPDATE public.versions SET protected=false")
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("UPDATE public.recovery_state SET verified_point='forged'")
         with pytest.raises(errors.ObjectNotInPrerequisiteState):
             db.execute("UPDATE public.wb_snapshot_guard SET reserved=0")
         with pytest.raises(ValueError, match="table locks"):
@@ -346,10 +348,25 @@ def test_daily_snapshot_guard(site, pair, monkeypatch):
     with patch.object(postgres, "client", inspect):
         checksum = pair.capture("guarded", "daily")
     assert states(site) == {"protected": "protected"}
-    pair.recover("guarded", checksum, monkeypatch)
+    with monkeypatch.context() as restored:
+        pair.recover("guarded", checksum, restored)
     with pair.other.session() as db:
         assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
         assert db.execute("SELECT FROM public.wb_snapshot_guard").fetchone() is None
+    assert backup.audit(pair.source, "guarded", checksum)["covered"] == 1
+    manifest = Vault(pair.source).folder("hdd", "guarded") / "manifest.json"
+    manifest.write_bytes(b"damaged")
+    for verified, remaining in (("newer", "newer"), ("guarded", None)):
+        with pair.db.session() as db:
+            db.execute("UPDATE recovery_state SET verified_point=%s,issue=NULL", (verified,))
+        with pytest.raises(ValueError):
+            backup.audit(pair.source, "guarded", checksum)
+        assert states(site) == {"protected": "incomplete"}
+        with pair.db.session() as db:
+            assert db.execute("SELECT issue,verified_point FROM recovery_state").fetchone() == {
+                "issue": "mismatch",
+                "verified_point": remaining,
+            }
 
 
 def test_two_disk_daily_supplement(site, pair, monkeypatch):
