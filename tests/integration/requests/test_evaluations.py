@@ -506,6 +506,64 @@ def submit(site, tmp, batch, upload):
         assert site.call("POST", f"uploads/{upload}/commit", who="worker") == expected
 
 
+def test_evaluation_only_rejects_historical_operator_batch(site, installed):
+    from .test_runs import submission
+
+    # A legacy one-GPU operator run and its actual committed batch predate the restriction.
+    cfg = installed.default.config
+    old = installed.default.model_copy(
+        update=dict(
+            config=cfg.model_copy(
+                update=dict(
+                    action_source="operator",
+                    policy=None,
+                    participants=tuple(p for p in cfg.participants if p.role == "benchmark"),
+                )
+            )
+        )
+    )
+    with TestClient(create_app(site.registry, site.tokens.get)) as previous:
+        site.api = previous
+        run = site.call("PUT", "requests/operator", old)
+        binding = Binding(
+            project_id=site.project,
+            run_id=run["run_id"],
+            pod_uid=site.tokens["worker"].uid,
+            attempt_id="previous",
+            config_sha256=run["config_sha256"],
+        )
+        with site.db.session() as db:
+            db.execute("UPDATE runs SET state='running' WHERE id=%s", (binding.run_id,))
+            db.execute(
+                "INSERT INTO instances VALUES (%s,%s,%s,%s,now()+interval '1 hour')",
+                (site.project, binding.run_id, binding.attempt_id, binding.pod_uid),
+            )
+        batch = submission(binding)
+        batch = batch.model_copy(
+            update=dict(checkpoints=tuple(c for c in batch.checkpoints if c.role == "benchmark"))
+        )
+        ref = site.call("PUT", "batches/operator", batch, who="worker")
+        site.stage("operator", b"clip", who="worker")
+        site.call("POST", "uploads/operator/commit", who="worker")
+        path = "runs/" + binding.run_id
+        body = dict(version=ref, scope="full", epoch=0)
+        site.call("PUT", path + "/protection", body)
+        before = site.call("GET", "protection")["versions"]
+        row = next(r for r in before if r["version_id"] == "operator")
+        assert row["scope"] == "full"
+    limited = installed.model_copy(update={"evaluation_only": True})
+    with site.db.session() as db:
+        gates.activate(db, limited, installed.digest())
+    with TestClient(create_app(site.registry, site.tokens.get, site=limited)) as restricted:
+        site.api = restricted
+        for scope in ("none", "full", "evidence"):
+            selection = dict(body, epoch=row["epoch"], scope=scope)
+            site.call("PUT", path + "/protection", selection, code=403)
+        for action in ("actions/pause", "actions/resume", "actions/retry", "cancel"):
+            site.call("POST", path + "/" + action, code=403)
+        assert site.call("GET", "protection")["versions"] == before
+
+
 def test_evaluation_only_binding(site, installed, tmp_path, monkeypatch):
     from unittest.mock import patch
 
@@ -544,6 +602,13 @@ def test_evaluation_only_binding(site, installed, tmp_path, monkeypatch):
             submit(site, tmp_path, batch, "sealed")
             free(db, job, "succeeded")
         assert site.call("GET", "evaluations/session")["groups"][0]["valid"] == 1
+        path = f"runs/{binding.run_id}/protection"
+        body = dict(version=batch.results[0].source.version.model_dump(), epoch=0, scope="full")
+        assert site.call("PUT", path, body) == body["version"]
+        with site.db.session() as db:
+            gates.activate(db, installed, limited.digest())
+            site.call("PUT", path, dict(body, scope="none", epoch=1), code=403)
+            gates.activate(db, limited, installed.digest())
 
     app = trial_api(site, limited, monkeypatch, tmp_path)
     origin = "http://127.0.0.1:8111"
