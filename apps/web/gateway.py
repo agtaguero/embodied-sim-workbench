@@ -1,4 +1,4 @@
-"""Loopback gateway for an isolated single-operator trial. Never proxy arbitrary URLs."""
+"""Loopback gateway for a single-operator site. Never proxy arbitrary URLs."""
 
 import json
 import os
@@ -39,7 +39,9 @@ def startup_template(client):
     return client.get("/trial").raise_for_status().json()
 
 
-def gateway(client, origin, preview, dist, peer):
+def gateway(client, origin, preview, dist, peer, *, environment="development"):
+    if environment not in ("development", "qualification", "live"):
+        raise ValueError("unknown site environment")
     initial = startup_template(client)
     project = initial["project"]
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -83,10 +85,19 @@ def gateway(client, origin, preview, dist, peer):
     @app.get("/api/trial")
     def trial():
         template = current()
+        if template.get("evaluation_only"):
+            return dict(
+                revision=revision(template),
+                scheduled=True,
+                evaluation_only=True,
+                binding=template["binding"],
+                environment=environment,
+            )
         config = template["default"]["config"]
         first = config["work"][0]
         return dict(
             revision=revision(template),
+            environment=environment,
             scheduled=template.get("scheduled", False),
             instruction=first["instruction"],
             seed=first["seed"],
@@ -101,6 +112,8 @@ def gateway(client, origin, preview, dist, peer):
     @app.put("/api/requests/{key}")
     def submit(key: Id, choice: Choice):
         template = current()
+        if template.get("evaluation_only"):
+            raise HTTPException(403, "example not enabled")
         if revision(template) != (choice.revision or revision(initial)):
             raise HTTPException(412, "reload the changed evaluation template")
         return proxy(
@@ -292,4 +305,5 @@ def application():
         Path("/preview"),
         Path("/dist"),
         os.environ["WEB_PEER"],
+        environment=os.environ.get("WEB_ENVIRONMENT", "development"),
     )

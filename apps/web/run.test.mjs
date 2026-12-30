@@ -1,6 +1,13 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {control, releaseAxis, memberUrl, outcome, resultFiles, submission} from './run.ts'
+import {control, releaseAxis, memberUrl, outcome, resultFiles, siteLabel, submission} from './run.ts'
+
+test('site identity and available operations come from the gateway',()=>{
+  assert.equal(siteLabel({environment:'live',evaluation_only:true}),'正式站 · 仅评测')
+  assert.equal(siteLabel({environment:'qualification',evaluation_only:true}),'验收站 · 仅评测')
+  assert.equal(siteLabel({environment:'development'}),'开发环境')
+  assert.equal(siteLabel({}),'站点待确认')
+})
 
 test('submission retries keep both the key and the original selection', () => {
   const pending = submission(true)

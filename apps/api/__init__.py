@@ -54,7 +54,9 @@ def create_app(
     app = FastAPI(title="Workbench", version="1")
     router = APIRouter(prefix="/v1/projects/{project}")
 
-    def credentials(token: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]):
+    def credentials(
+        request: Request, token: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]
+    ):
         original = None
 
         def identify():
@@ -64,6 +66,16 @@ def create_app(
                 original is not None and identity != original
             ):
                 raise HTTPException(401, "invalid or expired identity")
+            if site and site.evaluation_only and request.method != "GET":
+                # Use the resolved handler, including for encoded paths. The regular
+                # project, binding and live-instance checks still apply in each handler.
+                allowed = (
+                    (batch, stage, commit)
+                    if isinstance(identity, Pod)
+                    else (evaluate, control, cancel, batch_protection)
+                )
+                if request.scope["endpoint"] not in allowed:
+                    raise Denied
             original = identity
             return identity
 
