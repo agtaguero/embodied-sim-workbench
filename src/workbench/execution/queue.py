@@ -14,6 +14,8 @@ def enqueue(db, project, actor, key, request, site, interactive=False, *, datase
     if project != site.inputs.project:
         raise Conflict("project not enabled")
     member(db, project, actor, "write")
+    if site.evaluation_only and not request.config.evaluation:
+        raise Conflict("only installed evaluations are enabled")
     if not db.execute(
         "SELECT 1 FROM active_bindings WHERE project=%s AND template=%s FOR SHARE",
         (project, site.digest()),

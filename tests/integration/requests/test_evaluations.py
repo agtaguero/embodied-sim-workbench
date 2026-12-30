@@ -21,7 +21,7 @@ from contracts.api.trial import Trial
 from contracts.artifacts import Batch, Checkpoint, Member, Result, Source
 from contracts.artifacts.evaluation import measure
 from contracts.execution import Binding
-from workbench.access import Pod
+from workbench.access import Conflict, Pod
 from workbench.execution import gates, queue
 from workbench.execution.jobs import Startup
 from workbench.storage import database
@@ -504,6 +504,79 @@ def submit(site, tmp, batch, upload):
         site.stage(upload, (tmp / member.path).read_bytes(), i, who="worker")
     for _ in range(2):
         assert site.call("POST", f"uploads/{upload}/commit", who="worker") == expected
+
+
+def test_evaluation_only_binding(site, installed, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from apps.web.gateway import gateway
+    from tools.delivery.probe import smoke
+
+    from .test_versions import upload
+
+    assert "evaluation_only" not in installed.model_dump()
+    data = installed.model_dump(mode="json")
+    data["evaluation_only"] = True
+    with pytest.raises(ValueError, match="evaluation-only"):
+        Trial.model_validate_json(canonical(dict(data, evaluations=[])))
+    limited = Trial.model_validate_json(canonical(data))
+    assert limited.digest() != installed.digest()
+    with site.db.session() as db:
+        gates.activate(db, limited, installed.digest())
+        db.execute("INSERT INTO project_members VALUES (%s,'operator','owner')", (site.project,))
+        with pytest.raises(Conflict, match="only installed evaluations"):
+            queue.enqueue(db, site.project, site.tokens["owner"], "other", limited.default, limited)
+    with TestClient(create_app(site.registry, site.tokens.get, site=limited)) as api:
+        site.api = api
+        assert site.call("GET", "benchmarks")["binding"] == limited.digest()
+        site.call("PUT", "evaluations/old", selection(installed), code=409)
+        site.call("PUT", "requests/bypass", limited.default, code=403)
+        site.call("PUT", "inspections/sample", limited.recipe, code=403)
+        site.call("PUT", "uploads/input", upload(b"example"), code=403)
+        site.call("POST", "uploads/input/commit", code=403)
+        site.call("POST", "%61ssets/input/check?sha256=" + "1" * 64, code=403)
+        site.call("DELETE", "versions/input", code=403)
+        assert not site.call("GET", "runs")
+        with site.db.session() as db:
+            job, binding, cfg = live(site, limited, db)
+            batch = native(tmp_path, binding, cfg)
+            site.call("PUT", "batches/sealed", batch, code=403)
+            submit(site, tmp_path, batch, "sealed")
+            free(db, job, "succeeded")
+        assert site.call("GET", "evaluations/session")["groups"][0]["valid"] == 1
+
+    app = trial_api(site, limited, monkeypatch, tmp_path)
+    origin = "http://127.0.0.1:8111"
+    with TestClient(app, headers={"Authorization": "Bearer local"}) as upstream:
+        with pytest.raises(ValueError, match="site environment"):
+            gateway(upstream, origin, tmp_path, tmp_path, "testclient", environment="unknown")
+        with TestClient(
+            gateway(upstream, origin, tmp_path, tmp_path, "testclient", environment="live"),
+            base_url=origin,
+            headers={"Origin": origin},
+        ) as web:
+            template = web.get("/api/trial").raise_for_status().json()
+            assert template["evaluation_only"] and template["environment"] == "live"
+            assert template["scheduled"] and "work" not in template
+            assert web.put("/api/requests/key", json={"keep": False}).status_code == 403
+            assert web.get("/api/evaluations/session").status_code == 200
+        (tmp_path / "index.html").write_text('<div id="root"></div>')
+        with site.db.session() as db:
+            # Unexpired upload grants keep the site draining. New submissions
+            # must be unavailable while the gateway still verifies its binding.
+            gates.maintenance(db, "draining")
+        catalog = upstream.get(f"/v1/projects/{site.project}/benchmarks").raise_for_status().json()
+        assert not catalog["benchmarks"][0]["programs"][0]["profiles"]
+        with patch(
+            "httpx.Client",
+            side_effect=lambda **kw: TestClient(
+                gateway(upstream, origin, tmp_path, tmp_path, "testclient", environment="live"),
+                base_url=kw["base_url"],
+            ),
+        ):
+            assert smoke(8111, template=limited.digest())
+            with pytest.raises(ValueError, match="evaluation binding"):
+                smoke(8111, template=installed.digest())
 
 
 def assert_memory_threshold(site, installed, count, minimum):

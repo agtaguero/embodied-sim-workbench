@@ -21,7 +21,19 @@ export interface Run {
   state: 'preparing' | 'running' | 'completed' | 'cancelling' | 'cancelled'
   results: {version: Version; attachment_state: AttachmentState; batch: {batch_index: number; results: Episode[]}}[]
 }
-export interface Trial {revision: string; scheduled: boolean; instruction: string; seed: number; weights: Version; work: string[]}
+export type Trial = {
+  revision: string
+  environment?: 'development'|'qualification'|'live'
+  scheduled: boolean
+} & ({evaluation_only:true} | {
+  evaluation_only?:false; instruction:string; seed:number; weights:Version; work:string[]
+})
+
+export function siteLabel(trial: Trial) {
+  const names = {development:'开发环境', qualification:'验收站', live:'正式站'}
+  const name = trial.environment && names[trial.environment] || '站点待确认'
+  return trial.evaluation_only ? name+' · 仅评测' : name
+}
 
 export const status = {
   preparing: '等待执行', running: '执行中', completed: '已完成',

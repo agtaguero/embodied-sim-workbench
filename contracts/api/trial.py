@@ -256,6 +256,7 @@ class Trial(Contract):
     packaged: bool = False
     production: tuple[Production, ...] = ()
     evaluations: tuple[Profile, ...] = ()
+    evaluation_only: bool = False
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
@@ -265,6 +266,8 @@ class Trial(Contract):
             values.pop("production", None)
         if not self.evaluations:
             values.pop("evaluations", None)
+        if not self.evaluation_only:
+            values.pop("evaluation_only", None)
         return values
 
     def native(self, request):
@@ -298,6 +301,8 @@ class Trial(Contract):
 
     @model_validator(mode="after")
     def coherent(self) -> Self:
+        if self.evaluation_only and (not self.evaluations or self.production):
+            raise ValueError("evaluation-only sites require profiles and no production recipes")
         if self.inputs.directory or self.inputs.inventory:
             raise ValueError("unexpected directory or inventory for the example")
         if "policy" not in self.inputs.images or len(

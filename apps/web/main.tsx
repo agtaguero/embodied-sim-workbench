@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Production, Recorder} from './production.tsx'
-import {attemptFailure, ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, status, submission, type Version, type Run, type Trial} from './run.ts'
+import {attemptFailure, ChangedTemplate, outcome, taskName, read, memberUrl, resultFiles, phase, type Detail, type Row, siteLabel, status, submission, type Version, type Run, type Trial} from './run.ts'
 import {Library, DatasetResult} from './datasets.tsx'
 import {BatchProtection, Protection, ProtectionProvider, ReceiptLine} from './safeguards.tsx'
 import {Assets} from './assets.tsx'
@@ -244,7 +244,7 @@ const reportLink = /^#evaluations\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})(?:\/([A-Za
 
 function App() {
   const [info, setInfo] = useState<Detail>()
-  const [view, setView] = useState<View>(reportLink?'records':'gpu')
+  const [page, setView] = useState<View>(reportLink?'records':'gpu')
   const [report,setReport]=useState<{key:string;other?:string}|undefined>(reportLink?{key:reportLink[1],other:reportLink[2]}:undefined)
   const [interactive, setInteractive] = useState(false)
   const [trial, setTrial] = useState<Trial>()
@@ -254,6 +254,8 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [id, setId] = useState(reportLink?'':location.hash.slice(1))
+  const limited = trial?.evaluation_only
+  const view = limited && page==='gpu' ? 'bench' : page
   const active = id || view==='list' ? 'records' :
     view==='cpu' ? 'material' : view==='gpu' || view==='produce' ? 'bench' : view
   useEffect(() => {
@@ -321,17 +323,17 @@ function App() {
     <header><div><span className="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
       <path d="M16 2 29 9v14l-13 7-13-7V9Z M3 9l13 7 13-7M16 16v14M9 6l13 7v7"
         fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinejoin="round"/></svg>仿真工作台</span>
-      <span className="site">开发环境</span>
-      {trial?.scheduled && <div className="utilities">{tools.map(([v,label])=>
+      {trial && <span className="site" data-environment={trial.environment}>{siteLabel(trial)}</span>}
+      {trial?.scheduled && <div className="utilities">{tools.filter(([v])=>!limited || v!=='cpu').map(([v,label])=>
         <button key={v} aria-pressed={!id && v===view} onClick={()=>visit(v)}>{label}</button>
       )}</div>}
     </div></header>
     <main>
       {trial?.scheduled && <>
-        <nav aria-label="工作台">{tabs.map(([v,label])=>
+        <nav aria-label="工作台">{tabs.filter(([v])=>!limited || v==='bench' || v==='records').map(([v,label])=>
           <button key={v} aria-pressed={active===v} onClick={()=>visit(v)}>{label}</button>
         )}</nav>
-        {active==='bench' && <div className="subnav" role="group" aria-label="基准操作">
+        {!limited && active==='bench' && <div className="subnav" role="group" aria-label="基准操作">
           {benchmarkTabs.map(([v,label])=><button key={v} aria-pressed={view===v} onClick={()=>visit(v)}>
             {label}{v==='gpu' && <small>OpenPI 示例</small>}
           </button>)}
@@ -349,7 +351,7 @@ function App() {
           <Records open={openReport} create={()=>visit('bench')}/> :
        view==='protection' ? <Protection/> :
        view==='datasets' ? <Library open={show}/> : view==='produce' ? <Production open={show} revision={trial.revision}/> : view==='list' ? <History open={show} report={openReport}/> : view==='cpu' ? <Inspection open={data=>show(data.run_id)}/> :
-       <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
+       trial.evaluation_only ? null : <><div className="overline">LIBERO <span>/</span> SPATIAL 00</div>
       <h1>将黑碗放到盘子上</h1>
       <p lang="en" className="instruction">{trial?.instruction}</p>
       <div className="grid">

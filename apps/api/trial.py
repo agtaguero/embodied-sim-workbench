@@ -93,6 +93,13 @@ def application():
         with db.session() as conn:
             # The gateway also needs this read to start while writes are closed.
             member(conn, config.project, verify(credentials.credentials))
+        if trial.evaluation_only:
+            return {
+                "scheduled": True,
+                "project": config.project,
+                "evaluation_only": True,
+                "binding": trial.digest(),
+            }
         return {
             "scheduled": bool(trial.recipe),
             "project": config.project,

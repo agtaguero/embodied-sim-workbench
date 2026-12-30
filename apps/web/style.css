@@ -8,6 +8,7 @@ header > div {min-height: 64px; gap: 16px}
 .brand {gap: 12px; font-weight: 700; font-size: 18px}
 svg, .overline, a, [role=status] {color: #006d63}
 .site {font-size: 13px; color: #52666a; background: #f1f5f5; padding: 4px 12px; border-radius: 6px}
+.site[data-environment=live] {color:#004d45; background:#d8f4e8; font-weight:600}
 main {padding: 12px 0 52px}
 .overline {font-size: 12px; font-weight: 700; letter-spacing: .11em}
 .overline span {color: #95abaa; margin: 0 7px}

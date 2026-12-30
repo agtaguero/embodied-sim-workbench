@@ -152,7 +152,7 @@ def forward(command, port):
                 process.kill()
 
 
-def smoke(port):
+def smoke(port, *, template=None):
     import httpx
 
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10) as web:
@@ -161,7 +161,18 @@ def smoke(port):
             raise ValueError("unexpected gateway page")
         trial = web.get("/api/trial").raise_for_status().json()
         runs = web.get("/api/runs").raise_for_status().json()
-        if not trial.get("scheduled") or not trial.get("work") or not isinstance(runs, list):
+        if not trial.get("scheduled") or not isinstance(runs, list):
+            raise ValueError("gateway cannot read the active site")
+        if trial.get("evaluation_only") is True:
+            # The catalogue hides profiles until the first activation commits.
+            # Verify the mounted binding even when the admission gate is closed.
+            if (
+                not re.fullmatch("[a-f0-9]{64}", template or "")
+                or trial.get("binding") != template
+                or not web.get("/api/benchmarks").raise_for_status().json().get("benchmarks")
+            ):
+                raise ValueError("gateway cannot read the evaluation binding")
+        elif not trial.get("work"):
             raise ValueError("gateway cannot read the active site")
         return digest({"page": page.text, "template": trial})
 
@@ -215,7 +226,9 @@ def main():
             ],
             args.web_port,
         ):
-            evidence["gateway"] = smoke(args.web_port)
+            evidence["gateway"] = smoke(
+                args.web_port, template=json.loads(os.environ["WB_TARGET"]).get("template")
+            )
         if inspect() != result:
             raise ValueError("site changed during smoke test")
     print(json.dumps(dict(passed=True, evidence=evidence)))
