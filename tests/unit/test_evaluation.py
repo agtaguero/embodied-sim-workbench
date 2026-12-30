@@ -115,6 +115,9 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         int(c["resources"]["requests"]["memory"].removesuffix("Gi")) for c in pod["containers"]
     )
     required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 24048}[key]
+    assert profiles[0].policy.memory == (
+        "JAX 0.5.3 BFC 36%" if key == "robodojo" else "JAX 0.5.3 BFC 40%"
+    )
     assert profiles[0].required_mib(vectorized) == required
     stricter = profiles[0].model_copy(update={"minimum_mib": 30000})
     assert stricter.required_mib(vectorized) == 30000
@@ -169,6 +172,27 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         assert not any(k["name"] == "code" for k in c["volumeMounts"])
     with pytest.raises(ValueError):
         specification(site, "a", "b", False, evaluation=profiles[0])
+
+
+def test_existing_dojo_allocation_keeps_its_identity_and_headroom(staged_evaluation, site):
+    install, _, _ = staged_evaluation
+    new = install(site, "robodojo", 0)
+    policy = new.policy.model_copy(update={"memory": "JAX 0.5.3 BFC 40%"})
+    old = new.model_copy(update={"policy": policy})
+    retained, _ = matrix(site, (old,))
+    assert retained.evaluations[0].digest() == old.digest() != new.digest()
+    assert old.required_mib() == 24576
+    job = specification(retained, "run", "attempt", False, start=0, evaluation=old)
+    pod = job["spec"]["template"]["spec"]
+    [worker] = [c for c in pod["containers"] if c["name"] == "policy"]
+    env = {v["name"]: v.get("value") for v in worker["env"]}
+    assert env["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.4"
+    assert env["MINIMUM_MIB"] == "24576"
+    with pytest.raises(ValueError, match="policy"):
+        evaluation.validate(old)
+    unknown = new.policy.model_copy(update={"memory": "JAX 0.5.3 BFC 35%"})
+    with pytest.raises(ValueError, match="allocation"):
+        new.model_copy(update={"policy": unknown}).required_mib()
 
 
 def test_dojo_pairs_layout_seeds_and_checkpoints_independently_of_selection_order(

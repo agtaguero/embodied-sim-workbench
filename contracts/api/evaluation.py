@@ -9,6 +9,10 @@ from contracts.execution import Scenario
 
 Provider = Literal["libero", "robotwin", "robocasa", "robodojo"]
 
+# Part of Policy.memory and therefore of each immutable run configuration.
+DEFAULT_MEMORY = "JAX 0.5.3 BFC 40%"
+ROBODOJO_MEMORY = "JAX 0.5.3 BFC 36%"
+
 
 class Program(Contract):
     benchmark: Provider

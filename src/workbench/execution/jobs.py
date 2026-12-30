@@ -215,7 +215,9 @@ def specification(
             if role == "policy":
                 env = dict(
                     PYTHONPATH=path + "/app/src",
-                    XLA_PYTHON_CLIENT_MEM_FRACTION="0.36" if provider == "robodojo" else "0.4",
+                    XLA_PYTHON_CLIENT_MEM_FRACTION=evaluation.memory_fraction()
+                    if evaluation
+                    else "0.4",
                     XLA_PYTHON_CLIENT_PREALLOCATE="true",
                     XLA_FLAGS="--xla_gpu_autotune_level=0",
                 )

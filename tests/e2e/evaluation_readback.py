@@ -18,6 +18,7 @@ import av
 import numpy as np
 
 from contracts.api import Manifest, Run
+from contracts.api.evaluation import DEFAULT_MEMORY
 from contracts.artifacts import Member
 from contracts.artifacts.evaluation import check_record, check_results
 from contracts.execution import Assignment
@@ -279,6 +280,15 @@ def check_dojo_scene(files, scenario, index, record):
         raise ValueError("invalid garment textures or face subsets")
 
 
+def recorded_policy(key, actual):
+    expected = evaluation.policy(key, actual.weights, actual.normalization)
+    # Recover completed 40% runs with their original binding. New profiles
+    # still go through evaluation.validate, including the allocation check.
+    if key == "robodojo" and actual.memory == DEFAULT_MEMORY:
+        expected = expected.model_copy(update={"memory": DEFAULT_MEMORY})
+    return actual == expected
+
+
 def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
     if (
         root.resolve() != root
@@ -313,7 +323,7 @@ def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
         or cfg.task != cfg.protocol
         or any(w.initial_condition != cfg.environment for w in cfg.work)
         or cfg.layout != evaluation.layout(key)
-        or cfg.policy != evaluation.policy(key, cfg.policy.weights, cfg.policy.normalization)
+        or not recorded_policy(key, cfg.policy)
         or {p.role for p in cfg.participants} != {"benchmark", "policy"}
     ):
         raise ValueError("different evaluation protocol or layout")
