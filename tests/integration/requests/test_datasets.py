@@ -4,14 +4,15 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
+from psycopg.errors import InsufficientPrivilege
 
 from apps.orchestrator.trial import bind
 from contracts.api import Manifest
 from contracts.api.datasets import Check, Report
-from contracts.artifacts import Member
+from contracts.artifacts import Batch, Member
 from contracts.execution import Binding
 from workbench.access import Conflict, Pod
-from workbench.datasets.service import for_run
+from workbench.datasets.service import for_run, register
 from workbench.execution.retention import collect
 
 from .test_runs import publish_snapshots
@@ -93,6 +94,41 @@ def finish(site, run, key, *, invalid=False):
             free(db, item, "succeeded")
         site.call("GET", "dataset-inputs/0/0", who="worker", code=403)
     return ref
+
+
+def test_evaluation_label_permissions(site, library):
+    # Replay a published trajectory in a transaction that also rolls back the test role.
+    key = (site.project, "trajectory-0")
+    with site.db.session() as db, db.transaction(force_rollback=True):
+        record = db.execute("SELECT batch FROM versions WHERE project=%s AND id=%s", key).fetchone()
+        batch = Batch.model_validate_json(record["batch"])
+        [source] = db.execute(
+            """DELETE FROM trajectory_labels WHERE project=%s AND version_id=%s
+               RETURNING version_id,work_id,family,split""",
+            key,
+        ).fetchall()
+        label = (source["version_id"], source["work_id"], source["family"], source["split"])
+        db.execute("CREATE ROLE label_writer NOLOGIN")
+        db.execute("GRANT SELECT ON dataset_jobs, trajectory_labels TO label_writer")
+        db.execute("GRANT INSERT ON trajectory_labels TO label_writer")
+        # Even a new label needs permission for the conflict branch of the insert.
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            db.execute("SET LOCAL ROLE label_writer")
+            register(db, batch, [(*label, None)], None)
+
+        db.execute("GRANT UPDATE (fingerprint) ON trajectory_labels TO label_writer")
+        db.execute("SET LOCAL ROLE label_writer")
+        register(db, batch, [(*label, None)], None)
+        fingerprint = batch.results[0].trajectory.data.sha256
+        register(db, batch, [(*label, fingerprint)], None)
+        register(db, batch, [(*label, fingerprint)], None)
+        assert db.execute(
+            "SELECT fingerprint FROM trajectory_labels WHERE project=%s AND version_id=%s", key
+        ).fetchall() == [{"fingerprint": fingerprint}]
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            db.execute("UPDATE trajectory_labels SET split=split WHERE project=%s", (site.project,))
+        with pytest.raises(InsufficientPrivilege), db.transaction():
+            db.execute("DELETE FROM trajectory_labels WHERE project=%s", (site.project,))
 
 
 def test_project_and_pinned_selection(site, library):
