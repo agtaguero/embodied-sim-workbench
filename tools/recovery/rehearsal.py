@@ -7,6 +7,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 CASES = {
+    "test_daily_snapshot_guard",
     "test_target_interrupted_reservation_release",
     "test_recovery_authority_and_interrupted_release",
     "test_recovery_origin_and_media_isolation",
@@ -59,7 +60,7 @@ def software():
             "009.sql",
         )
     ]
-    paths.append("tools/delivery/storage.py")
+    paths.extend(("tools/delivery/storage.py", "tools/recovery/backup.sql"))
     paths.extend(
         (
             "contracts/api/trial.py",
@@ -100,6 +101,7 @@ def validate(data):
         for c in suite.findall("testcase")
     }
     for case, scope in (
+        ("test_daily_snapshot_guard", "daily"),
         ("test_two_disk_daily_supplement", "daily"),
         ("test_trajectory_delivery_scope", "data"),
         ("test_recover_evaluation_installations_and_history", "data"),
