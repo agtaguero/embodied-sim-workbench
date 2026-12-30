@@ -95,6 +95,11 @@ def snapshot(config, point, scope):
         (source := Source(config, records, db)).vault.lease() as vault,
     ):
         source.idle(state)
+        guard = config.get("snapshot_guard")
+        if guard is not None:
+            if scope != "daily" or guard != "wb_snapshot_guard":
+                raise ValueError("invalid daily backup guard")
+            postgres.check_guard(db, postgres.tables(db))
         status["source"] = source.identity
         if any((vault.root(side) / "points" / point).exists() for side in vault.sides):
             raise ValueError("point name already used")
@@ -132,7 +137,7 @@ def snapshot(config, point, scope):
             if storage > config["capacity"]["snapshot"][config.get("hdd", "hdd")]:
                 raise Full("database larger than declared backup peak")
             index["database"], index["business"], snapshots = postgres.capture(
-                db, folder, scope, operation
+                db, folder, scope, operation, guarded=guard is not None
             )
             source.check(index)
             sources.bind(config, vault, index, snapshots, required)

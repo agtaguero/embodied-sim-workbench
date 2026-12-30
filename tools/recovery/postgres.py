@@ -329,7 +329,65 @@ def pending_trials(db):
     ]
 
 
-def capture(db, folder, scope, operation):
+def check_guard(db, names, *, locked=False):
+    """Only the empty, non-updatable view in backup.sql may supply the table locks."""
+    with db.transaction():
+        db.execute("SET LOCAL search_path = pg_catalog")
+        role = db.execute("""SELECT oid FROM pg_roles r WHERE rolname='wb_backup'
+            AND rolname=session_user AND rolname=current_user AND NOT
+            (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
+             OR has_schema_privilege('public','CREATE')
+             OR has_database_privilege(current_database(),'CREATE')
+             OR EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid))""").fetchone()
+        view = db.execute("""SELECT pg_get_viewdef(c.oid) AS body FROM pg_class c
+            WHERE relnamespace='public'::regnamespace AND relname='wb_snapshot_guard'
+            AND relkind='v' AND reloptions IS NULL AND pg_relation_is_updatable(c.oid,true)=0
+            AND has_table_privilege(c.oid,'UPDATE') AND NOT EXISTS (
+                SELECT FROM aclexplode(c.relacl) a WHERE a.grantee<>c.relowner
+                AND a.privilege_type<>'SELECT' AND (a.privilege_type<>'UPDATE'
+                    OR a.grantee<>current_user::regrole OR a.is_grantable))""").fetchone()
+        expected = " UNION ALL ".join(
+            f"SELECT 1 AS reserved FROM public.{name} WHERE false" for name in sorted(names)
+        )
+        if not role or not view or " ".join(view["body"].split()) != expected + ";":
+            raise ValueError("unexpected backup role or guard view")
+        # Check effective rights, including grants on individual columns.
+        columns = db.execute("""SELECT relname,attname,
+            has_column_privilege(c.oid,a.attnum,'INSERT') AS addable,
+            has_column_privilege(c.oid,a.attnum,'UPDATE') AS editable
+            FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+            WHERE relnamespace='public'::regnamespace AND relkind IN ('r','p')
+            AND attnum>0 AND NOT attisdropped""").fetchall()
+        allowed = {
+            "recovery_state": {"operation", "max_age_seconds", "issue", "database_at"},
+            "protection_checks": {"epoch", "sha256", "point", "checked_at", "reason"},
+        }
+        if (
+            any(
+                row["addable"] != (row["relname"] == "protection_checks")
+                or row["editable"] != (row["attname"] in allowed.get(row["relname"], ()))
+                for row in columns
+            )
+            or db.execute("""SELECT 1 AS forbidden FROM pg_class c
+            WHERE relnamespace='public'::regnamespace
+            AND ((relkind IN ('r','p') AND (NOT has_table_privilege(c.oid,'SELECT')
+                OR has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')))
+            OR (relkind='S' AND (NOT has_sequence_privilege(c.oid,'SELECT')
+                OR has_sequence_privilege(c.oid,'USAGE,UPDATE'))))""").fetchone()
+        ):
+            raise ValueError("unexpected backup grants")
+        if locked:
+            held = db.execute("""SELECT relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                WHERE l.pid=pg_backend_pid() AND l.granted AND l.mode='ShareLock'
+                AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database
+                    WHERE datname=current_database())
+                AND c.relnamespace='public'::regnamespace AND relkind IN ('r','p')""")
+            if {row["relname"] for row in held} != set(names):
+                raise ValueError("missing backup table locks")
+        db.execute("SET LOCAL search_path = pg_catalog, public")
+
+
+def capture(db, folder, scope, operation, *, guarded=False):
     db.execute("SET TIME ZONE 'UTC'")
     if db.execute("""SELECT 1 FROM pg_namespace WHERE nspname !~ '^pg_'
         AND nspname NOT IN ('public','information_schema')""").fetchone():
@@ -340,11 +398,16 @@ def capture(db, folder, scope, operation):
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         db.execute("SET LOCAL lock_timeout='10s'")
-        db.execute(
-            sql.SQL("LOCK TABLE {} IN SHARE MODE").format(
-                sql.SQL(",").join(sql.Identifier("public", t) for t in names)
+        # LOCK must precede every query in this repeatable-read transaction.
+        if guarded:
+            db.execute("LOCK TABLE public.wb_snapshot_guard IN SHARE MODE")
+            check_guard(db, names, locked=True)
+        else:
+            db.execute(
+                sql.SQL("LOCK TABLE {} IN SHARE MODE").format(
+                    sql.SQL(",").join(sql.Identifier("public", t) for t in names)
+                )
             )
-        )
         boundary = db.execute(
             """SELECT pg_export_snapshot() AS snapshot,
             pg_current_snapshot()::text AS transactions,pg_current_wal_lsn()::text AS wal,

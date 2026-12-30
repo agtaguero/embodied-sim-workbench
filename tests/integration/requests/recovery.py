@@ -276,6 +276,82 @@ def states(site):
         return {row["version_id"]: row["state"] for row in summary(db, site.project)["versions"]}
 
 
+def test_daily_snapshot_guard(site, pair, monkeypatch):
+    from psycopg import errors
+    from psycopg.conninfo import make_conninfo
+
+    from tools.recovery import postgres
+
+    password = uuid4().hex
+    for database in (pair.db, pair.other):
+        with database.session() as db:
+            db.execute(
+                sql.SQL("CREATE ROLE wb_backup LOGIN PASSWORD {}").format(sql.Literal(password))
+            )
+    script = Path(postgres.__file__).with_name("backup.sql").read_text()
+    with pair.db.session() as db:
+        db.execute(script)
+    send(site, "protected", b"daily")
+    pair.source["snapshot_guard"] = "wb_snapshot_guard"
+    with pytest.raises(ValueError, match="backup role"):
+        backup.snapshot(pair.source, "admin", "daily")
+    dsn = make_conninfo(pair.db.dsn, user="wb_backup", password=password)
+    monkeypatch.setenv("PG_DSN", dsn)
+    with postgres.connect() as db:
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("UPDATE public.versions SET protected=false")
+        with pytest.raises(errors.ObjectNotInPrerequisiteState):
+            db.execute("UPDATE public.wb_snapshot_guard SET reserved=0")
+        with pytest.raises(ValueError, match="table locks"):
+            postgres.check_guard(db, postgres.tables(db), locked=True)
+    with pair.db.session() as db:
+        db.execute("GRANT UPDATE(state) ON versions TO wb_backup")
+        with pytest.raises(ValueError, match="backup grants"):
+            backup.snapshot(pair.source, "broad", "daily")
+        db.execute("REVOKE UPDATE(state) ON versions FROM wb_backup")
+        db.execute("GRANT DELETE ON runs TO wb_backup")
+        with pytest.raises(ValueError, match="backup grants"):
+            backup.snapshot(pair.source, "delete", "daily")
+        db.execute("REVOKE DELETE ON runs FROM wb_backup")
+        db.execute("CREATE TABLE new_input (id int)")
+        with pytest.raises(ValueError, match="guard view"):
+            backup.snapshot(pair.source, "stale", "daily")
+        db.execute("DROP TABLE new_input")
+        db.execute("ALTER VIEW wb_snapshot_guard RENAME TO original_guard")
+        db.execute("CREATE VIEW wb_snapshot_guard AS SELECT id FROM versions")
+        db.execute("GRANT UPDATE ON wb_snapshot_guard TO wb_backup")
+        with pytest.raises(ValueError, match="guard view"):
+            backup.snapshot(pair.source, "updatable", "daily")
+        db.execute("DROP VIEW wb_snapshot_guard")
+        db.execute("ALTER VIEW original_guard RENAME TO wb_snapshot_guard")
+        assert (
+            db.execute("SELECT FROM recovery_state WHERE operation IS NOT NULL").fetchone() is None
+        )
+    assert not (Path(pair.source["records"]) / "recovery.json").exists()
+    original = postgres.client
+
+    def inspect(db, command, *args):
+        if command == "pg_dump":
+            assert db.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"] == (
+                "repeatable read"
+            )
+            with (
+                pair.db.session() as other,
+                pytest.raises(errors.LockNotAvailable),
+                other.transaction(),
+            ):
+                other.execute("LOCK TABLE versions IN ROW EXCLUSIVE MODE NOWAIT")
+        original(db, command, *args)
+
+    with patch.object(postgres, "client", inspect):
+        checksum = pair.capture("guarded", "daily")
+    assert states(site) == {"protected": "protected"}
+    pair.recover("guarded", checksum, monkeypatch)
+    with pair.other.session() as db:
+        assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+        assert db.execute("SELECT FROM public.wb_snapshot_guard").fetchone() is None
+
+
 def test_two_disk_daily_supplement(site, pair, monkeypatch):
     send(site, "base", b"saved")
     send(site, "unselected", b"ordinary", protect=False)
