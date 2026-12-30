@@ -177,7 +177,7 @@ class Profile(Contract):
             if self.program.benchmark != "libero":
                 raise ValueError("only LIBERO supports a vectorized run")
             return max(self.minimum_mib, 24048)
-        floor = {"libero": 13824, "robotwin": 18944, "robodojo": 23040}.get(
+        floor = {"libero": 13824, "robotwin": 18944, "robodojo": 24048}.get(
             self.program.benchmark, 0
         )
         return max(self.minimum_mib, floor)
