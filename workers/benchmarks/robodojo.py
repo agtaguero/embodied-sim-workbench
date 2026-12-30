@@ -7,12 +7,14 @@ import re
 import shutil
 import sys
 import tempfile
+import traceback
 from contextlib import closing
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
+from workers.benchmarks.garment_check import validate_garment
 from workers.benchmarks.joint_episode import CAMERAS, run_child, serve
 from workers.common.session import canonical, digest, event
 
@@ -226,7 +228,7 @@ def _result(path, index):
     return entry
 
 
-def _check_targets(manager, action):
+def _check_targets(manager, action, before):
     """Read the last native joint command after the ten physics substeps."""
     grippers = []
     for side, start in (("left_arm", 0), ("right_arm", 7)):
@@ -245,6 +247,13 @@ def _check_targets(manager, action):
         if robot.gripper_move["sign"] != 1:
             fraction = 1 - fraction
         value = lo + fraction * (hi - lo)
+        # MetaControl.get_action limits each substep to 20% of the stroke
+        # from the measured primary finger, before applying the mimic joint.
+        position = before[side]
+        if not math.isfinite(position) or not lo < hi:
+            raise ValueError("invalid native gripper feedback")
+        limit = (hi - lo) * 0.2
+        value = np.clip(value, position - limit, position + limit)
         _, scale, offset = robot.gripper_move["mimic"]
         np.testing.assert_allclose(finger, [value, scale * value + offset], rtol=1e-5, atol=1e-5)
         if (
@@ -310,19 +319,33 @@ def _episode(env, case, episode, directory, expected):
         raise ValueError("unexpected native layout order")
     started = perf_counter()
     _reset(env, seeds)
+    garment = validate_garment(env, case, layout)
     reset = perf_counter() - started
     if not math.isclose(env.sim.physics_dt, 0.004, rel_tol=1e-6):
         raise ValueError("unexpected RoboDojo simulation rate")
     stream = env._stream_vision
     finalize = env.save_video
+    advance = env.step
     grippers = []
+    before_hold = {}
     recording = 0.0
+
+    def step(*args, **kwargs):
+        # On the last hold substep, sample exactly the state the upstream
+        # controller will use. A later observation is already one step ahead.
+        if episode.ticks and env.sim._sim_step_counter == episode.ticks[-1] + 9:
+            manager = env.robot_manager
+            for side in ("left_arm", "right_arm"):
+                robot = manager.get_robot_by_arm_name(side)
+                before_hold[side] = manager.get_end_effector_real_val(robot, env_idx_list=[0])[0][0]
+        return advance(*args, **kwargs)
 
     def capture(env_idx, frame):
         nonlocal recording
         if episode.ticks:
             action = episode.actions[len(episode.ticks) - 1]
-            grippers.extend(_check_targets(env.robot_manager, action))
+            grippers.extend(_check_targets(env.robot_manager, action, before_hold))
+            before_hold.clear()
         before = perf_counter()
         episode.observe(env.sim._sim_step_counter, frame)
         if len(episode.ticks) == 2:
@@ -338,6 +361,7 @@ def _episode(env, case, episode, directory, expected):
 
     env._stream_vision = capture
     env.save_video = save
+    env.step = step
     env.run_eval()
     env.seed_manager.eval_step()
     if env.unstable_nums or env.unstable_envs or not env.end_flag[0]:
@@ -369,6 +393,7 @@ def _episode(env, case, episode, directory, expected):
     commanded = np.asarray(episode.actions[:steps])[:, [6, 13]]
     return dict(
         **entry,
+        **({"garment": garment} if garment else {}),
         timing=dict(seconds=perf_counter() - started, reset=reset, recording=recording),
         replan_steps=episode.horizon,
         remaining_actions_discarded=len(episode.actions) - steps,
@@ -399,7 +424,18 @@ def _environment(launcher, episode):
             raise ValueError("unexpected RoboDojo resume")
         raise Configured(config)
 
+    # 90cdf710 writes the native count into the original dict *after*
+    # OmegaConf copied it. Pass the count from _task.yml to the live config
+    # too, or Generalization silently falls back to 50 instead of 25.
+    process = launcher.process_config
+
+    def with_count(*args, **kwargs):
+        config, count = process(*args, **kwargs)
+        config.eval_cfg["eval_num"] = count
+        return config, count
+
     build = launcher.create_eval_env
+    launcher.process_config = with_count
     launcher.create_eval_env = configure
     try:
         launcher.main()
@@ -407,9 +443,14 @@ def _environment(launcher, episode):
     except Configured as ready:
         config = ready.args[0]
     finally:
+        launcher.process_config = process
         launcher.create_eval_env = build
+    client = eval_env.WsModelClient
     eval_env.WsModelClient = lambda **_: episode
-    return build(config, launcher.simulation_app)
+    try:
+        return build(config, launcher.simulation_app)
+    finally:
+        eval_env.WsModelClient = client
 
 
 def _license():
@@ -424,6 +465,7 @@ def _simulate(case, episode, directory, report, *, expected=None):
     kit = (
         " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
         " --/app/extensions/registryEnabled=false --/app/extensions/syncRegistryOnStartup=false"
+        " --/exts/omni.kit.pipapi/allowOnlineIndex=false --portable-root /tmp"
     )
     sys.argv = [
         "src/eval_client/main.py",
@@ -464,6 +506,10 @@ def _simulate(case, episode, directory, report, *, expected=None):
         # Kit may exit the process from close() when fast shutdown is active.
         # The parent checks both this report and a clean child exit.
         report(result)
+    except Exception:
+        # Fast shutdown can exit before Python prints the original exception.
+        traceback.print_exc()
+        raise
     finally:
         launcher.simulation_app.close()
 

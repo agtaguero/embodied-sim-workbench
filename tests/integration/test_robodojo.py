@@ -6,8 +6,98 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from e2e import robodojo as simulator
 
 from workers.benchmarks import robodojo as dojo
+from workers.benchmarks.garment_check import selection, validate_garment
+
+
+def test_probe_rejects_successful_exit_without_a_fresh_report(tmp_path, monkeypatch):
+    report = tmp_path / "probe.json"
+    monkeypatch.setattr(simulator, "_license", lambda: None)
+    monkeypatch.setattr(simulator.subprocess, "run", lambda cmd, check: None)
+    with pytest.raises(RuntimeError, match="without a probe report"):
+        simulator.probe(tmp_path)
+
+    def finish(cmd, check):
+        assert check and cmd[-2:] == [str(tmp_path), "--engine"]
+        report.write_text(json.dumps(dict(probe="demo_policy", steps=200, observation_count=201)))
+
+    monkeypatch.setattr(simulator.subprocess, "run", finish)
+    simulator.probe(tmp_path)
+    with pytest.raises(ValueError, match="fresh probe"):
+        simulator.probe(tmp_path)
+
+
+@pytest.mark.parametrize("task,split", [("fold_clothes", "train"), ("fold_clothes_random", "test")])
+def test_garment_uses_the_layout_selection_and_requires_the_right_seed(tmp_path, task, split):
+    folder = tmp_path / "2"
+    folder.mkdir()
+    layout = folder / f"{task}_0.json"
+    name = f"Material/Garment/{split}/Fabric001_1K_JPG.usd"
+    visual = dict(visible=True, visual_usd_path="$Robodojo_ASSETS/" + name)
+
+    def write(**changes):
+        item = dict(category_idx=4, physics=dict(type="garment"), visual={**visual, **changes})
+        layout.write_text(json.dumps({"Garment": {"Top_Long": [item]}}))
+
+    write()
+    assert selection(layout, task) == (
+        "Assets/Object/RoboDojo/Garment/Top_Long/00004/object.usdz",
+        "Assets/" + name,
+    )
+    assert validate_garment(None, {"task": "stack_blocks"}, layout) is None
+    with pytest.raises(ValueError, match="wrong garment layout"):
+        validate_garment(None, dict(task=task, index=0, seed=1), layout)
+    for invalid in (
+        dict(visible=False),
+        dict(color=[0, 0, 0]),
+        dict(visual_usd_path=visual["visual_usd_path"].replace(split, "other")),
+        dict(visual_usd_path=visual["visual_usd_path"].replace("Fabric", "../Fabric")),
+    ):
+        write(**invalid)
+        with pytest.raises(ValueError, match="selection"):
+            selection(layout, task)
+
+
+@pytest.mark.parametrize("count", [25, 50])
+@pytest.mark.parametrize("abort", [False, True])
+def test_launcher_passes_native_count_to_copied_config(monkeypatch, count, abort):
+    native_client = object()
+    module = SimpleNamespace(WsModelClient=native_client)
+    monkeypatch.setitem(sys.modules, "src.eval_client", SimpleNamespace(eval_env=module))
+    episode = object()
+    launcher = SimpleNamespace(simulation_app=object())
+
+    def process(config, task_name):
+        assert task_name == "selected"
+        return config, count
+
+    def build(config, app):
+        assert app is launcher.simulation_app
+        assert config.eval_cfg["eval_num"] == count
+        assert module.WsModelClient() is episode
+        if abort:
+            raise RuntimeError("failed to load robot")
+        return config
+
+    def main():
+        original = {}
+        config = SimpleNamespace(eval_cfg=original.copy())
+        config, n = launcher.process_config(config, task_name="selected")
+        original["eval_num"] = n
+        launcher.create_eval_env(config, launcher.simulation_app, resume_state=None)
+
+    launcher.main = main
+    launcher.create_eval_env = build
+    launcher.process_config = process
+    if abort:
+        with pytest.raises(RuntimeError, match="failed to load robot"):
+            dojo._environment(launcher, episode)
+    else:
+        assert dojo._environment(launcher, episode).eval_cfg == {"eval_num": count}
+    assert launcher.process_config is process and launcher.create_eval_env is build
+    assert module.WsModelClient is native_client
 
 
 def frame():
@@ -127,12 +217,20 @@ def test_missing_or_unsafe_layout_is_not_replaced(tmp_path, monkeypatch):
         dojo.run(case, pytest.fail, tmp_path)
 
 
-def test_controller_targets_include_native_gripper_clipping():
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        ((-0.005, 0.040), (-0.01, 0.044)),  # reached both clipped targets
+        ((0.036, -0.001), (0.0252, 0.0098)),  # rate limited both ways
+        ((0.0008, 0.0332), (-0.01, 0.044)),  # exactly 20% of the stroke
+    ],
+)
+def test_controller_targets_include_native_gripper_clipping(positions, expected):
     robots = []
     keys = []
     action = np.linspace(-1, 2, 14)
     action[[6, 13]] = [-0.5, 1.1]
-    for index, target in enumerate((-0.01, 0.044)):
+    for index, target in enumerate(expected):
         robot = SimpleNamespace(
             name=("left_arm", "right_arm")[index],
             arm_joint_indices=list(range(6)),
@@ -150,10 +248,13 @@ def test_controller_targets_include_native_gripper_clipping():
         robot_key=keys,
         get_robot_by_arm_name=lambda arm: next(r for r in robots if r.name == arm),
     )
-    assert dojo._check_targets(manager, action) == [-0.01, -0.01, 0.044, 0.044]
-    action[6] = 0.5
+    before = dict(zip(("left_arm", "right_arm"), positions, strict=True))
+    assert dojo._check_targets(manager, action, before) == np.repeat(expected, 2).tolist()
+    with pytest.raises(ValueError, match="gripper feedback"):
+        dojo._check_targets(manager, action, dict(before, right_arm=np.nan))
+    action[6] = 1.0
     with pytest.raises(AssertionError):
-        dojo._check_targets(manager, action)
+        dojo._check_targets(manager, action, before)
 
 
 def test_unsampled_layout_requires_verified_tree(tmp_path, monkeypatch):
@@ -254,7 +355,9 @@ def test_first_action_event_requires_a_verified_post_action_frame(
     monkeypatch.setattr(dojo, "event", lambda name, index: events.append((name, index)))
     targets = []
 
-    def check(_, action):
+    def check(_, action, before):
+        if clock == 311:
+            assert before == dict(left_arm=env.sim._sim_step_counter - 1, right_arm=0)
         targets.append(action.copy())
         return [0, 0]
 
@@ -265,7 +368,8 @@ def test_first_action_event_requires_a_verified_post_action_frame(
         client.call("get_action_batch", [0])
         assert not events
         for tick in (clock, clock + 10):
-            env.sim._sim_step_counter = tick
+            while env.sim._sim_step_counter < tick:
+                env.step()
             env._stream_vision(0, frame())
         raise StopIteration
 
@@ -289,7 +393,13 @@ def test_first_action_event_requires_a_verified_post_action_frame(
         _stream_vision=lambda *_: None,
         save_video=None,
         run_eval=run,
-        robot_manager=None,
+        step=lambda: setattr(env.sim, "_sim_step_counter", env.sim._sim_step_counter + 1),
+        robot_manager=SimpleNamespace(
+            get_robot_by_arm_name=lambda name: name,
+            get_end_effector_real_val=lambda name, env_idx_list: {
+                0: [env.sim._sim_step_counter if name == "left_arm" else 0]
+            },
+        ),
     )
     with pytest.raises(StopIteration) if clock == 311 else pytest.raises(ValueError, match="clock"):
         dojo._episode(env, case, client, tmp_path, "fixture")
