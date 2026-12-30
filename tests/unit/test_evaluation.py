@@ -1,6 +1,8 @@
 """Trusted profiles, matrix expansion, resource checks and cursor invariants."""
 
+import json
 from itertools import permutations
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +11,7 @@ from contracts.api import Manifest
 from contracts.api.evaluation import Choice, Selection
 from contracts.api.trial import Inputs, Trial
 from contracts.artifacts import Measurement, Member
+from tools.delivery.build import paths
 from workbench.access import Conflict
 from workbench.benchmarks import evaluation, libero
 from workbench.execution.evaluations import comparison_key, summarize
@@ -172,6 +175,33 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         assert not any(k["name"] == "code" for k in c["volumeMounts"])
     with pytest.raises(ValueError):
         specification(site, "a", "b", False, evaluation=profiles[0])
+
+
+@pytest.mark.parametrize("key", evaluation.ADAPTER)
+def test_packaged_evaluation_includes_job_entrypoints(staged_evaluation, site, key):
+    """Independent engine probes don't go through the dispatched module."""
+    install, _, _ = staged_evaluation
+    seed = evaluation.programs(key)[0].scenarios[0].seed
+    profile = install(site, key, seed)
+    candidate, _ = matrix(site, (profile,))
+    root = Path(__file__).resolve().parents[2]
+    manifests = json.loads((root / "deploy/images/roles.json").read_bytes())
+    roles = {
+        "data": "worker-data",
+        "policy": "worker-policy-pi05",
+        "benchmark": f"worker-sim-{key}",
+    }
+    for preparing in (True, False):
+        job = specification(candidate, "run", "attempt", preparing, evaluation=profile)
+        containers = job["spec"]["template"]["spec"]["containers"]
+        assert {c["name"] for c in containers} == (
+            {"data"} if preparing else {"benchmark", "policy"}
+        )
+        for container in containers:
+            role = roles[container["name"]]
+            command = container["command"]
+            module = command[command.index("-m") + 1]
+            assert module.replace(".", "/") + ".py" in set(paths(root, manifests[role])), role
 
 
 def test_existing_dojo_allocation_keeps_its_identity_and_headroom(staged_evaluation, site):
