@@ -16,6 +16,7 @@ import numpy as np
 
 from workers.benchmarks.garment_check import validate_garment
 from workers.benchmarks.joint_episode import CAMERAS, run_child, serve
+from workers.benchmarks.robodojo_mdl import bind_materials
 from workers.common.session import canonical, digest, event
 
 DIMENSIONS = {"arm_dim": [6, 6], "ee_dim": [1, 1]}
@@ -318,7 +319,8 @@ def _episode(env, case, episode, directory, expected):
     if seeds != [index]:
         raise ValueError("unexpected native layout order")
     started = perf_counter()
-    _reset(env, seeds)
+    with bind_materials(env, layout):
+        _reset(env, seeds)
     garment = validate_garment(env, case, layout)
     reset = perf_counter() - started
     if not math.isclose(env.sim.physics_dt, 0.004, rel_tol=1e-6):
