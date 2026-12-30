@@ -2,7 +2,7 @@
 
 Supply the codeload tar.gz of each repository/revision below under its short
 archive name. The matching wheels for Python 3.11 on Linux x86_64 are pinned in
-robodojo.lock. To reproduce its two sdist builds, use the source digests in
+robodojo.lock. To reproduce its sdist builds, use the source digests in
 robodojo-sources.sha256, SOURCE_DATE_EPOCH=1735689600, PYTHONHASHSEED=0 and
 pip wheel --no-deps --no-index --no-cache-dir --no-build-isolation.
 

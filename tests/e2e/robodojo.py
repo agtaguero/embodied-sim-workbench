@@ -10,6 +10,8 @@ layout preflight in the readback image. Neither option loads the simulator.
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -110,12 +112,30 @@ def main(directory):
     _simulate(case, Episode(infer, raw, horizon=1), directory, report)
 
 
+def probe(directory):
+    # Kit can terminate the engine process with status zero from close(), even
+    # after a failed assertion. Require a fresh report from the end of report().
+    _license()
+    receipt = directory / "probe.json"
+    if not __debug__ or not directory.is_dir() or receipt.exists() or receipt.is_symlink():
+        raise ValueError("expected assertions enabled and a fresh probe directory")
+    subprocess.run([sys.executable, __file__, str(directory), "--engine"], check=True)
+    if not receipt.is_file() or receipt.is_symlink():
+        raise RuntimeError("Kit exited without a probe report")
+    data = json.loads(receipt.read_bytes())
+    if data["probe"] != "demo_policy" or data["observation_count"] != data["steps"] + 1:
+        raise ValueError("incomplete probe report")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--layouts", choices=("sample", "all"))
+    parser.add_argument("--engine", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.layouts:
         preflight(args.directory.resolve(), args.layouts)
-    else:
+    elif args.engine:
         main(args.directory.resolve())
+    else:
+        probe(args.directory.resolve())
