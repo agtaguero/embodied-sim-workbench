@@ -172,7 +172,20 @@ python -m workbench.benchmarks.schedule --profile /verified.json \
 
 后三种仿真材料只读挂到 `/materials`。RoboTwin 和 RoboCasa365 复用[生成环境](#生成角色的离线复验)。
 
-RoboDojo 按[接入前检查](architecture.md#robodojo-接入前检查)单独核验 Isaac Sim 5.1、扩展、[依赖锁](../deploy/images/robodojo.lock)和[源码包](../deploy/images/robodojo-sources.sha256)。用[准备脚本](../deploy/images/robodojo_sources.py)在构建工作区执行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。将生成的树放入仿真运行环境的 `/app/robodojo`，核对其中 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 可单独核对布局。缺少许可或离线扩展时停用该入口。
+**RoboDojo 离线准备。** 以下路径只适用于 ARX X5、源码 `90cdf710`、资产 `72891601`、Isaac Sim 5.1 和 Linux amd64。先确认下述许可。缺少扩展、原件摘要不符或[接入前检查](architecture.md#robodojo-接入前检查)失败时停用对应入口。
+
+1. 依[源码与附加包摘要](../deploy/images/robodojo-sources.sha256)核验文件。在构建工作区运行 `python deploy/images/robodojo_sources.py "$ARCHIVES" "$DEST"`，目标目录须尚不存在。按[准备脚本](../deploy/images/robodojo_sources.py)在独立副本生成 cuRobo 配置。源码树放入仿真运行环境的 `/app/robodojo`，核对 `Assets` 指向 `/materials/Assets`。在离线 `readback` 环境执行 `python tests/e2e/robodojo.py /materials --layouts all` 核对布局。
+2. 仿真基础镜像用 Python 3.11 和[依赖锁](../deploy/images/robodojo.lock)。Bookworm 环境补齐 GLU 和 ICU 72，将两份已核验扩展 ZIP 分别解到 `isaacsim/extscache/<去掉 .zip 的包名>/`，确认各自的 `config/extension.toml`。这些文件由基础镜像制备者核验和安装。依赖或源码树改变须重制基底、核验已安装版本并更新角色的基底配置摘要。仅重建工作器代码不会安装这些依赖。检查 Vulkan 和 EGL 的 NVIDIA 配置、图形驱动可见性、`ffmpeg` 命令及空缓存启动。禁用在线索引和扩展同步，给每个仿真实例独立可写的 `/tmp`。后台调度对该仿真任务默认给 480 秒启动时间，准备任务仍为 90 秒。
+3. 在独立 CPU 工具环境为 `readback` 增设锁定的 `usd-core 25.5.1`。不要将它加入 Kit 的 Python 路径。按下面命令在工程根运行，[生成程序](../tools/robodojo_assets.py)只接受绝对路径、只读原始树、平铺的 NVIDIA Materials 2023.1 文件和不存在的输出目录。保留转换清单，放在资产目录外。
+
+```bash
+TZ=UTC python -m tools.robodojo_assets build /materials /isaac-materials /work/overlay > /work/changes.json
+PYTHONPATH=. python tests/e2e/robodojo_assets.py /materials /work/overlay
+```
+
+[派生复核](../tests/e2e/robodojo_assets.py)比对支架、六个衣包和全部叠衣布局的有效绑定。支架三份远程 MDL 改用同字节的本地文件及六张纹理。原作者路径中的法线图缺失，保留坐标、缩放、偏置和连接，显式使用 `UsdUVTexture` 的缺图回退值。衣包仅断开被布局材质覆盖的旧贴图连接并清除失效文件路径。仿真[重置后检查](../workers/benchmarks/garment_check.py)真实网格、面子集、着色器和两张已选贴图。原始贴图未找回，派生结果仅用于对应任务和修订的抽测。
+
+若清单输出中断，对保留的目录执行 `python -m tools.robodojo_assets verify /work/overlay` 可只读复核并重出清单。核对清单后，在新建的完整副本上按相对路径应用这 16 个文件，含 7 个替换和 9 个新增。不得覆盖原件、已登记环境或其他任务的资产。重算环境清单并重新绑定。单侧在隔离的仿真容器中执行 `python tests/e2e/robodojo.py /out`，使用空的可写输出目录并核对新生成的报告、原始帧和录像。双侧完成后，给[独立读回](../tests/e2e/evaluation_readback.py)追加 `--inventory /path/to/wb-inventory.json`，用当时的环境清单核对每个布局的来源和摘要。
 
 确认适用的 [Isaac Sim 许可](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/install_python.html) 后，由站点负责人在执行命名空间维护独立 ConfigMap `workbench-isaac-sim-5-1`，为 `OMNI_KIT_ACCEPT_EULA` 提供确认值。工作台不创建该配置，也不从提交请求或镜像推断许可。只有 RoboDojo 仿真容器引用该键。缺少映射时容器无法启动，值不为 `yes` 时[适配器](../workers/benchmarks/robodojo.py)拒绝启动引擎。恢复到新站点时须重新核对。
 
@@ -191,7 +204,7 @@ python -m tools.evaluation /plan/installations.json --production /plan/productio
 ```
 
 1. **核对候选。** 检查 `/config/trial.candidate.json`、`/config/catalog.candidate.json`、生成的协议和启动说明、各仿真目录的清单。输出 `previous`、`template` 和 `profiles` 分别是基础模板、候选模板和评测绑定摘要。保留既有目录条目与桶映射。重复执行仅接受内容完全相同的已生成文件，改计划时另备工作区。
-2. **核对资源。** 按[显存准入](architecture.md#显存准入)结合实测峰值和余量设置 `minimum_mib`，不得低于表中下限。本站调度、容器复核和网页显示均取配置值与[抽测](roadmap.md#m5-开发验证)所得负载下限的较大者。LIBERO 串行至少 13,824 MiB，单项 20 并行至少 24,048 MiB，RoboTwin 至少 18,944 MiB。旧配置仍可读回。更换负载或硬件后须重测，余量不足时保持排队。生产沿用基础模板的门槛。[准备 Job](../src/workbench/execution/jobs.py) 申请 2 核、4 GiB，须能在无卡环境预拉取相应镜像。评测使用 14 核、64 GiB，LIBERO 单项选满 20 回合时使用向量环境，需 80 GiB。生产使用 6 核、24 GiB。两者均申请一张卡。`peaks.prepare.cache` 至少容纳最大一个展开后的输入包及索引，`peaks.device.output` 按单次执行的录像、原始帧、转换与上传并存峰值核算，另计多份原件与缓存的占用。
+2. **核对资源。** 按[显存准入](architecture.md#显存准入)结合实测峰值和余量设置 `minimum_mib`，不得低于表中下限。本站调度、容器复核和网页显示均取配置值与[抽测](roadmap.md#m5-开发验证)所得负载下限的较大者。LIBERO 串行至少 13,824 MiB，单项 20 并行至少 24,048 MiB，RoboTwin 至少 18,944 MiB，RoboDojo 至少 23,040 MiB。旧配置仍可读回。更换负载或硬件后须重测，余量不足时保持排队。生产沿用基础模板的门槛。[准备 Job](../src/workbench/execution/jobs.py) 申请 2 核、4 GiB，须能在无卡环境预拉取相应镜像。评测使用 14 核、64 GiB，LIBERO 单项选满 20 回合时使用向量环境，需 80 GiB。生产使用 6 核、24 GiB。两者均申请一张卡。`peaks.prepare.cache` 至少容纳最大一个展开后的输入包及索引，`peaks.device.output` 按单次执行的录像、原始帧、转换与上传并存峰值核算，另计多份原件与缓存的占用。
 3. **登记版本。** 仅在已授权的目标库开放写入、无恢复操作时，为可信运维进程配置 `PG_DSN`。独立核对数据库 `recovery_state.origin`、项目所有者和 `active_bindings.template`，复核基础模板 `previous` 与现役模板的差异。在同一命令后追加 `--register-as "$OWNER" --origin "$ORIGIN" --active "$CURRENT_TEMPLATE"`。这里用现役模板摘要，勿传发布记录键。工具逐项登记或复核，`registered` 包含重复确认的版本。中断时先核对已登记项，再用原计划重试。新登记的外部版本另按需要选择[跨盘保护](recovery.md#跨盘保护)。登记前先给备份进程提供包含新旧条目的目录清单与只读文件。模板仍指向现役版本。若备份报告缺少已登记条目，先按[建立与复核](recovery.md#建立与复核)处理未完成的恢复点，补齐对应项目、材料库和条目后重新核对。
 4. **受控切换。** 登记不会激活模板。将两个候选文件在新配置目录分别发布为 `trial.json`、`catalog.json`，带齐新旧说明文件。API 和调度器读取同一模板，API 和回收器读取同一目录清单。保留清单引用的绝对路径，在执行节点的 `<Trial.root>/original/` 提供同一套输入，运行时只读挂载。同步更新[应用部署](../deploy/chart/templates/applications.yaml)中受影响服务的 `volumes`、`mounts` 和配置版本 `revision`，使新实例载入对应配置。
 5. **验收发布。** 在站点配置中将 `runtime.template` 设为候选模板摘要，在 `--bindings` 目录下按 `<候选模板摘要>.json` 保存同一模板。即使主线提交不变，修改站点配置后也须按[授权自动交付](#授权自动交付)重新授权、复验和发布。保留回退版本和未结束任务所依赖的旧配置、输入、镜像及缓存。
