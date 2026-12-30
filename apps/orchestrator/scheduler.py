@@ -36,7 +36,7 @@ class Attempt:
 
 
 class Scheduler:
-    def __init__(self, db, kube, *, aging=300, timeout=90, budget=None, device=None, site=None):
+    def __init__(self, db, kube, *, aging=300, timeout=None, budget=None, device=None, site=None):
         if not db.execute("SELECT pg_try_advisory_lock(581671) AS owned").fetchone()["owned"]:
             raise RuntimeError("another dispatcher owns the site")
         self.db, self.kube = db, kube
@@ -143,7 +143,8 @@ class Scheduler:
               VALUES (%s,%s,%s,%s,%s,%s,'creating',%s,%s)""",
                 (*key, attempt, preparation, device, job.name, json.dumps(body), json.dumps(info)),
             )
-        return Attempt(key, attempt, job, preparation, device, info)
+        clock = Startup.for_dispatch(device, profile, self.timeout)
+        return Attempt(key, attempt, job, preparation, device, info, clock=clock)
 
     def start(self, item):
         job = item.job
@@ -159,7 +160,6 @@ class Scheduler:
         self.db.execute(
             "UPDATE native_jobs SET job_uid=%s WHERE attempt=%s", (job.uid, item.attempt)
         )
-        item.clock = Startup(not item.device, self.timeout)
         item.polls = watch(
             self.db,
             item.key,
