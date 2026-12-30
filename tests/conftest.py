@@ -49,9 +49,10 @@ def staged_evaluation(tmp_path, monkeypatch):
         elif key == "robodojo":
             prefix = "Assets/Eval_Layout/RoboDojo/arx_x5"
             for i in range(3):
-                path = provider / prefix / str(i) / "align_blocks_0.json"
-                path.parent.mkdir(parents=True)
-                path.write_text("{}")
+                folder = provider / prefix / str(i)
+                folder.mkdir(parents=True)
+                for layout in ("align_blocks_0", "align_blocks_1", "stack_blocks_0"):
+                    (folder / f"{layout}.json").write_text(f'["{layout}", {i}]')
             tree = Manifest(
                 members=tuple(
                     m for m in inventory(provider).members if m.path.startswith(prefix + "/")

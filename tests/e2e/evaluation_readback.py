@@ -3,6 +3,8 @@
 Run in the offline readback image after tests/e2e/readback.py restore. Optionally
 mount the retained episode's unconverted .raw directory at /original and pass
 --original /original. A separately recorded --sha256 pins the run.json receipt.
+For RoboDojo, pass --inventory /path/to/wb-inventory.json to verify the
+selected layouts against the original environment without mounting its assets.
 """
 
 import argparse
@@ -21,6 +23,7 @@ from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
 from workbench.benchmarks import evaluation
 from workbench.execution.batches import check_batch
+from workers.benchmarks import robodojo
 from workers.common.session import canonical
 
 
@@ -233,7 +236,23 @@ def fixed(root, cfg, batches, sources, row, record, original):
     )
 
 
-def verify(root, *, original=None, run_id=None, expected=None):
+def dojo_layouts(path, cfg, program):
+    if program.benchmark != "robodojo" or path.resolve() != path.absolute():
+        raise ValueError("expected a direct RoboDojo inventory")
+    content = path.read_bytes()
+    if sha256(content).hexdigest() != cfg.environment.sha256:
+        raise ValueError("different RoboDojo environment inventory")
+    manifest = Manifest.model_validate_json(content)
+    if manifest.canonical_bytes() != content:
+        raise ValueError("noncanonical RoboDojo inventory")
+    evaluation.validate_scenes(program, manifest)
+    scenario = cfg.evaluation.scenario
+    prefix = f"{robodojo.LAYOUT_ROOT}/{scenario.seed}/{scenario.task}_"
+    layouts = {m.path: m.sha256 for m in manifest.members if m.path.startswith(prefix)}
+    return tuple(layouts.get(f"{prefix}{i}.json") for i in range(len(cfg.work)))
+
+
+def verify(root, *, original=None, run_id=None, expected=None, inventory=None):
     if (
         root.resolve() != root
         or not (root / "run.json").is_file()
@@ -271,6 +290,7 @@ def verify(root, *, original=None, run_id=None, expected=None):
         or {p.role for p in cfg.participants} != {"benchmark", "policy"}
     ):
         raise ValueError("different evaluation protocol or layout")
+    layouts = dojo_layouts(inventory, cfg, program) if inventory else None
     history = ()
     sources = {}
     receipts = []
@@ -309,6 +329,14 @@ def verify(root, *, original=None, run_id=None, expected=None):
             record = json.loads(content)
             if canonical(record) != content:
                 raise ValueError("noncanonical native evidence")
+            if key == "robodojo":
+                if not (
+                    record.get("source") == program.revision == robodojo.SOURCE
+                    and record.get("assets") == robodojo.ASSETS
+                ):
+                    raise ValueError("different RoboDojo revision")
+                if layouts is not None and layouts[source.episode] != record["layout_sha256"]:
+                    raise ValueError("different RoboDojo layout")
             m = row.measurement
             movie(root / (row.work_id + ".mp4"), cfg, m.frame_count)
             if source.episode == plan.retain:
@@ -364,16 +392,22 @@ def verify(root, *, original=None, run_id=None, expected=None):
         frames=sum(r["frames"] for r in receipts),
         steps=sum(r["steps"] for r in receipts),
         trace=trace,
+        **({"inventory_sha256": cfg.environment.sha256} if inventory else {}),
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path)
+    parser.add_argument("--inventory", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--sha256")
     args = parser.parse_args()
     output = verify(
-        Path("/snapshot"), original=args.original, run_id=args.run_id, expected=args.sha256
+        Path("/snapshot"),
+        original=args.original,
+        run_id=args.run_id,
+        expected=args.sha256,
+        inventory=args.inventory,
     )
     print(json.dumps(output, sort_keys=True))

@@ -21,6 +21,7 @@ from contracts.artifacts.evaluation import check_record, check_results
 from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
 from workbench.execution.batches import check_batch
+from workers.benchmarks import robodojo
 from workers.benchmarks.evaluate import run
 from workers.common.evaluation import decode, query, shape
 from workers.common.session import canonical, send
@@ -104,7 +105,8 @@ def snapshot(root, task, request, history):
         ("robotwin", 0, 2, None, "demo_randomized"),
         ("robocasa", 7, 1, 0, None),
         ("robocasa", 7, 1, None, None),
-        ("robodojo", 1, 1, 0, None),
+        ("robodojo", 1, 1, 0, "Open"),
+        ("robodojo", 1, 1, None, "Open"),
     ],
 )
 def test_stream_seal_readback_and_resume(
@@ -185,7 +187,15 @@ def test_stream_seal_readback_and_resume(
                 engine_done=False,
             )
         elif provider == "robodojo":
-            row.update(layout_id=i, layout_sha256="1" * 64, physics_steps=20)
+            layouts = staged_evaluation[2] / "candidate/robodojo" / robodojo.LAYOUT_ROOT
+            path = layouts / str(seed) / f"{case['task']}_{i}.json"
+            row.update(
+                source=robodojo.SOURCE,
+                assets=robodojo.ASSETS,
+                layout_id=i,
+                layout_sha256=sha256(path.read_bytes()).hexdigest(),
+                physics_steps=20,
+            )
         elif provider == "robocasa":
             row.update(
                 layout_id=20,
@@ -326,6 +336,8 @@ def test_stream_seal_readback_and_resume(
     assert len(history) == (1 if count == 20 else count)
     for i, result in enumerate(results):
         assert bool(result.trajectory) == (i == keep and provider != "robotwin")
+    if provider == "robodojo" and keep is None:
+        check_dojo_inventory(tmp_path, staged_evaluation[2] / "candidate/robodojo", task, request)
     check_download(tmp_path, task, request, history)
     if keep is None:
         return
@@ -386,6 +398,39 @@ def check_download(tmp_path, task, request, history):
             shutil.copyfile(original / "frame-2.npz", original / "frame-0.npz")
             with pytest.raises(ValueError, match="original camera pixels"):
                 offline.verify(root, original=original)
+
+
+def check_dojo_inventory(tmp_path, provider, job, request):
+    index = provider / "wb-inventory.json"
+    record = json.loads((tmp_path / "episode-0.json").read_bytes())
+
+    def read(label, **changes):
+        # Reseal the modified result so its batch and attachment hashes all agree.
+        root = tmp_path / label
+        root.mkdir()
+        (root / "episode-0.json").write_bytes(canonical(dict(record, **changes)))
+        shutil.copyfile(tmp_path / "episode-0.mp4", root / "episode-0.mp4")
+        batch = build(root, job, [], label, 0)
+        return offline.verify(snapshot(root, job, request, [batch]), inventory=index)
+
+    assert read("valid")["successes"] == 1
+    report = read("failure", success=False, score=0.0)
+    assert report["inventory_sha256"] == job.config.environment.sha256
+    assert report["episodes"][0]["success"] is False and report["successes"] == 0
+    for field in ("source", "assets"):
+        with pytest.raises(ValueError, match="RoboDojo revision"):
+            read(field, **{field: "f" * 40})
+    for label, wrong in (
+        ("seed", "2/align_blocks_0.json"),
+        ("task", "1/stack_blocks_0.json"),
+        ("index", "1/align_blocks_1.json"),
+    ):
+        with pytest.raises(ValueError, match="RoboDojo layout"):
+            path = provider / robodojo.LAYOUT_ROOT / wrong
+            read(label, layout_sha256=sha256(path.read_bytes()).hexdigest())
+    index.write_bytes(index.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="environment inventory"):
+        read("changed")
 
 
 def check_evaluation_split(root, cfg, history):
