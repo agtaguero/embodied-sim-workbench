@@ -9,8 +9,8 @@ case "$target" in
 esac
 if (( $# )); then shift; fi
 mounts=()
-for directory in apps contracts src workers tests tools; do
-  mounts+=(--mount "type=bind,src=$PWD/$directory,dst=/workspace/$directory,readonly")
+for path in apps contracts src workers tests tools deploy/images/roles.json; do
+  mounts+=(--mount "type=bind,src=$PWD/$path,dst=/workspace/$path,readonly")
 done
 exec docker run --rm --pull never --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user "$(id -u):$(id -g)" --cpus=4 --memory=8g \
