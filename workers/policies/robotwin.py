@@ -22,4 +22,5 @@ def load(case):
         "RoboTwin_lerobot_v30",
         "RoboTwin_lerobot_v30",
         (240, 320, 3),
+        memory_fraction="0.4",
     )

@@ -114,7 +114,7 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
     requested = sum(
         int(c["resources"]["requests"]["memory"].removesuffix("Gi")) for c in pod["containers"]
     )
-    required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 23040}[key]
+    required = {"libero": 24048, "robotwin": 18944, "robocasa": 18000, "robodojo": 24048}[key]
     assert profiles[0].required_mib(vectorized) == required
     stricter = profiles[0].model_copy(update={"minimum_mib": 30000})
     assert stricter.required_mib(vectorized) == 30000
@@ -122,7 +122,14 @@ def test_locked_schedule_and_bounds(staged_evaluation, site, key, seeds, rows, e
         with pytest.raises(ValueError, match="only LIBERO"):
             profiles[0].required_mib(True)
     for container in pod["containers"]:
-        assert {v["name"]: v.get("value") for v in container["env"]}["MINIMUM_MIB"] == str(required)
+        env = {v["name"]: v.get("value") for v in container["env"]}
+        assert env["MINIMUM_MIB"] == str(required)
+        if container["name"] == "policy":
+            assert env["XLA_PYTHON_CLIENT_MEM_FRACTION"] == ("0.36" if key == "robodojo" else "0.4")
+            assert env["XLA_PYTHON_CLIENT_PREALLOCATE"] == "true"
+            assert env["XLA_FLAGS"] == "--xla_gpu_autotune_level=0"
+        else:
+            assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in env
     license_key = "OMNI_KIT_ACCEPT_EULA"
     for role in pod["containers"]:
         injected = [v for v in role["env"] if v["name"] == license_key]

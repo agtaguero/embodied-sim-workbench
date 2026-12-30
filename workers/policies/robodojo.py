@@ -17,4 +17,5 @@ def load(case):
         "RoboDojo_sim_arx-x5_v30",
         "arx_x5_sim",
         (480, 640, 3),
+        memory_fraction="0.36",
     )

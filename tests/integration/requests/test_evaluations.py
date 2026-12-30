@@ -549,8 +549,8 @@ def test_robodojo_preserves_the_bound_profile_and_enforces_the_measured_floor(
         catalog = site.call("GET", "benchmarks")["benchmarks"]
         dojo = next(item for item in catalog if item["id"] == "robodojo")
         [entry] = dojo["programs"][0]["profiles"]
-        assert entry["digest"] == profile.digest() and entry["minimum_mib"] == 23040
-        assert_memory_threshold(site, candidate, 1, 23040)
+        assert entry["digest"] == profile.digest() and entry["minimum_mib"] == 24048
+        assert_memory_threshold(site, candidate, 1, 24048)
 
 
 def test_full_libero_vector_commits_once_and_cannot_yield_a_partial_prefix(

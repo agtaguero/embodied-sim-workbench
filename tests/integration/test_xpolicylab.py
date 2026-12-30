@@ -32,9 +32,37 @@ def test_seed_must_select_a_released_checkpoint(module, seed):
     ],
 )
 def test_profile_selects_robot_specific_assets(monkeypatch, module, seed, step, asset, shape):
-    monkeypatch.setattr(module, "load_joint", lambda *args: args)
+    def capture(*args, memory_fraction):
+        assert memory_fraction == ("0.36" if module is robodojo else "0.4")
+        return args
+
+    monkeypatch.setattr(module, "load_joint", capture)
     case, _, path, _, asset_id, image_shape = module.load({"seed": seed})
     assert (case["seed"], path, asset_id, image_shape) == (seed, step, asset, shape)
+
+
+@pytest.mark.parametrize(
+    "module,fraction,preallocate,flags",
+    [
+        (robodojo, "0.4", "true", "--xla_gpu_autotune_level=0"),
+        (robotwin, "0.36", "true", "--xla_gpu_autotune_level=0"),
+        (robodojo, "0.36", "false", "--xla_gpu_autotune_level=0"),
+        (robodojo, "0.36", "true", "--xla_gpu_autotune_level=1"),
+        (robodojo, None, "true", "--xla_gpu_autotune_level=0"),
+    ],
+)
+def test_reject_runtime_drift_before_checkpoint_or_gpu(
+    module, fraction, preallocate, flags, monkeypatch
+):
+    key = "XLA_PYTHON_CLIENT_MEM_FRACTION"
+    if fraction is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, fraction)
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", preallocate)
+    monkeypatch.setenv("XLA_FLAGS", flags)
+    with pytest.raises(RuntimeError, match="unverified dual-arm"):
+        module.load({"seed": 0})
 
 
 def test_checkpoint_digest_binds_path_and_content(tmp_path):

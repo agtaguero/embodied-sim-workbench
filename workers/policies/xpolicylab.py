@@ -62,7 +62,15 @@ def checked_output(transform, stats):
     return checked
 
 
-def load_joint(case, root, relative, dataset, asset, image_shape):
+def load_joint(case, root, relative, dataset, asset, image_shape, *, memory_fraction):
+    # Each adapter pins its allocation independently of the dispatcher's
+    # environment. Reject a mismatched Pod before JAX initializes the device.
+    if (
+        os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION") != memory_fraction
+        or os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE") != "true"
+        or os.environ.get("XLA_FLAGS") != "--xla_gpu_autotune_level=0"
+    ):
+        raise RuntimeError("unverified dual-arm inference configuration")
     model_root = checkpoint(root, relative, case["weights"])
     tokenizer(root.parent)
 
@@ -82,9 +90,6 @@ def load_joint(case, root, relative, dataset, asset, image_shape):
         or original.model.action_dim != 32
         or original.model.max_token_len != 200
         or str(original.model.dtype) != "bfloat16"
-        or os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] != "0.4"
-        or os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] != "true"
-        or os.environ["XLA_FLAGS"] != "--xla_gpu_autotune_level=0"
     ):
         raise RuntimeError("unverified dual-arm inference configuration")
     assets = config.AssetsConfig(assets_dir=str(model_root / "assets"), asset_id=asset)
@@ -98,7 +103,13 @@ def load_joint(case, root, relative, dataset, asset, image_shape):
     stats = normalize.load(model_root / "assets" / assets.asset_id)
     policy = policy_config.create_trained_policy(cfg, str(model_root), norm_stats=stats)
     policy._output_transform = checked_output(policy._output_transform, stats)
-    event("loaded", jax=jax.__version__, precision=str(cfg.model.dtype), seed=case["seed"])
+    event(
+        "loaded",
+        jax=jax.__version__,
+        precision=str(cfg.model.dtype),
+        seed=case["seed"],
+        memory_fraction=memory_fraction,
+    )
 
     def infer(obs, *, noise=None):
         return policy.infer(policy_input(obs, image_shape), noise=noise)["actions"]
