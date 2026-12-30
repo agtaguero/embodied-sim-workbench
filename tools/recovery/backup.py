@@ -306,6 +306,11 @@ def audit(config, point, expected):
         with records.exclusive(reclaim=True) as state:
             source.idle(state)
             source.receipt(point, expected)
+            guarded = config.get("snapshot_guard") is not None
+            if guarded:
+                if config["snapshot_guard"] != "wb_snapshot_guard":
+                    raise ValueError("invalid daily backup guard")
+                postgres.check_guard(db, postgres.tables(db))
         try:
             return _verify(vault, point, expected)
         except Exception as error:
@@ -321,11 +326,17 @@ def audit(config, point, expected):
                     "UPDATE protection_checks SET reason=%s,checked_at=clock_timestamp() WHERE point=%s",
                     (code, point),
                 )
-                db.execute(
-                    """UPDATE recovery_state SET issue=%s,verified_point=
-                    CASE WHEN verified_point=%s THEN NULL ELSE verified_point END""",
-                    (code, point),
-                )
+                db.execute("UPDATE recovery_state SET issue=%s", (code,))
+                if guarded:
+                    db.execute(
+                        "SELECT public.wb_invalidate_point(%s::uuid, %s::text)",
+                        (source.identity["origin"], point),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE recovery_state SET verified_point=NULL WHERE verified_point=%s",
+                        (point,),
+                    )
             raise
 
 

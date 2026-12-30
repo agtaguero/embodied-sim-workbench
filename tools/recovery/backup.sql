@@ -58,4 +58,13 @@ GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO wb_backup;
 GRANT UPDATE ON public.wb_snapshot_guard TO wb_backup;
 GRANT UPDATE (operation, max_age_seconds, issue, database_at) ON public.recovery_state TO wb_backup;
 GRANT INSERT, UPDATE (epoch, sha256, point, checked_at, reason) ON public.protection_checks TO wb_backup;
+-- A failed audit can revoke this point, never certify one or overwrite a newer one.
+CREATE FUNCTION public.wb_invalidate_point(uuid, text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    UPDATE public.recovery_state SET verified_point = NULL
+    WHERE origin = $1 AND verified_point = $2 AND operation IS NULL AND hold IS NULL;
+END;
+REVOKE ALL ON FUNCTION public.wb_invalidate_point(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.wb_invalidate_point(uuid, text) TO wb_backup;
 COMMIT;

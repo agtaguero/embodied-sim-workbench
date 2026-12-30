@@ -334,7 +334,9 @@ def check_guard(db, names, *, locked=False):
     with db.transaction():
         db.execute("SET LOCAL search_path = pg_catalog")
         role = db.execute("""SELECT oid FROM pg_roles r WHERE rolname='wb_backup'
-            AND rolname=session_user AND rolname=current_user AND NOT
+            AND rolname=session_user AND rolname=current_user
+            AND has_function_privilege(to_regprocedure('public.wb_invalidate_point(uuid,text)'),
+                'EXECUTE') AND NOT
             (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
              OR has_schema_privilege('public','CREATE')
              OR has_database_privilege(current_database(),'CREATE')
