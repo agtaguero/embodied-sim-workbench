@@ -383,16 +383,79 @@ def test_tree_rejects_indirect_seed_unsupported_name_or_oversize_layout(tmp_path
         dojo.verify_layouts(tmp_path)
 
 
-@pytest.mark.parametrize("clock", [310, 311])
-def test_first_action_event_requires_a_verified_post_action_frame(
-    client, tmp_path, monkeypatch, clock
-):
+@pytest.fixture
+def native_episode(tmp_path, monkeypatch):
     layout = tmp_path / "scene.json"
     layout.write_text("{}")
     case = dict(index=3, seed=0, task="align", group="fixture", max_steps=50)
     monkeypatch.setattr(dojo, "_checked_layout", lambda *a, **kw: (layout, "fixture"))
     events = []
     monkeypatch.setattr(dojo, "event", lambda name, index: events.append((name, index)))
+    env = SimpleNamespace(
+        config_name="arx_x5",
+        task_name="align",
+        eval_seed=0,
+        eval_batch=True,
+        num_envs=1,
+        eval_num=50,
+        robot_action_dim_info=dojo.DIMENSIONS,
+        step_lim=50,
+        obs_manager=SimpleNamespace(collect_freq=25, collect_interval=10),
+        seed_manager=SimpleNamespace(
+            seed_info={3: dict(scene_layout=layout)},
+            get_seeds=lambda max_count: [3],
+            get_seed_scene_info=pytest.fail,
+        ),
+        reset=lambda seed: None,
+        sim=SimpleNamespace(physics_dt=0.004, _sim_step_counter=301),
+        _stream_vision=lambda *_: None,
+        save_video=None,
+        run_eval=pytest.fail,
+        step=lambda: setattr(env.sim, "_sim_step_counter", env.sim._sim_step_counter + 1),
+        robot_manager=SimpleNamespace(
+            get_robot_by_arm_name=lambda name: name,
+            get_end_effector_real_val=lambda name, env_idx_list: {
+                0: [env.sim._sim_step_counter if name == "left_arm" else 0]
+            },
+        ),
+    )
+    return env, case, events
+
+
+def test_unstable_reset_cannot_produce_an_episode(native_episode, client, tmp_path):
+    env, case, events = native_episode
+
+    def reject(*, seed):
+        assert seed == [case["index"]]
+        raise RuntimeError("All scene Unstable Error!")
+
+    env.reset = reject
+    with pytest.raises(RuntimeError, match="All scene Unstable Error"):
+        dojo._episode(env, case, client, tmp_path, "fixture")
+    assert env.seed_manager.get_seed_scene_info is pytest.fail
+    assert not events and not client.ticks and not client.actions
+
+
+@pytest.mark.parametrize("unstable_nums, unstable_envs", [(1, []), (0, [0])])
+def test_unstable_scene_cannot_be_scored_as_completed(
+    native_episode, client, tmp_path, unstable_nums, unstable_envs
+):
+    env, case, events = native_episode
+    env.run_eval = lambda: None
+    env.seed_manager.eval_step = lambda: None
+    env.end_flag = [True]
+    env.unstable_nums = unstable_nums
+    env.unstable_envs = unstable_envs
+    with pytest.raises(ValueError, match="unstable or incomplete RoboDojo episode"):
+        dojo._episode(env, case, client, tmp_path, "fixture")
+    assert not events and not client.ticks and not client.actions
+
+
+@pytest.mark.parametrize("clock", [310, 311])
+def test_first_action_event_requires_a_verified_post_action_frame(
+    native_episode, client, tmp_path, monkeypatch, clock
+):
+    env, case, events = native_episode
     targets = []
 
     def check(_, action, before):
@@ -413,34 +476,7 @@ def test_first_action_event_requires_a_verified_post_action_frame(
             env._stream_vision(0, frame())
         raise StopIteration
 
-    env = SimpleNamespace(
-        config_name="arx_x5",
-        task_name="align",
-        eval_seed=0,
-        eval_batch=True,
-        num_envs=1,
-        eval_num=50,
-        robot_action_dim_info=dojo.DIMENSIONS,
-        step_lim=50,
-        obs_manager=SimpleNamespace(collect_freq=25, collect_interval=10),
-        seed_manager=SimpleNamespace(
-            seed_info={3: dict(scene_layout=layout)},
-            get_seeds=lambda max_count: [3],
-            get_seed_scene_info=pytest.fail,
-        ),
-        reset=lambda seed: None,
-        sim=SimpleNamespace(physics_dt=0.004, _sim_step_counter=301),
-        _stream_vision=lambda *_: None,
-        save_video=None,
-        run_eval=run,
-        step=lambda: setattr(env.sim, "_sim_step_counter", env.sim._sim_step_counter + 1),
-        robot_manager=SimpleNamespace(
-            get_robot_by_arm_name=lambda name: name,
-            get_end_effector_real_val=lambda name, env_idx_list: {
-                0: [env.sim._sim_step_counter if name == "left_arm" else 0]
-            },
-        ),
-    )
+    env.run_eval = run
     with pytest.raises(StopIteration) if clock == 311 else pytest.raises(ValueError, match="clock"):
         dojo._episode(env, case, client, tmp_path, "fixture")
     assert events == ([("first-action", 3)] if clock == 311 else [])
