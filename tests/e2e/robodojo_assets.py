@@ -1,11 +1,13 @@
-"""Offline CPU check for 150 planned RoboDojo garment bindings.
+"""Offline CPU check for RoboDojo material entry points and garment bindings.
 
-Pass the unmodified material root and a separate overlay with six converted USDZs.
+Pass the unmodified material root and a separate overlay with all 16 files.
 Run with Python 3.11, usd-core 25.5.1 and the project on PYTHONPATH.
 """
 
 import json
+import re
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,11 +27,36 @@ from tools.robodojo_assets import (
 )
 from workers.benchmarks.garment_check import FOLD, check_binding, selection
 from workers.benchmarks.robodojo import LAYOUT_ROOT, verify_layouts
+from workers.benchmarks.robodojo_mdl import BASES, selections
 from workers.common.session import canonical
 from workers.common.session import digest as sha
 
 # Canonical relative path -> SHA-256 for the 42 selected USDs and 84 active textures.
 MATERIALS = "02868b9d6db8ae876dc716310400b69c44dd8a0379dc27118d67d97d9ec6a079"
+# Canonical path -> SHA-256 for the table and ground modules used by the pinned tree.
+MODULES = "a13d72ace33c5ef211620fae9750f6fa4fe41964204a409c9aa94d44be79480f"
+
+
+def check_modules(root, layouts):
+    usage = Counter()
+    for member in layouts:
+        scene = json.loads((root / member["path"]).read_bytes())
+        usage.update(key for key in selections(scene).values() if key is not None)
+    modules = {}
+    for key in usage:
+        (path,) = (root / "Assets/Material" / key).glob("*.mdl")
+        require(path.resolve() == path, "indirect MDL module")
+        modules[str(path.relative_to(root / "Assets"))] = checksum = digest(path)
+        # A lexical check specific to these pinned declarations, not an MDL compiler.
+        exports = re.findall(r"(?m)^\s*export\s+material\s+(\w+)\s*\(", path.read_text())
+        if key in BASES:
+            filename, entry, expected = BASES[key]
+            require(path.name == filename and checksum == expected, "wrong MDL revision")
+            require(path.stem not in exports and entry in exports, "wrong MDL override")
+        else:
+            require(path.stem in exports, f"no matching MDL export in {path}")
+    require(sha(canonical(modules)) == MODULES, "different table or ground modules")
+    return {key: usage[key] for key in BASES}
 
 
 def check_layers(root, overlay):
@@ -101,7 +128,7 @@ def compose(package, visual, *, faults=False):
 
 
 def verify(root, overlay):
-    verify_layouts(root)
+    fixes = check_modules(root, verify_layouts(root))
     check_layers(root, overlay)
     selected = {}
     total = 0
@@ -121,7 +148,13 @@ def verify(root, overlay):
                 total += 1
                 subsets += before["subsets"]
     require(sha(canonical(selected)) == MATERIALS, "unexpected garment material contents")
-    return dict(layouts=total, subsets=subsets, material_files=len(selected), sha256=MATERIALS)
+    return dict(
+        layouts=total,
+        subsets=subsets,
+        material_files=len(selected),
+        sha256=MATERIALS,
+        mdl_overrides=fixes,
+    )
 
 
 if __name__ == "__main__":

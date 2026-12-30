@@ -6,5 +6,5 @@
   "worker-sim-robotwin": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robotwin.py", "workers/benchmarks/joint_episode.py", "workers/benchmarks/nvidia_icd.json", "workers/benchmarks/10_nvidia.json"],
   "worker-sim-robocasa": ["workers/common/device.py", "workers/common/session.py", "workers/benchmarks/produce.py", "workers/benchmarks/generate.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robocasa.py"],
   "worker-policy-pi05": ["contracts", "workers/common", "workers/policies", "workers/data/libero.py", "workers/data/trajectory.py", "workers/data/evaluation.py"],
-  "worker-sim-robodojo": ["workers/common/device.py", "workers/common/session.py", "workers/common/evaluation.py", "workers/benchmarks/evaluate.py", "workers/benchmarks/robodojo.py", "workers/benchmarks/garment_check.py", "workers/benchmarks/joint_episode.py"]
+  "worker-sim-robodojo": ["workers/common/device.py", "workers/common/session.py", "workers/common/evaluation.py", "workers/benchmarks/robodojo.py", "workers/benchmarks/robodojo_mdl.py", "workers/benchmarks/garment_check.py", "workers/benchmarks/joint_episode.py"]
 }

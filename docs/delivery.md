@@ -187,6 +187,8 @@ PYTHONPATH=. python tests/e2e/robodojo_assets.py /materials /work/overlay
 
 若清单输出中断，对保留的目录执行 `python -m tools.robodojo_assets verify /work/overlay` 可只读复核并重出清单。核对清单后，在新建的完整副本上按相对路径应用这 16 个文件，含 7 个替换和 9 个新增。不得覆盖原件、已登记环境或其他任务的资产。重算环境清单并重新绑定。单侧在隔离的仿真容器中执行 `python tests/e2e/robodojo.py /out`，使用空的可写输出目录并核对新生成的报告、原始帧和录像。双侧完成后，给[独立读回](../tests/e2e/evaluation_readback.py)追加 `--inventory /path/to/wb-inventory.json`，用当时的环境清单核对每个布局的来源和摘要。
 
+**桌面和地面材质。** 上游按文件名查找 MDL 导出项。[离线复核](../tests/e2e/robodojo_assets.py)另查布局引用的模块摘要和声明。只有 `material_0291/Rug_Carpet.mdl` 和 `material_0508/Caoutchouc.mdl` 缺少同名导出。对锁定的两个文件，[仿真适配器](../workers/benchmarks/robodojo_mdl.py)仅在重置时分别选择模块自带的基础材质 `Rug_Carpet_Base`、`Rubber`，首帧前核对场景实际绑定并记录 `mdl-binding`。此选择用于开发抽测，上游未指定花纹或颜色变体。复验时同时检查渲染日志和实帧，出现未解析着色器、材质回退或绑定不符时隔离该次结果。
+
 确认适用的 [Isaac Sim 许可](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/install_python.html) 后，由站点负责人在执行命名空间维护独立 ConfigMap `workbench-isaac-sim-5-1`，为 `OMNI_KIT_ACCEPT_EULA` 提供确认值。工作台不创建该配置，也不从提交请求或镜像推断许可。只有 RoboDojo 仿真容器引用该键。缺少映射时容器无法启动，值不为 `yes` 时[适配器](../workers/benchmarks/robodojo.py)拒绝启动引擎。恢复到新站点时须重新核对。
 
 可选 `production.json` 为非空数组，提供时替换**全部生产绑定**，省略时沿用已有生产配置。每个启用的基准最多一项，填 `directory`、`recipe`、`layout`、`instruction`、`environment` 和 `simulation`。每份副本仅放 `<benchmark>/`，按[原生示范与生成](#原生示范与生成)准备。其中 `environment` 的清单路径**带基准目录前缀**，仍排除生成的索引。

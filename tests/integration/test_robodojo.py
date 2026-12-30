@@ -11,6 +11,7 @@ from e2e import robodojo as simulator
 
 from tools import robodojo_assets as assets
 from workers.benchmarks import robodojo as dojo
+from workers.benchmarks import robodojo_mdl as mdl
 from workers.benchmarks.garment_check import selection, validate_garment
 
 
@@ -387,6 +388,7 @@ def test_first_action_event_requires_a_verified_post_action_frame(
     client, tmp_path, monkeypatch, clock
 ):
     layout = tmp_path / "scene.json"
+    layout.write_text("{}")
     case = dict(index=3, seed=0, task="align", group="fixture", max_steps=50)
     monkeypatch.setattr(dojo, "_checked_layout", lambda *a, **kw: (layout, "fixture"))
     events = []
@@ -500,3 +502,81 @@ def test_reset_adapts_only_known_material_aliases_and_restores_reader(tmp_path, 
     assert paths == [right + train, right + test, *others]
     assert scene["Fluid"]["water"][0]["visual"]["visual_mdl_path"] == right + fluid
     assert scene["Rigid"] == data["Rigid"]
+
+
+def test_ordinary_layout_does_not_load_kit_or_replace_materials(tmp_path, monkeypatch):
+    layout = tmp_path / "ordinary.json"
+    layout.write_text('{"Table": {"default": "material_0290"}}')
+    monkeypatch.setitem(sys.modules, "env.scene_manager.objects", None)
+    with mdl.bind_materials(None, layout):
+        assert mdl.selections(json.loads(layout.read_bytes())) == {
+            "table": "material_0290",
+            "ground": None,
+        }
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "source", "identifier", "wrong-path", "abort", "fallback", "wrong-export"]
+)
+def test_pinned_mdl_exports_are_scoped_to_the_selected_reset(tmp_path, monkeypatch, fault):
+    layout = tmp_path / "layout.json"
+    layout.write_text(
+        json.dumps(
+            dict(
+                Table=dict(default="material_0291"),
+                Ground=dict(materials=dict(default="material_0508")),
+            )
+        )
+    )
+    monkeypatch.setenv("ROBODOJO_MATERIALS", str(tmp_path))
+    modules, selections, events = {}, {}, []
+
+    def create(path, entry, target):
+        selections[target] = (path, entry)
+
+    paths = {}
+    for kind, folder in mdl.selections(json.loads(layout.read_bytes())).items():
+        filename, entry, _ = mdl.BASES[folder]
+        path = tmp_path / "Assets/Material" / folder / filename
+        path.parent.mkdir(parents=True)
+        path.write_bytes(entry.encode())
+        monkeypatch.setitem(mdl.BASES, folder, (filename, entry, dojo.digest(path.read_bytes())))
+        modules[kind] = SimpleNamespace(create_mdl_material=create)
+        paths[kind] = path
+    if fault == "source":
+        paths["ground"].write_bytes(b"changed")
+    monkeypatch.setitem(sys.modules, "env.scene_manager.objects", SimpleNamespace(**modules))
+    monkeypatch.setattr(
+        mdl, "event", lambda event, **data: events.append((event, data["material"]))
+    )
+
+    def shader(_, kind):
+        path, entry = selections[kind]
+        source = SimpleNamespace(resolvedPath="", path=str(path))
+        return SimpleNamespace(
+            GetSourceAsset=lambda key: None if fault == "fallback" else source,
+            GetSourceAssetSubIdentifier=lambda key: "other" if fault == "wrong-export" else entry,
+        )
+
+    monkeypatch.setattr(mdl, "_shader", shader)
+
+    def reset():
+        with mdl.bind_materials(None, layout):
+            for kind, module in modules.items():
+                path = paths[kind]
+                module.create_mdl_material(
+                    str(path.parent if fault == "wrong-path" else path),
+                    "other" if fault == "identifier" else path.stem,
+                    kind,
+                )
+            if fault == "abort":
+                raise ValueError("aborted")
+
+    if fault:
+        with pytest.raises(ValueError, match="MDL|aborted"):
+            reset()
+        assert not events
+    else:
+        reset()
+        assert events == [("mdl-binding", "Rug_Carpet_Base"), ("mdl-binding", "Rubber")]
+    assert all(module.create_mdl_material is create for module in modules.values())
