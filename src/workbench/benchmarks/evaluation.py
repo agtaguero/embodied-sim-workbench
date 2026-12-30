@@ -5,7 +5,7 @@ from functools import lru_cache
 from statistics import fmean, pstdev
 
 from contracts.api import Manifest
-from contracts.api.evaluation import Program
+from contracts.api.evaluation import DEFAULT_MEMORY, ROBODOJO_MEMORY, Program
 from contracts.execution import Camera, Channel, Layout, Policy, Scenario
 from workbench.benchmarks import libero
 from workbench.benchmarks.production import OPTIONS
@@ -144,7 +144,7 @@ def policy(key, weights, normalization):
         normalization=normalization,
         entry=entry,
         precision="bfloat16",
-        memory="JAX 0.5.3 BFC 40%",
+        memory=ROBODOJO_MEMORY if key == "robodojo" else DEFAULT_MEMORY,
         compilation="--xla_gpu_autotune_level=0",
         preprocessing=preprocessing,
         sampling=f"PCG64(seed, episode, step) float32 normal {horizon}x32, replan every {replan} controls",

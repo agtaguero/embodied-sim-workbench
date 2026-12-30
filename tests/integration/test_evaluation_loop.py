@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from e2e import evaluation_readback as offline
 
+from contracts import Version
 from contracts.api import Manifest, Run, Submission
 from contracts.api.evaluation import Choice
 from contracts.api.trial import Inputs
@@ -20,6 +21,7 @@ from contracts.artifacts import Member
 from contracts.artifacts.evaluation import check_record, check_results
 from contracts.execution import Assignment
 from contracts.trajectory import Sidecar
+from workbench.benchmarks import evaluation
 from workbench.execution.batches import check_batch
 from workers.benchmarks import robodojo
 from workers.benchmarks.evaluate import run
@@ -28,6 +30,20 @@ from workers.common.session import canonical, send
 from workers.data.libero import build
 from workers.data.trajectory import verify_snapshot
 from workers.policies import evaluate
+
+
+def test_recorded_policy_limits_legacy_allocations_to_the_correct_benchmark():
+    weights = Version(version_id="weights", sha256="a" * 64)
+    stats = Version(version_id="stats", sha256="b" * 64)
+    for key in ("robodojo", "robotwin"):
+        current = evaluation.policy(key, weights, stats)
+        assert offline.recorded_policy(key, current)
+        for percent in (35, 36, 40):
+            setting = current.model_copy(update={"memory": f"JAX 0.5.3 BFC {percent}%"})
+            allowed = percent == 40 or (key == "robodojo" and percent == 36)
+            assert offline.recorded_policy(key, setting) == allowed
+            wrong = setting.model_copy(update={"precision": "float16"})
+            assert not offline.recorded_policy(key, wrong)
 
 
 def assignment(task, staged_evaluation, provider, seed, count, keep, group=None):

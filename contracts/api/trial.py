@@ -7,7 +7,7 @@ from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from contracts import Contract, Id, Sha256, Version
 from contracts.api import CreateRun, Manifest, Requirements
-from contracts.api.evaluation import Choice, Program
+from contracts.api.evaluation import DEFAULT_MEMORY, ROBODOJO_MEMORY, Choice, Program
 from contracts.api.production import Recipe, TrainingParent
 from contracts.artifacts import Member
 from contracts.execution import (
@@ -170,6 +170,13 @@ class Profile(Contract):
             raise ValueError("missing evaluation protocol or role")
         return self
 
+    def memory_fraction(self):
+        if self.program.benchmark == "robodojo" and self.policy.memory == ROBODOJO_MEMORY:
+            return "0.36"
+        if self.policy.memory == DEFAULT_MEMORY:
+            return "0.4"
+        raise ValueError("unsupported evaluation memory allocation")
+
     def required_mib(self, vectorized=False):
         # Workstation floors for this workload include headroom. Preserve a stricter
         # site binding without rewriting historical serialized templates.
@@ -177,9 +184,12 @@ class Profile(Contract):
             if self.program.benchmark != "libero":
                 raise ValueError("only LIBERO supports a vectorized run")
             return max(self.minimum_mib, 24048)
-        floor = {"libero": 13824, "robotwin": 18944, "robodojo": 24048}.get(
-            self.program.benchmark, 0
-        )
+        if self.program.benchmark == "robodojo":
+            # Existing 40% installations cannot meet the measured budget on
+            # this workstation. Never silently change a queued run to 36%.
+            floor = 24048 if self.memory_fraction() == "0.36" else 24576
+            return max(self.minimum_mib, floor)
+        floor = {"libero": 13824, "robotwin": 18944}.get(self.program.benchmark, 0)
         return max(self.minimum_mib, floor)
 
     def simulator_gib(self, vectorized):
