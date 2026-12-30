@@ -306,6 +306,15 @@ class Startup:
     work_id: str | None = None
     progressed: float | None = None
 
+    @classmethod
+    def for_dispatch(cls, device, profile, timeout=None):
+        # Cold Kit shader compilation precedes the first camera observation.
+        # A preparation Job for the same profile never loads Kit.
+        if timeout is None:
+            kit = device and profile is not None and profile.program.benchmark == "robodojo"
+            timeout = 480 if kit else 90
+        return cls(not device, timeout)
+
     def stalled(self, now, work_id):
         """Reset the execution deadline only on a durable move to another batch."""
         if self.ready is None:

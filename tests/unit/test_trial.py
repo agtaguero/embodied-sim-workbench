@@ -1,6 +1,7 @@
 import json
 import socket
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -150,6 +151,20 @@ def test_wait_is_not_startup(scheduled):
     assert clock.start == 1010
     assert clock.observe(1029, True, True, False) == "starting"
     assert clock.observe(1030, True, True, False) == "startup-timeout"
+
+
+def test_cold_kit_startup_budget_is_limited_to_device_execution():
+    dojo = SimpleNamespace(program=SimpleNamespace(benchmark="robodojo"))
+    other = SimpleNamespace(program=SimpleNamespace(benchmark="libero"))
+    clock = Startup.for_dispatch(True, dojo)
+    assert clock.observe(1, True, False, False) == "waiting"
+    assert clock.observe(1001, True, True, False) == "starting"
+    assert clock.observe(1480, True, True, False) == "starting"
+    assert clock.observe(1481, True, True, False) == "startup-timeout"
+    assert Startup.for_dispatch(False, dojo) == Startup(True, 90)
+    assert Startup.for_dispatch(True, other) == Startup(False, 90)
+    assert Startup.for_dispatch(True, None) == Startup(False, 90)
+    assert Startup.for_dispatch(True, dojo, 45) == Startup(False, 45)
 
 
 def test_cpu_start_and_role_readiness():
