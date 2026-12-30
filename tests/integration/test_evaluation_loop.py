@@ -400,6 +400,27 @@ def check_download(tmp_path, task, request, history):
                 offline.verify(root, original=original)
 
 
+def test_dojo_gripper_count_excludes_roundoff_and_preserves_raw_actions(tmp_path):
+    # The controller clips at [0, 1]. The native diagnostic allows 1e-5 beyond
+    # either endpoint. An arm joint outside that range is not a gripper.
+    cfg = SimpleNamespace(
+        evaluation=SimpleNamespace(benchmark="robodojo"),
+        layout=SimpleNamespace(state=range(14), actions=range(14)),
+    )
+    actions = np.full((3, 14), 2.0)
+    actions[:, 6] = [-1e-5, np.nextafter(-1e-5, -np.inf), 0.0]
+    actions[:, 13] = [1.00001, 1.0000090979998113, np.nextafter(1.00001, np.inf)]
+    path = tmp_path / "episode-0.npz"
+    np.savez(
+        path, ns=np.arange(4, dtype=np.int64) * 40_000_000, state=np.zeros((4, 14)), actions=actions
+    )
+    record = dict(steps=3, physics_steps=30, gripper_outside=2)
+    _, _, retained = offline.arrays(path, cfg, record)
+    np.testing.assert_array_equal(retained, actions)
+    with pytest.raises(ValueError, match="gripper command count"):
+        offline.arrays(path, cfg, dict(record, gripper_outside=5))
+
+
 def check_dojo_inventory(tmp_path, provider, job, request):
     index = provider / "wb-inventory.json"
     record = json.loads((tmp_path / "episode-0.json").read_bytes())
