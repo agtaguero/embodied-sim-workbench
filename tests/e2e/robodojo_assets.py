@@ -12,15 +12,13 @@ from pathlib import Path
 from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 from tools.robodojo_assets import (
-    DERIVED,
     GARMENTS,
-    LOCAL,
-    MDL_FILES,
     ORIGINAL,
     SOURCES,
     STAND,
     detach,
     digest,
+    inventory,
     localize,
     require,
     validate_package,
@@ -35,13 +33,10 @@ MATERIALS = "02868b9d6db8ae876dc716310400b69c44dd8a0379dc27118d67d97d9ec6a079"
 
 
 def check_layers(root, overlay):
+    inventory(overlay)
     original = root / STAND / "object.usd"
     stand = overlay / STAND / "object.usd"
-    for path, expected in ((original, ORIGINAL), (stand, LOCAL)):
-        require(path.resolve() == path and digest(path) == expected, "wrong camera stand")
-    for name, expected in MDL_FILES.items():
-        path = stand.parent / "Base" / name
-        require(path.resolve() == path and digest(path) == expected, "wrong local MDL file")
+    require(original.resolve() == original and digest(original) == ORIGINAL, "wrong camera stand")
     expected_stand = Sdf.Layer.CreateAnonymous("expected.usda")
     expected_stand.TransferContent(Sdf.Layer.FindOrOpen(str(original)))
     localize(expected_stand)
@@ -51,8 +46,8 @@ def check_layers(root, overlay):
     )
     for key, (expected, texture, count) in SOURCES.items():
         rel = f"{GARMENTS}/{key}/object.usdz"
-        for path, checksum in ((root / rel, expected), (overlay / rel, DERIVED[key])):
-            require(path.resolve() == path and digest(path) == checksum, "wrong package " + rel)
+        path = root / rel
+        require(path.resolve() == path and digest(path) == expected, "wrong package " + rel)
         layer = Sdf.Layer.CreateAnonymous("expected.usd")
         layer.TransferContent(Sdf.Layer.FindOrOpen(str(root / rel)))
         detach(layer, texture, count)

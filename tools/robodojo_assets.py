@@ -15,8 +15,6 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pxr import Gf, Sdf, Usd, UsdUtils
-
 from workers.benchmarks.garment_check import GARMENTS
 
 # Pinned Top_Long ID -> (source hash, texture number, material count).
@@ -69,6 +67,8 @@ def require(condition, why):
 
 def detach(layer, texture, count):
     """Only clear the stale path and corresponding shader connection, preserving all nodes."""
+    from pxr import Sdf
+
     materials = layer.GetPrimAtPath("/World/Looks").nameChildren
     require(len(materials) == count, "unexpected material count")
     for m in materials:
@@ -88,6 +88,8 @@ def detach(layer, texture, count):
 
 
 def validate_package(path):
+    from pxr import Usd, UsdUtils
+
     z = Usd.ZipFile.Open(str(path))
     require(z and z.GetFileNames() == ["object.usd"], "unexpected USDZ members")
     info = z.GetFileInfo("object.usd")
@@ -106,6 +108,8 @@ def validate_package(path):
 
 
 def localize(layer):
+    from pxr import Gf, Sdf
+
     looks = "/root/base_br/rsd455/RSD455/Looks"
     for name in MDL_FILES:
         if not name.endswith(".mdl"):
@@ -134,6 +138,8 @@ def pinned(path, expected):
 
 
 def convert(src, dest, key):
+    from pxr import Sdf, Usd
+
     # Open only a private copy of the verified bytes. Edit an anonymous layer.
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -155,11 +161,44 @@ def convert(src, dest, key):
         else:
             dest.write_bytes(crate.read_bytes())
             out = Sdf.Layer.FindOrOpen(str(dest))
-        require(digest(dest) == (DERIVED[key] if key else LOCAL), f"wrong derivative {src}")
         require(out.ExportToString() == layer.ExportToString(), "USD round-trip changed properties")
 
 
+def layers():
+    return {f"{GARMENTS}/{key}/object.usdz": key for key in SOURCES} | {f"{STAND}/object.usd": None}
+
+
+def inventory(overlay):
+    """Check the complete overlay before publishing or recovering a lost receipt."""
+    expected = {
+        Path(name): (SOURCES[key][0], DERIVED[key]) if key else (ORIGINAL, LOCAL)
+        for name, key in layers().items()
+    }
+    for name, checksum in MDL_FILES.items():
+        expected[Path(STAND) / "Base" / name] = (checksum, checksum)
+
+    # Even an extra layout or JPEG would override an input verified in the original tree.
+    directories = {p for path in expected for p in path.parents}
+    require(overlay.resolve() == overlay and overlay.is_dir(), "invalid overlay directory")
+    for directory in directories:
+        folder = overlay / directory
+        require(folder.resolve() == folder and folder.is_dir(), "missing or indirect directory")
+        for item in folder.iterdir():
+            rel = item.relative_to(overlay)
+            allowed = rel in directories if item.is_dir() else rel in expected and item.is_file()
+            require(not item.is_symlink() and allowed, "unexpected overlay entry " + str(rel))
+
+    rows = []
+    for rel, (source, checksum) in sorted(expected.items(), key=lambda x: str(x[0])):
+        path = overlay / rel
+        require(path.is_file() and digest(path) == checksum, "wrong derivative " + str(rel))
+        rows.append(dict(path=str(rel), source=source, sha256=checksum, size=path.stat().st_size))
+    return rows
+
+
 def build(root, materials, destination):
+    from pxr import Usd
+
     require(
         version("usd-core") == "25.5.1" and Usd.GetVersion() == (0, 25, 5), "use usd-core 25.5.1"
     )
@@ -171,39 +210,34 @@ def build(root, materials, destination):
     require(
         destination.resolve() == destination and not destination.exists(), "expected fresh output"
     )
-    rows = []
-    layers = {f"{GARMENTS}/{key}/object.usdz": key for key in SOURCES}
-    layers[f"{STAND}/object.usd"] = None
     with TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "overlay"
-        for rel, key in layers.items():
+        for rel, key in layers().items():
             path = stage / rel
             path.parent.mkdir(parents=True)
             convert(root / rel, path, key)
-            rows.append(
-                dict(
-                    path=rel,
-                    source=SOURCES[key][0] if key else ORIGINAL,
-                    sha256=digest(path),
-                    size=path.stat().st_size,
-                )
-            )
         for name, checksum in MDL_FILES.items():
             rel = f"{STAND}/Base/{name}"
             path = stage / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(pinned(materials / path.name, checksum))
-            rows.append(
-                dict(path=rel, source=checksum, sha256=digest(path), size=path.stat().st_size)
-            )
+        rows = inventory(stage)
         stage.rename(destination)
-    return sorted(rows, key=lambda row: row["path"])
+    return rows
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="original tree containing Assets/")
-    parser.add_argument("materials", type=Path, help="flat isaac-materials directory")
-    parser.add_argument("output", type=Path, help="new overlay outside the originals")
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("build", help="create derivatives in a new directory")
+    create.add_argument("root", type=Path, help="original tree containing Assets/")
+    create.add_argument("materials", type=Path, help="flat isaac-materials directory")
+    create.add_argument("output", type=Path, help="new overlay outside the originals")
+    inspect = commands.add_parser("verify", help="check all derivatives and reissue the receipt")
+    inspect.add_argument("output", type=Path, help="existing overlay")
     args = parser.parse_args()
-    print(json.dumps(build(args.root, args.materials, args.output), indent=2))
+    if args.command == "build":
+        report = build(args.root, args.materials, args.output)
+    else:
+        report = inventory(args.output)
+    print(json.dumps(report, indent=2))

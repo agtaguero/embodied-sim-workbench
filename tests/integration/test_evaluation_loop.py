@@ -417,6 +417,8 @@ def check_dojo_inventory(tmp_path, provider, job, request):
     report = read("failure", success=False, score=0.0)
     assert report["inventory_sha256"] == job.config.environment.sha256
     assert report["episodes"][0]["success"] is False and report["successes"] == 0
+    with pytest.raises(ValueError, match="unexpected garment"):
+        read("extra", garment={})
     for field in ("source", "assets"):
         with pytest.raises(ValueError, match="RoboDojo revision"):
             read(field, **{field: "f" * 40})
@@ -431,6 +433,37 @@ def check_dojo_inventory(tmp_path, provider, job, request):
     index.write_bytes(index.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="environment inventory"):
         read("changed")
+
+
+@pytest.mark.parametrize("variant,split", [("", "train"), ("_random", "test")])
+def test_garment_readback_checks_both_textures_in_the_selected_split(variant, split):
+    scenario = SimpleNamespace(seed=2, task="fold_clothes" + variant)
+    name = "Fabric017_1K_JPG.usd"
+    base = "Assets/Material/Garment/" + split + "/"
+    folder = base + "Fabric017_1K-JPG/"
+    textures = {"BaseColor.jpg": "a" * 64, "Roughness.jpg": "b" * 64}
+    files = {
+        f"{robodojo.LAYOUT_ROOT}/2/{scenario.task}_1.json": "c" * 64,
+        base + name: "d" * 64,
+        **{folder + key: value for key, value in textures.items()},
+    }
+    garment = dict(material=name, textures=textures, subsets=2)
+    record = dict(layout_sha256="c" * 64, garment=garment)
+    offline.check_dojo_scene(files, scenario, 1, record)
+    for change in (
+        dict(material="Forge_1K_JPG.usd"),
+        dict(textures={**textures, "BaseColor.jpg": "0" * 64}),
+        dict(textures={"BaseColor.jpg": "a" * 64}),
+        dict(subsets=False),
+    ):
+        with pytest.raises(ValueError, match="garment"):
+            offline.check_dojo_scene(
+                files, scenario, 1, dict(record, garment={**garment, **change})
+            )
+    wrong = "train" if split == "test" else "test"
+    swapped = {k.replace(split + "/", wrong + "/"): v for k, v in files.items()}
+    with pytest.raises(ValueError, match="garment material"):
+        offline.check_dojo_scene(swapped, scenario, 1, record)
 
 
 def check_evaluation_split(root, cfg, history):
