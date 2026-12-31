@@ -388,7 +388,7 @@ def native_episode(tmp_path, monkeypatch):
     layout = tmp_path / "scene.json"
     layout.write_text("{}")
     case = dict(index=3, seed=0, task="align", group="fixture", max_steps=50)
-    monkeypatch.setattr(dojo, "_checked_layout", lambda *a, **kw: (layout, "fixture"))
+    monkeypatch.setattr(dojo, "_checked_layout", lambda case, *, expected: (layout, expected))
     events = []
     monkeypatch.setattr(dojo, "event", lambda name, index: events.append((name, index)))
     env = SimpleNamespace(
@@ -424,12 +424,48 @@ def native_episode(tmp_path, monkeypatch):
     return env, case, events
 
 
+def test_other_egg_layouts_keep_native_placement(native_episode, client, tmp_path, monkeypatch):
+    env, case, events = native_episode
+    env.task_name = case["task"] = "fill_egg_holder"
+
+    class Holder:
+        def apply_saved_pose(self):
+            pytest.fail("not in the mock reset")
+
+    original = Holder.apply_saved_pose
+    monkeypatch.setitem(
+        sys.modules,
+        "env.scene_manager.objects.articulation",
+        SimpleNamespace(ArticulationObject=Holder),
+    )
+
+    def reset(*, seed):
+        assert seed == [case["index"]]
+        assert Holder.apply_saved_pose is original
+        raise StopIteration("native placement")
+
+    env.reset = reset
+    env.seed_manager.seed_info = dict.fromkeys(range(50), env.seed_manager.seed_info[3])
+    env.seed_manager.get_seeds = lambda max_count: [case["index"]]
+    for seed in range(3):
+        env.eval_seed = case["seed"] = seed
+        for index in range(50):
+            if (seed, index) == (2, 0):
+                continue
+            case["index"] = index
+            checksum = dojo.SAMPLE_LAYOUTS[case["task"]][seed] if index == 0 else "fixture"
+            with pytest.raises(StopIteration, match="native placement"):
+                dojo._episode(env, case, client, tmp_path, checksum)
+    assert not events and not client.ticks and not client.actions
+
+
 @pytest.mark.parametrize(
     "fault, error, message",
     [
         (None, StopIteration, "reached evaluation"),
         ("already-off", StopIteration, "reached evaluation"),
         ("unknown", ValueError, "unknown automatic physics"),
+        ("layout", ValueError, "egg holder layout digest"),
         ("update", RuntimeError, "Kit update failed"),
         ("advanced", ValueError, "physics advanced"),
         ("missing", ValueError, "missing egg holder"),
@@ -446,6 +482,8 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     env, case, events = native_episode
     case.update(task="fill_egg_holder", seed=2, index=0)
     env.task_name, env.eval_seed = case["task"], case["seed"]
+    checksum = dojo.SAMPLE_LAYOUTS[case["task"]][case["seed"]] if fault != "layout" else "0" * 64
+    monkeypatch.setattr(dojo, "event", lambda name, **fields: events.append((name, fields)))
     env.seed_manager.seed_info[0] = env.seed_manager.seed_info.pop(3)
     env.seed_manager.get_seeds = lambda max_count: [0]
     setting = "/app/player/playSimulations"
@@ -482,6 +520,7 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     )
 
     def reset(*, seed):
+        assert fault != "layout"
         assert seed == [0] and settings[setting] is initial
         # The first native reset creates the simulation backend.
         env.sim = backend
@@ -501,12 +540,30 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     env.reset = reset
     env.run_eval = run
     with pytest.raises(error, match=message):
-        dojo._episode(env, case, client, tmp_path, "fixture")
-    assert updates == ([] if fault in ("missing", "other", "unknown", "disable") else [False])
+        dojo._episode(env, case, client, tmp_path, checksum)
+    assert updates == (
+        [] if fault in ("missing", "other", "unknown", "disable", "layout") else [False]
+    )
     assert settings == {setting: False if fault == "restore" else initial}
     assert Holder.apply_saved_pose is original
     assert env.seed_manager.get_seed_scene_info is pytest.fail
-    assert not events and not client.ticks and not client.actions
+    if fault in (None, "already-off"):
+        assert events == [
+            (
+                "egg-holder-placement",
+                dict(
+                    seed=2,
+                    index=0,
+                    layout_sha256=checksum,
+                    automatic=initial,
+                    before=342,
+                    after=342,
+                ),
+            )
+        ]
+    else:
+        assert not events
+    assert not client.ticks and not client.actions
 
 
 def test_unstable_reset_cannot_produce_an_episode(native_episode, client, tmp_path):
