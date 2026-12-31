@@ -101,7 +101,9 @@ def manual(args, config, store, ledger):
     with TemporaryDirectory(dir=config["work"]) as work:
         tree = Path(work) / "source"
         export(args.revision, tree)
-        target = settings(config, tree)
+        # The first worker image must exist before it can be bound to a template.
+        if args.action != "build":
+            target = settings(config, tree)
         if args.action == "build":
             previous = json.loads(args.builds.read_bytes()) if args.builds else {}
             result = build(tree, args.revision, config, store, previous, registry)

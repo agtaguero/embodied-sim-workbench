@@ -1,7 +1,9 @@
 """Validate an entire release against current evidence before entering the site transaction."""
 
+import argparse
 import json
 import os
+import re
 
 from tools.delivery.build import SHA, command, migrations, scope
 from tools.delivery.transaction import Rollout, require_live
@@ -14,7 +16,57 @@ def chart_snapshot(directory):
     }
 
 
+def admission_args(argv):
+    """Find a direct Python module invocation, never a wrapper's arguments."""
+    if not argv or not re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?)?", os.path.basename(argv[0])):
+        return None
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+        elif not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            break
+        elif option := re.fullmatch(r"-[^cmWX]*([cmWX])(.*)", arg):
+            # Python accepts grouped switches and both separate and attached
+            # operands. -W and -X consume a value, -c and -m end option parsing.
+            flag, attached = option.groups()
+            value = attached or next(args, None)
+            if flag == "m" and value == "tools.delivery.admission":
+                return list(args)
+            if flag in ("c", "m"):
+                break
+    return None
+
+
+class SettingsParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Do not print operator arguments or exit the delivery process.
+        raise ValueError("invalid admission open --bindings command")
+
+
+def check_worker_settings(config):
+    # Only the built-in open command uses admission.binding(). Independent sites
+    # own their operator contract. verify_inputs ties these roles to the builds.
+    if not any(role.startswith("worker-") for role in config.get("bases", {})):
+        return
+    args = admission_args(config.get("maintenance", {}).get("open", []))
+    if args is None:
+        return
+    runtime = config["runtime"]
+    template = runtime.get("template") if isinstance(runtime, dict) else None
+    if not isinstance(template, str) or not re.fullmatch("[a-f0-9]{64}", template):
+        raise ValueError("worker images require an approved runtime.template")
+    # Check the argument here. The operator still validates the immutable file,
+    # namespace and complete promoted references when opening admission.
+    from tools.delivery.admission import parse_args
+
+    options = parse_args(SettingsParser(add_help=False, allow_abbrev=False), args)
+    if options.action != "open" or options.bindings is None:
+        raise ValueError("worker images require admission open --bindings")
+
+
 def settings(config, tree):
+    check_worker_settings(config)
     return dict(
         site=config["site"],
         namespace=config["namespace"],
@@ -49,6 +101,64 @@ def required_checks(previous, builds, target):
     return tests
 
 
+def scheduler_templates(services):
+    # Component names are configurable. Exclude only known non-dispatching
+    # entry points. A wrapper or an unfamiliar command might run the scheduler.
+    def independent(command):
+        if command[:2] in (["python", "-m"], ["python3", "-m"]):
+            command = command[2:]
+            if command[:1] in (["apps.orchestrator.collector"], ["http.server"]):
+                return True
+        return command[:2] in (
+            ["uvicorn", "apps.api.trial:application"],
+            ["uvicorn", "apps.web.gateway:application"],
+        )
+
+    return {
+        name: spec
+        for name, spec in services.items()
+        if name == "scheduler" or not independent(spec.get("command") or [])
+    }
+
+
+def compatible_images(previous, target, images):
+    """Return the site refs that a no-drain upgrade must preserve."""
+    if not previous or target.get("compatible") is not True:
+        return {}
+    old = previous["target"]
+    live = previous["values"]["images"]
+    before, after = (
+        runtime.get("template") if isinstance(runtime, dict) else None
+        for runtime in (old["runtime"], target["runtime"])
+    )
+    fixed = set()
+    prior = scheduler_templates(old["services"])
+    proposed = scheduler_templates(target["services"])
+    if prior or proposed:
+        # The chart recreates the scheduler on Pod template changes. Its startup
+        # recovery interrupts live Jobs, and it reads the dispatch template once.
+        if (
+            digest(prior) != digest(proposed)
+            or old.get("chart") != target.get("chart")
+            or before != after
+        ):
+            raise ValueError("scheduler change requires maintenance and requalification")
+        # The chart selects the role by key, independently of the command.
+        fixed.update("web" if name == "web" else "control" for name in prior)
+    if before and before == after:
+        # Admission checks the entire worker map against the immutable trial.
+        # Include added roles as well as removed ones, before changing active.
+        fixed.update(role for role in live.keys() | images.keys() if role.startswith("worker-"))
+    if any(
+        role not in live
+        or role not in images
+        or live[role].partition("@")[2] != images[role].partition("@")[2]
+        for role in fixed
+    ):
+        raise ValueError("bound image change requires maintenance and requalification")
+    return {role: live[role] for role in fixed}
+
+
 def check_retention(images, bindings, exceptions=()):
     if not 0 < len(images) <= 8:
         raise ValueError("target count")
@@ -73,6 +183,7 @@ def qualify(store, builds, target, checks, runner, *, source=None, policy=None):
         raise RuntimeError("pending site operation")
     prior = store.read("Release", state["active"]) if state["active"] else None
     images = {role: store.read("BuildResult", key)["image"] for role, key in builds.items()}
+    compatible_images(prior, target, images)
     evidence = {}
     for test in required_checks(prior, builds, target):
         argv = checks[test]
@@ -246,6 +357,7 @@ def release(
         )
         check_retention(proof["images"], [old, previous, *bindings()])
         builds = qualified_builds(store, proof)
+        fixed = compatible_images(current, target, proof["images"])
         if guard:
             guard(state)
         state["pending"] = dict(
@@ -264,6 +376,11 @@ def release(
         rollout = Rollout(store, state, platform, operator, maintenance)
         rollout.step("copy")
         images = {role: registry.promote(row, old.get(role)) for role, row in builds.items()}
+        if any(images[role] != ref for role, ref in fixed.items()):
+            # Even a renamed registry path changes the Pod template or
+            # violates the active worker binding. Helm has not run yet.
+            rollout.withdraw()
+            raise ValueError("site image change requires maintenance and requalification")
         state["pending"]["values"] = dict(
             images=images,
             qualification=qualification,

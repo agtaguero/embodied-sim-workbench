@@ -8,6 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
+
 from contracts.api import CreateRun
 from contracts.api.trial import Trial
 from workbench.access import Conflict, Denied, User, member
@@ -90,12 +92,70 @@ def events(log):
             line = line[length:].lstrip()
 
 
+def save_details(db, attempt, details):
+    details["log"] = [
+        {"role": name, "event": entry["event"][:80], "at": entry["at"]}
+        for name in ("benchmark", "policy", "data")
+        for entry in details.get(name, ())[-8:]
+    ]
+    if "event_warning" in details:
+        details["log"].append(details["event_warning"])
+    db.execute(
+        "UPDATE native_jobs SET details=%s WHERE attempt=%s",
+        (json.dumps(details), attempt),
+    )
+
+
+def clear_event_warning(db, attempt, details):
+    if details.pop("event_warning", None):
+        details.pop("event_errors")
+        save_details(db, attempt, details)
+
+
+def poll_events(job, key, db, attempt, details):
+    """Only the optional Events read may back off. Identity and release stay strict."""
+    retry_after = 0
+    try:
+        details[key] = job.observations()
+    except (
+        httpx.TimeoutException,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+    ) as exc:
+        error = type(exc).__name__
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code not in (408, 429, 500, 502, 503, 504):
+            raise
+        error = f"HTTP {code}"
+        header = exc.response.headers.get("Retry-After", "")
+        if header.isdecimal() and len(header) <= 9:
+            retry_after = int(header)
+    else:
+        clear_event_warning(db, attempt, details)
+        return 3
+
+    # Job and Pod queries use different UIDs and independent retry budgets.
+    previous = details.get("event_errors", 0) if key in details else 0
+    details[key] = []
+    count = details["event_errors"] = previous + 1
+    delay = max(retry_after, 3 * 2 ** min(count - 1, 4))
+    details["event_warning"] = {
+        "role": "scheduler",
+        "event": f"Events {error}, retry {count} in {delay}s",
+        "at": time.time(),
+    }
+    save_details(db, attempt, details)
+    return delay
+
+
 def watch(db, key, attempt, job, clock, details, begin, *, preparation, scheduled_run=False):
     """One poll per iteration so preparation and execution can progress independently."""
     bound = False
     phase = None
     seen = {}
-    next_events = 0
+    next_events = next_job_events = 0
     while True:
         progress = db.execute(
             "SELECT state,next_work_id FROM runs WHERE project=%s AND id=%s", key
@@ -111,6 +171,24 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
             if reason and (preparation or not bound):
                 return reason
         pod = job.current()
+        if pod is None:
+            # A Job can be admitted even when its controller cannot create a Pod.
+            for condition in job.conditions:
+                if condition["status"] == "True" and condition["type"] in (
+                    "Failed",
+                    "FailureTarget",
+                ):
+                    details["job_failure"] = condition.get("reason", condition["type"])
+                    return "job-failed"
+            now = time.monotonic() - begin
+            if now >= next_job_events:
+                delay = poll_events(job, "job_events", db, attempt, details)
+                next_job_events = time.monotonic() - begin + delay
+                if any(event["reason"] == "FailedCreate" for event in details["job_events"]):
+                    # A controller retry may already have created a Pod since our list.
+                    pod = job.current()
+                    if pod is None:
+                        return "pod-create-failed"
         if pod:
             status = pod["status"]
             scheduled = any(
@@ -120,11 +198,13 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
             allocated = not clock.cpu and job.allocated(pod)
             now = time.monotonic() - begin
             if phase != "running" and now >= next_events:
-                details["events"] = job.observations()
-                next_events = now + 3
+                # A new UID has a separate event stream. Do not delay its first
+                # mount check behind a Job retry that could outlast startup.
+                delay = poll_events(job, "events", db, attempt, details)
+                next_events = time.monotonic() - begin + delay
                 for record in details["events"]:
                     if record["reason"] in ("FailedMount", "FailedAttachVolume"):
-                        return "missing-input" if "/ready/" in record["message"] else "volume-error"
+                        return "missing-input" if record["ready_path"] else "volume-error"
                     if record["reason"] in ("NodeNotReady", "NodeLost"):
                         return "node-unavailable"
             if scheduled and (clock.cpu or allocated) and not bound:
@@ -186,15 +266,7 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
                     details[role] = records
             if scheduled_run and now >= details.get("poll", 0):
                 details["poll"] = now + 3
-                details["log"] = [
-                    {"role": name, "event": entry["event"][:80], "at": entry["at"]}
-                    for name in ("benchmark", "policy", "data")
-                    for entry in details.get(name, ())[-8:]
-                ]
-                db.execute(
-                    "UPDATE native_jobs SET details=%s WHERE attempt=%s",
-                    (json.dumps(details), attempt),
-                )
+                save_details(db, attempt, details)
             codes = [
                 r["state"]["terminated"]["exitCode"]
                 for r in roles + init
@@ -239,6 +311,8 @@ def watch(db, key, attempt, job, clock, details, begin, *, preparation, schedule
             stage = clock.observe(now, scheduled, allocated, ready)
             if stage != phase:
                 phase = stage
+                if phase == "running":
+                    clear_event_warning(db, attempt, details)
                 print(phase, job.pod_uid, round(now, 3), job.claim, flush=True)
                 db.execute("UPDATE native_jobs SET phase=%s WHERE attempt=%s", (stage, attempt))
             if phase == "startup-timeout" or clock.stalled(

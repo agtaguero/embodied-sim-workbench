@@ -1,7 +1,10 @@
 import json
 from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -12,7 +15,7 @@ from contracts.api.trial import Trial
 from contracts.artifacts import Member
 from contracts.execution import Assignment, Binding
 from workbench.access import Conflict, Pod
-from workbench.execution import gates, queue, retention
+from workbench.execution import cluster, gates, queue, retention
 from workers.data import prepare as preparation
 from workers.data.inspect_file import inspect
 
@@ -404,3 +407,301 @@ def test_only_one_automatic_repair_after_confirmed_loss(site, enabled, failure):
         assert not Scheduler(db, None).register("prepare")
         assert not Scheduler(db, None).register("device")
         assert site.call("GET", "runs/" + run["run_id"] + "/status")["failure"] == failure
+
+
+@pytest.mark.parametrize("signal", ["FailedCreate", "FailureTarget", "Failed"])
+def test_no_pod_creation_failure_reclaims_job_before_manual_retry(
+    site, enabled, signal, monkeypatch
+):
+    run_id = site.call("PUT", "requests/one", enabled.default)["run_id"]
+    uid = uuid4().hex
+    conditions = [{"type": "Failed", "status": "False"}]
+    events = [{"involvedObject": {"uid": "old"}, "reason": "FailedCreate"}]
+    claims = []
+    deleted = False
+    gone = False
+
+    def respond(request):
+        nonlocal deleted
+        path = request.url.path
+        if request.method == "POST":
+            assert path.endswith("/jobs")
+            body = json.loads(request.content)
+            body["metadata"]["uid"] = uid
+            return httpx.Response(201, json=body)
+        if request.method == "DELETE":
+            assert path.endswith("/jobs/" + job.name)
+            assert json.loads(request.content) == {
+                "propagationPolicy": "Foreground",
+                "preconditions": {"uid": uid},
+            }
+            deleted = True
+            return httpx.Response(202)
+        if path.endswith("/jobs/" + job.name):
+            if gone:
+                return httpx.Response(404)
+            body = {**job.body, "metadata": {**job.body["metadata"], "uid": uid}}
+            return httpx.Response(200, json={**body, "status": {"conditions": conditions}})
+        if path.endswith("/events"):
+            assert request.url.params["fieldSelector"] == "involvedObject.uid=" + uid
+            return httpx.Response(200, json={"items": events})
+        if path.endswith("/resourceclaims"):
+            return httpx.Response(200, json={"items": claims})
+        assert path.endswith("/pods")
+        return httpx.Response(200, json={"items": []})
+
+    budget = Mock()
+    with (
+        site.db.session() as db,
+        httpx.Client(transport=httpx.MockTransport(respond), base_url="https://kube.test") as kube,
+    ):
+        scheduler = Scheduler(db, kube, timeout=1, budget=budget, site=enabled)
+        free(db, registered(site, db, "prepare"), "succeeded")
+        item = scheduler.register("device")
+        job = item.job
+        scheduler.start(item)
+        clock = Mock()
+        clock.monotonic.return_value = item.begin + 600
+        monkeypatch.setattr("apps.orchestrator.trial.time", clock)
+        scheduler.step()
+        assert not deleted and item.clock.start is None
+        if signal == "FailedCreate":
+            events.append(
+                {"involvedObject": {"uid": uid}, "reason": "FailedCreate", "message": "private"}
+            )
+            failure = "pod-create-failed"
+        else:
+            conditions.append({"type": signal, "status": "True", "reason": "BackoffLimitExceeded"})
+            failure = "job-failed"
+        # Recovery still needs to verify and remove a Job that failed before binding.
+        recovered = cluster.Job(kube, job.body)
+        with pytest.raises(RuntimeError, match="identity changed"):
+            recovered.recover("replaced", None)
+        recovered.recover(uid, None)
+        assert recovered.uid == uid and recovered.pod_uid is None
+        clock.monotonic.return_value += 4
+        scheduler.step()
+        assert deleted and item.outcome == failure
+        if signal == "FailedCreate":
+            [event] = item.details["job_events"]
+            assert event == {"reason": "FailedCreate", "count": 1, "time": None}
+        else:
+            assert item.details["job_failure"] == "BackoffLimitExceeded"
+        scheduler.step()
+        assert item.attempt in scheduler.active
+        budget.release.assert_not_called()
+        path = "runs/" + run_id
+        site.call("POST", path + "/actions/retry", code=409)
+        # A delayed claim may be the only evidence of a Pod we never saw.
+        gone = True
+        owner = dict(kind="Pod", name=job.name + "-abcde", uid=uuid4().hex)
+        claims.append({"metadata": {"name": "one", "ownerReferences": [owner]}})
+        scheduler.step()
+        assert item.attempt in scheduler.active
+        budget.release.assert_not_called()
+        consumer = dict(resource="pods", name=owner["name"], uid=owner["uid"])
+        claims[:] = [{"metadata": {"name": "two"}, "status": {"reservedFor": [consumer]}}]
+        scheduler.step()
+        assert item.attempt in scheduler.active
+        budget.release.assert_not_called()
+        consumer.update(name="trial-" + uuid4().hex + "-abcde", uid=uuid4().hex)
+        scheduler.step()
+        assert not scheduler.active
+        budget.release.assert_called_once_with(item.attempt)
+        status = site.call("GET", path + "/status")
+        assert status["failure"] == failure
+        attempt = status["attempts"][0]
+        assert attempt["released"] and attempt["job_uid"] == uid and attempt["pod_uid"] is None
+        site.call("POST", path + "/actions/retry")
+        assert queue.candidate(db, "device", 1, project=site.project)["run_id"] == run_id
+
+
+@pytest.fixture
+def waiting_job(site, enabled, monkeypatch):
+    site.call("PUT", "requests/poll", enabled.default)
+    state = SimpleNamespace(pods=[], fault=None, events=Mock())
+
+    def respond(request):
+        assert request.method == "GET"
+        path = request.url.path
+        if state.fault and state.fault[0] in path.split("/"):
+            return httpx.Response(state.fault[1])
+        if path == job.jobs + "/" + job.name:
+            return httpx.Response(200, json={"metadata": {"uid": job.uid}})
+        if path == job.pods:
+            return httpx.Response(200, json={"items": state.pods})
+        assert path == job.events and request.extensions["timeout"]["read"] == 2
+        uid = job.pod_uid or job.uid
+        assert request.url.params["fieldSelector"] == "involvedObject.uid=" + uid
+        return state.events(uid)
+
+    with (
+        site.db.session() as db,
+        httpx.Client(transport=httpx.MockTransport(respond), base_url="https://kube.test") as kube,
+    ):
+        scheduler = Scheduler(db, kube, site=enabled, timeout=1)
+        item = scheduler.register("prepare")
+        job = item.job
+        job.uid = uuid4().hex
+        monkeypatch.setattr(job, "create", lambda: None)
+        pod = {
+            "metadata": {
+                "uid": uuid4().hex,
+                "ownerReferences": [{"controller": True, "uid": job.uid}],
+            },
+            "spec": job.body["spec"]["template"]["spec"],
+            "status": {"phase": "Pending"},
+        }
+        scheduler.start(item)
+        yield scheduler, item, state, pod
+        free(db, item, "interrupted")
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_transient_failed_create_rechecks_pod_identity(waiting_job, valid):
+    scheduler, item, state, pod = waiting_job
+    if not valid:
+        pod["metadata"]["ownerReferences"][0]["uid"] = "unrelated"
+
+    def events(uid):
+        if not state.pods:
+            # The controller recovered between the first list and the event lookup.
+            state.pods.append(pod)
+            row = {"involvedObject": {"uid": uid}, "reason": "FailedCreate"}
+            return httpx.Response(200, json={"items": [row]})
+        assert uid == pod["metadata"]["uid"]
+        return httpx.Response(200, json={"items": []})
+
+    state.events.side_effect = events
+    if valid:
+        scheduler.step()
+        assert item.job.pod_uid == pod["metadata"]["uid"] and item.details["events"] == []
+    else:
+        with pytest.raises(RuntimeError, match="unverified Pod"):
+            scheduler.step()
+        assert item.job.pod_uid is None
+    assert item.clock.start is None and item.outcome is None
+
+
+@pytest.mark.parametrize("fault", [429, 503, httpx.ReadTimeout, httpx.RemoteProtocolError])
+@pytest.mark.parametrize("pending", [False, True])
+def test_optional_events_back_off_without_blocking_pod_discovery(
+    site, waiting_job, monkeypatch, fault, pending
+):
+    scheduler, item, state, pod = waiting_job
+    if pending:
+        state.pods.append(pod)
+
+    def events(uid):
+        if state.events.call_count <= 2:
+            if isinstance(fault, type):
+                raise fault("private details")
+            headers = {"Retry-After": "9"} if fault == 429 else {}
+            return httpx.Response(fault, headers=headers, text="private error")
+        row = {"involvedObject": {"uid": uid}, "reason": "FailedScheduling", "message": "private"}
+        return httpx.Response(200, json={"items": [row]})
+
+    state.events.side_effect = events
+    clock = Mock()
+    clock.monotonic.return_value = item.begin + 600
+    clock.time.return_value = 12345
+    monkeypatch.setattr("apps.orchestrator.trial.time", clock)
+    key = "events" if pending else "job_events"
+    item.details[key] = [{"reason": "NodeLost" if pending else "FailedCreate"}]
+    scheduler.step()
+    assert item.details[key] == []
+    assert state.events.call_count == 1
+    assert item.outcome is None and item.clock.start is None
+    delay = 9 if fault == 429 else 3
+    clock.monotonic.return_value += delay - 1
+    scheduler.step()
+    assert state.events.call_count == 1
+    clock.monotonic.return_value += 1
+    scheduler.step()
+    assert state.events.call_count == 2
+    clock.monotonic.return_value += 4
+    scheduler.step()
+    assert state.events.call_count == 2 and item.outcome is None
+    status = site.call("GET", "runs/" + item.key[1] + "/status")
+    [warning] = status["attempts"][0]["log"]
+    assert warning["role"] == "scheduler" and "Events" in warning["event"]
+    assert (fault.__name__ if isinstance(fault, type) else str(fault)) in warning["event"]
+    clock.monotonic.return_value += 60
+    scheduler.step()
+    assert state.events.call_count == 3 and item.details["log"] == []
+    assert item.details[key][0]["reason"] == "FailedScheduling"
+    assert "private" not in json.dumps(item.details)
+    assert item.outcome is None and item.clock.start is None
+
+
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [("events", 401), ("events", 403), ("events", 422), ("jobs", 503), ("pods", 429)],
+)
+def test_permanent_events_errors_and_identity_failures_propagate(waiting_job, target, code):
+    scheduler, item, state, _ = waiting_job
+    state.fault = (target, code)
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        scheduler.step()
+    assert error.value.response.status_code == code
+    assert item.outcome is None and item.job.pod_uid is None
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_mount_events_keep_classification_without_logging_raw_messages(waiting_job, ready):
+    _, item, state, pod = waiting_job
+    state.pods.append(pod)
+    row = {
+        "involvedObject": {"uid": pod["metadata"]["uid"]},
+        "reason": "FailedMount",
+        "message": "private /ready/inputs" if ready else "private /other",
+    }
+    state.events.return_value = httpx.Response(200, json={"items": [row]})
+    with pytest.raises(StopIteration) as end:
+        next(item.polls)
+    assert end.value.value == ("missing-input" if ready else "volume-error")
+    assert "private" not in json.dumps(item.details)
+
+
+def test_job_backoff_does_not_hide_new_pod_mount_error(waiting_job):
+    _, item, state, pod = waiting_job
+    row = {
+        "involvedObject": {"uid": pod["metadata"]["uid"]},
+        "reason": "FailedMount",
+        "message": "private /ready/inputs",
+    }
+    state.events.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "120"}),
+        httpx.Response(200, json={"items": [row]}),
+    ]
+    next(item.polls)
+    pod["status"]["conditions"] = [{"type": "PodScheduled", "status": "True"}]
+    state.pods.append(pod)
+    with pytest.raises(StopIteration) as end:
+        next(item.polls)
+    assert end.value.value == "missing-input"
+    assert [call.args[0] for call in state.events.call_args_list] == [
+        item.job.uid,
+        item.job.pod_uid,
+    ]
+    assert "event_warning" not in item.details and "private" not in json.dumps(item.details)
+
+
+def test_ready_stops_pending_event_retries(site, waiting_job, monkeypatch):
+    _, item, state, pod = waiting_job
+    state.pods.append(pod)
+    state.events.return_value = httpx.Response(503)
+    monkeypatch.setattr(item.job, "log", lambda *args: "")
+    next(item.polls)
+    assert "event_warning" in item.details
+    pod["status"].update(
+        phase="Running",
+        conditions=[{"type": "PodScheduled", "status": "True"}],
+        containerStatuses=[{"name": "data", "state": {"running": {}}}],
+    )
+    next(item.polls)
+    assert item.clock.ready is not None
+    assert state.events.call_count == 1
+    assert "event_warning" not in item.details and "event_errors" not in item.details
+    status = site.call("GET", "runs/" + item.key[1] + "/status")
+    assert not status["attempts"][0]["log"]
