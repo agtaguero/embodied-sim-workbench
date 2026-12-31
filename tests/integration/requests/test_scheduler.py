@@ -583,7 +583,7 @@ def test_transient_failed_create_rechecks_pod_identity(waiting_job, valid):
     assert item.clock.start is None and item.outcome is None
 
 
-@pytest.mark.parametrize("fault", [429, 503, "timeout"])
+@pytest.mark.parametrize("fault", [429, 503, httpx.ReadTimeout, httpx.RemoteProtocolError])
 @pytest.mark.parametrize("pending", [False, True])
 def test_optional_events_back_off_without_blocking_pod_discovery(
     site, waiting_job, monkeypatch, fault, pending
@@ -594,8 +594,8 @@ def test_optional_events_back_off_without_blocking_pod_discovery(
 
     def events(uid):
         if state.events.call_count <= 2:
-            if fault == "timeout":
-                raise httpx.ReadTimeout("private details")
+            if isinstance(fault, type):
+                raise fault("private details")
             headers = {"Retry-After": "9"} if fault == 429 else {}
             return httpx.Response(fault, headers=headers, text="private error")
         row = {"involvedObject": {"uid": uid}, "reason": "FailedScheduling", "message": "private"}
@@ -614,9 +614,8 @@ def test_optional_events_back_off_without_blocking_pod_discovery(
     assert item.outcome is None and item.clock.start is None
     delay = 9 if fault == 429 else 3
     clock.monotonic.return_value += delay - 1
-    state.pods[:] = [pod]
     scheduler.step()
-    assert item.job.pod_uid == pod["metadata"]["uid"] and state.events.call_count == 1
+    assert state.events.call_count == 1
     clock.monotonic.return_value += 1
     scheduler.step()
     assert state.events.call_count == 2
@@ -626,11 +625,11 @@ def test_optional_events_back_off_without_blocking_pod_discovery(
     status = site.call("GET", "runs/" + item.key[1] + "/status")
     [warning] = status["attempts"][0]["log"]
     assert warning["role"] == "scheduler" and "Events" in warning["event"]
-    assert ("ReadTimeout" if fault == "timeout" else str(fault)) in warning["event"]
+    assert (fault.__name__ if isinstance(fault, type) else str(fault)) in warning["event"]
     clock.monotonic.return_value += 60
     scheduler.step()
     assert state.events.call_count == 3 and item.details["log"] == []
-    assert item.details["events"][0]["reason"] == "FailedScheduling"
+    assert item.details[key][0]["reason"] == "FailedScheduling"
     assert "private" not in json.dumps(item.details)
     assert item.outcome is None and item.clock.start is None
 
@@ -662,3 +661,47 @@ def test_mount_events_keep_classification_without_logging_raw_messages(waiting_j
         next(item.polls)
     assert end.value.value == ("missing-input" if ready else "volume-error")
     assert "private" not in json.dumps(item.details)
+
+
+def test_job_backoff_does_not_hide_new_pod_mount_error(waiting_job):
+    _, item, state, pod = waiting_job
+    row = {
+        "involvedObject": {"uid": pod["metadata"]["uid"]},
+        "reason": "FailedMount",
+        "message": "private /ready/inputs",
+    }
+    state.events.side_effect = [
+        httpx.Response(429, headers={"Retry-After": "120"}),
+        httpx.Response(200, json={"items": [row]}),
+    ]
+    next(item.polls)
+    pod["status"]["conditions"] = [{"type": "PodScheduled", "status": "True"}]
+    state.pods.append(pod)
+    with pytest.raises(StopIteration) as end:
+        next(item.polls)
+    assert end.value.value == "missing-input"
+    assert [call.args[0] for call in state.events.call_args_list] == [
+        item.job.uid,
+        item.job.pod_uid,
+    ]
+    assert "event_warning" not in item.details and "private" not in json.dumps(item.details)
+
+
+def test_ready_stops_pending_event_retries(site, waiting_job, monkeypatch):
+    _, item, state, pod = waiting_job
+    state.pods.append(pod)
+    state.events.return_value = httpx.Response(503)
+    monkeypatch.setattr(item.job, "log", lambda *args: "")
+    next(item.polls)
+    assert "event_warning" in item.details
+    pod["status"].update(
+        phase="Running",
+        conditions=[{"type": "PodScheduled", "status": "True"}],
+        containerStatuses=[{"name": "data", "state": {"running": {}}}],
+    )
+    next(item.polls)
+    assert item.clock.ready is not None
+    assert state.events.call_count == 1
+    assert "event_warning" not in item.details and "event_errors" not in item.details
+    status = site.call("GET", "runs/" + item.key[1] + "/status")
+    assert not status["attempts"][0]["log"]

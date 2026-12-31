@@ -16,18 +16,41 @@ def chart_snapshot(directory):
     }
 
 
+def admission_args(argv):
+    """Find a direct Python module invocation, never a wrapper's arguments."""
+    if not argv or not re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?)?", os.path.basename(argv[0])):
+        return None
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+        elif not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            break
+        elif option := re.fullmatch(r"-[^cmWX]*([cmWX])(.*)", arg):
+            # Python accepts grouped switches and both separate and attached
+            # operands. -W and -X consume a value, -c and -m end option parsing.
+            flag, attached = option.groups()
+            value = attached or next(args, None)
+            if flag == "m" and value == "tools.delivery.admission":
+                return list(args)
+            if flag in ("c", "m"):
+                break
+    return None
+
+
+class SettingsParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Do not print operator arguments or exit the delivery process.
+        raise ValueError("invalid admission open --bindings command")
+
+
 def check_worker_settings(config):
     # Only the built-in open command uses admission.binding(). Independent sites
     # own their operator contract. verify_inputs ties these roles to the builds.
     if not any(role.startswith("worker-") for role in config.get("bases", {})):
         return
-    argv = config.get("maintenance", {}).get("open", [])
-    if not argv or not re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?)?", os.path.basename(argv[0])):
-        return
-    args = argv[1:]
-    while args and args[0].startswith("-") and args[0] != "-m":
-        args = args[1:]
-    if args[:2] != ["-m", "tools.delivery.admission"]:
+    args = admission_args(config.get("maintenance", {}).get("open", []))
+    if args is None:
         return
     runtime = config["runtime"]
     template = runtime.get("template") if isinstance(runtime, dict) else None
@@ -35,13 +58,10 @@ def check_worker_settings(config):
         raise ValueError("worker images require an approved runtime.template")
     # Check the argument here. The operator still validates the immutable file,
     # namespace and complete promoted references when opening admission.
-    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False, allow_abbrev=False)
-    parser.add_argument("--bindings")
-    try:
-        options, rest = parser.parse_known_args(args[2:])
-    except argparse.ArgumentError as exc:
-        raise ValueError("invalid --bindings argument") from exc
-    if "open" not in rest or not (options.bindings or "").strip():
+    from tools.delivery.admission import parse_args
+
+    options = parse_args(SettingsParser(add_help=False, allow_abbrev=False), args)
+    if options.action != "open" or options.bindings is None:
         raise ValueError("worker images require admission open --bindings")
 
 

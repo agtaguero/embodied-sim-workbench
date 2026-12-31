@@ -202,14 +202,26 @@ def migrate(database, target, *, operation=None):
     return expected
 
 
+def parse_args(parser, argv=None):
+    parser.add_argument("action", choices=("closed", "open", "references", "migrate", "rollback"))
+    parser.add_argument("--bindings")
+    parser.add_argument("--seconds", type=int, default=360)
+    args = parser.parse_args(argv)
+    if args.action != "references" and args.seconds < 0:
+        parser.error("--seconds must be nonnegative")
+    if args.bindings is not None:
+        if not args.bindings.strip():
+            parser.error("expected a nonempty --bindings directory")
+        args.bindings = Path(args.bindings)
+    return args
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    args = parse_args(parser)
+
     from workbench.storage.database import Database
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("closed", "open", "references", "migrate", "rollback"))
-    parser.add_argument("--bindings", type=Path)
-    parser.add_argument("--seconds", type=int, default=360)
-    args = parser.parse_args()
     database = Database(os.environ["PG_DSN"])
     if args.action == "references":
         with database.session() as db:
@@ -217,7 +229,7 @@ def main():
         return
     target = json.loads(os.environ["WB_TARGET"])
     context = json.loads(os.environ["WB_CONTEXT"])
-    if context["action"] != args.action or not context["operation"] or args.seconds < 0:
+    if context["action"] != args.action or not context["operation"]:
         parser.error("expected a matching site transaction")
     operation = context["operation"]
     if args.action == "migrate":

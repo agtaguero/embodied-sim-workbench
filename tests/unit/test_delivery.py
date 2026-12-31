@@ -497,6 +497,12 @@ def test_worker_binding_checked_at_delivery_entry(tmp_path, monkeypatch, entry, 
         ("a" * 64, [], False),
         ("a" * 64, ["--bindings="], False),
         ("a" * 64, ["--bindings", "--seconds", "4"], False),
+        ("a" * 64, ["--bindings", "/lab", "--seconds", "bad"], False),
+        ("a" * 64, ["--bindings", "/lab", "--seconds=-1"], False),
+        ("a" * 64, ["--bindings", "/lab", "open"], False),
+        ("a" * 64, ["--bindings", "/lab", "--bogus"], False),
+        ("a" * 64, ["--bindings", "/lab", "--help"], False),
+        ("a" * 64, ["--bindings", "/lab", "--seconds", "0"], True),
         ("a" * 64, ["--bindings=/lab"], True),
         ("a" * 64, ["--bindings", "/lab"], True),
     ],
@@ -523,13 +529,41 @@ def test_builtin_worker_settings_require_template_and_binding_argument(
             settings(config, tmp_path)
 
 
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        ["-X", "utf8", "-m", "tools.delivery.admission"],
+        ["-W", "ignore", "-m", "tools.delivery.admission"],
+        ["--check-hash-based-pycs", "always", "-m", "tools.delivery.admission"],
+        ["-uX", "utf8", "-Wignore", "-mtools.delivery.admission"],
+        ["-um", "tools.delivery.admission"],
+    ],
+)
+def test_admission_after_python_startup_options(tmp_path, invocation):
+    from tools.delivery.release import settings
+
+    config = worker_site()
+    config["maintenance"]["open"] = ["python3", *invocation, "open", "--bindings", "/lab"]
+    with pytest.raises(ValueError, match="runtime.template"):
+        settings(config, tmp_path)
+    config["runtime"]["template"] = "a" * 64
+    assert settings(config, tmp_path)["compatible"]
+
+
 def test_worker_requirements_are_specific_to_builtin_admission(tmp_path):
     from tools.delivery.release import settings
 
     config = worker_site()
     assert settings(dict(config, bases={"web": "base"}), tmp_path)["compatible"]
-    config["maintenance"]["open"] = ["python", "-m", "external.admission", "open"]
-    assert settings(config, tmp_path)["compatible"]
+    for prefix in (["-m", "external.admission"], ["wrapper.py"], ["-c", "pass"], ["--", "x"]):
+        config["maintenance"]["open"] = [
+            "python",
+            *prefix,
+            "-m",
+            "tools.delivery.admission",
+            "open",
+        ]
+        assert settings(config, tmp_path)["compatible"]
 
 
 def test_site_readback_checks_the_local_peak_and_each_blob(tmp_path, monkeypatch):
