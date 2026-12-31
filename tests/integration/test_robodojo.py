@@ -398,6 +398,8 @@ def native_episode(tmp_path, monkeypatch):
         eval_batch=True,
         num_envs=1,
         eval_num=50,
+        unstable_nums=0,
+        unstable_envs=set(),
         robot_action_dim_info=dojo.DIMENSIONS,
         step_lim=50,
         obs_manager=SimpleNamespace(collect_freq=25, collect_interval=10),
@@ -422,6 +424,88 @@ def native_episode(tmp_path, monkeypatch):
     return env, case, events
 
 
+@pytest.mark.parametrize(
+    "fault, error, message",
+    [
+        (None, StopIteration, "reached evaluation"),
+        ("update", RuntimeError, "Kit update failed"),
+        ("advanced", ValueError, "physics advanced"),
+        ("missing", ValueError, "missing egg holder"),
+        ("other", ValueError, "unexpected articulation"),
+        ("duplicate", ValueError, "unexpected articulation"),
+        ("disable", ValueError, "disable automatic"),
+        ("restore", ValueError, "restore automatic"),
+        ("unstable", RuntimeError, "All scene Unstable Error"),
+    ],
+)
+def test_egg_holder_update_cannot_advance_unplaced_basket(
+    native_episode, client, tmp_path, monkeypatch, fault, error, message
+):
+    env, case, events = native_episode
+    case.update(task="fill_egg_holder", seed=2, index=0)
+    env.task_name, env.eval_seed = case["task"], case["seed"]
+    env.seed_manager.seed_info[0] = env.seed_manager.seed_info.pop(3)
+    env.seed_manager.get_seeds = lambda max_count: [0]
+    setting = "/app/player/playSimulations"
+    settings = {setting: True}
+
+    def set_setting(key, value):
+        if fault != ("restore" if value else "disable"):
+            settings[key] = value
+
+    sim = SimpleNamespace(
+        current_time_step_index=342,
+        get_setting=settings.__getitem__,
+        set_setting=set_setting,
+    )
+    backend, env.sim = env.sim, None
+    updates = []
+
+    class Holder:
+        category_name = "other" if fault == "other" else "egg_holder"
+
+        def apply_saved_pose(self):
+            updates.append(settings[setting])
+            if fault == "update":
+                raise RuntimeError("Kit update failed")
+            if settings[setting] or fault == "advanced":
+                sim.current_time_step_index += 4
+
+    original = Holder.apply_saved_pose
+    monkeypatch.setitem(
+        sys.modules,
+        "env.scene_manager.objects.articulation",
+        SimpleNamespace(ArticulationObject=Holder),
+    )
+
+    def reset(*, seed):
+        assert seed == [0] and settings[setting]
+        # The first native reset creates the simulation backend.
+        env.sim = backend
+        env.sim.sim = sim
+        if fault != "missing":
+            Holder().apply_saved_pose()
+        if fault == "duplicate":
+            Holder().apply_saved_pose()
+        # Native stability checks must still run with physics enabled.
+        assert settings[setting] and sim.current_time_step_index == 342
+        if fault == "unstable":
+            raise RuntimeError("All scene Unstable Error!")
+
+    def run():
+        raise StopIteration("reached evaluation")
+
+    env.reset = reset
+    env.run_eval = run
+    with pytest.raises(error, match=message):
+        dojo._episode(env, case, client, tmp_path, "fixture")
+    assert updates == ([] if fault in ("missing", "other", "disable") else [False])
+    assert settings == {setting: fault != "restore"}
+    assert Holder.apply_saved_pose is original
+    assert env.seed_manager.get_seed_scene_info is pytest.fail
+    assert not events and not client.ticks and not client.actions
+
+
 def test_unstable_reset_cannot_produce_an_episode(native_episode, client, tmp_path):
     env, case, events = native_episode
 
@@ -437,15 +521,22 @@ def test_unstable_reset_cannot_produce_an_episode(native_episode, client, tmp_pa
 
 
 @pytest.mark.parametrize("unstable_nums, unstable_envs", [(1, []), (0, [0])])
+@pytest.mark.parametrize("phase", ["reset", "evaluation"])
 def test_unstable_scene_cannot_be_scored_as_completed(
-    native_episode, client, tmp_path, unstable_nums, unstable_envs
+    native_episode, client, tmp_path, unstable_nums, unstable_envs, phase
 ):
     env, case, events = native_episode
-    env.run_eval = lambda: None
-    env.seed_manager.eval_step = lambda: None
-    env.end_flag = [True]
-    env.unstable_nums = unstable_nums
-    env.unstable_envs = unstable_envs
+
+    def unstable():
+        env.end_flag = [True]
+        env.unstable_nums = unstable_nums
+        env.unstable_envs = unstable_envs
+
+    if phase == "reset":
+        env.reset = lambda *, seed: unstable()
+    else:
+        env.run_eval = unstable
+        env.seed_manager.eval_step = lambda: None
     with pytest.raises(ValueError, match="unstable or incomplete RoboDojo episode"):
         dojo._episode(env, case, client, tmp_path, "fixture")
     assert not events and not client.ticks and not client.actions

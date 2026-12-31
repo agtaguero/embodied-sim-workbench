@@ -8,7 +8,7 @@ import shutil
 import sys
 import tempfile
 import traceback
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from time import perf_counter
 
@@ -267,6 +267,55 @@ def _check_targets(manager, action, before):
     return grippers
 
 
+@contextmanager
+def _egg_holder_placement(env):
+    """Keep the eggs at their saved poses until the basket is in place."""
+    if env.task_name != "fill_egg_holder":
+        yield
+        return
+
+    # 90cdf710 restores eggs, then the articulated holder, then the static
+    # basket. The holder calls Kit's app.update() in the middle of placement.
+    # Follow Isaac Lab's render guard for this update only, in the single
+    # episode Kit child. Keep table settling and all native checks unchanged.
+    from env.scene_manager.objects.articulation import ArticulationObject
+
+    option = "/app/player/playSimulations"
+    original = ArticulationObject.apply_saved_pose
+    placed = False
+
+    def place(holder):
+        nonlocal placed
+        if placed or holder.category_name != "egg_holder":
+            raise ValueError("unexpected articulation in RoboDojo egg holder layout")
+        # BaseEnv creates the simulation during the first reset.
+        sim = env.sim.sim
+        enabled = sim.get_setting(option)
+        if type(enabled) is not bool:
+            raise ValueError("unknown automatic physics setting")
+        before = sim.current_time_step_index
+        try:
+            sim.set_setting(option, False)
+            if sim.get_setting(option) is not False:
+                raise ValueError("could not disable automatic physics")
+            original(holder)
+        finally:
+            sim.set_setting(option, enabled)
+            if sim.get_setting(option) is not enabled:
+                raise ValueError("could not restore automatic physics")
+        if sim.current_time_step_index != before:
+            raise ValueError("RoboDojo physics advanced during egg holder placement")
+        placed = True
+
+    ArticulationObject.apply_saved_pose = place
+    try:
+        yield
+        if not placed:
+            raise ValueError("missing egg holder placement")
+    finally:
+        ArticulationObject.apply_saved_pose = original
+
+
 def _reset(env, seeds):
     # 72891601 spells the material prefix differently from utils.path in
     # 90cdf710. Translate only these fields of the freshly decoded layout.
@@ -319,8 +368,10 @@ def _episode(env, case, episode, directory, expected):
     if seeds != [index]:
         raise ValueError("unexpected native layout order")
     started = perf_counter()
-    with bind_materials(env, layout):
+    with bind_materials(env, layout), _egg_holder_placement(env):
         _reset(env, seeds)
+    if env.unstable_nums or env.unstable_envs:
+        raise ValueError("unstable or incomplete RoboDojo episode")
     garment = validate_garment(env, case, layout)
     reset = perf_counter() - started
     if not math.isclose(env.sim.physics_dt, 0.004, rel_tol=1e-6):
