@@ -87,6 +87,10 @@ def read(path, member, output=None):
         verify(stream, member, output)
 
 
+def allocation(size, block):
+    return size + (-size % block)
+
+
 def atomic(path, writer):
     if path.is_symlink() or path.resolve() != path:
         raise ValueError("unsafe backup location")
@@ -166,19 +170,34 @@ class Vault:
             raise ValueError("point name already in use")
         return directory(path, create=create)
 
-    def blob(self, label, item, *, create=False):
-        parent = directory(self.root(label) / "blobs", create=create)
-        return directory(parent / item.sha256[:2], create=create) / item.sha256
+    def blob(self, label, item, *, create=False, missing_ok=False):
+        parent = self.root(label) / "blobs"
+        shard = parent / item.sha256[:2]
+        if missing_ok and not shard.exists():
+            return None
+        directory(parent, create=create)
+        return directory(shard, create=create) / item.sha256
 
-    def persist(self, index, key):
+    def persist(self, index, key, *, before_write=None):
         expected = digest(index)
+        missing = {}
         for side in self.sides:
             path = self.folder(side, index["point"]) / key
-            if path.exists():
+            if path.exists() or path.is_symlink():
                 if load(path) != index:
                     raise ValueError("immutable point changed")
             else:
-                save(path, index)
+                missing[side] = path
+        if before_write is not None:
+            before_write(missing)
+        for side, path in missing.items():
+            if (
+                self.folder(side, index["point"]) != path.parent
+                or path.exists()
+                or path.is_symlink()
+            ):
+                raise ValueError("point changed during write")
+            save(path, index)
         self.index(index["point"], expected, key=key)
         return expected
 
@@ -194,12 +213,15 @@ class Vault:
                 raise ValueError("point identity or manifest mismatch")
         return index
 
-    def check(self, index):
+    def check_dumps(self, index):
         if "hdd" in self.sides:
             root = self.folder("hdd", index["point"])
             for part in ("database", "git"):
                 if info := index.get(part):
                     Member.model_validate(info["dump"]).verify(root)
+
+    def check(self, index):
+        self.check_dumps(index)
         totals = Counter()
         for group, _, member in unique(index):
             label = group["backup"]
@@ -210,6 +232,51 @@ class Vault:
                 totals["missing"] += member.size
         return dict(totals)
 
+    def transfers(self, index):
+        """Measure before mkdir. Reuse only verified blobs, even on a resumed copy."""
+        volumes = {side: os.statvfs(self.root(side)) for side in self.sides}
+        # A new directory needs a block. Charge one extra block per new name
+        # for directory growth. Keep one inode available for the final index.
+        if any(fs.f_files and not fs.f_favail for fs in volumes.values()):
+            raise Full("insufficient backup inodes")
+        created = Counter()
+        directories = set()
+        for group, number, member in unique(index):
+            label = group["backup"]
+            path = self.blob(label, member, missing_ok=True)
+            replacing = path is not None and path.exists()
+            if replacing:
+                try:
+                    read(path, member)
+                except Mismatch:
+                    pass
+                else:
+                    yield group, number, member, None, False
+                    continue
+            fs = volumes[label]
+            missing = 0
+            if path is None:
+                parent = self.root(label) / "blobs"
+                for folder in (parent, parent / member.sha256[:2]):
+                    if folder not in directories and not folder.exists():
+                        directories.add(folder)
+                        missing += 1
+            # Serialize repairs so that each temporary inode is returned before
+            # the next replacement. New files and directories stay allocated.
+            extra = missing + int(not replacing)
+            created[label] += extra
+            if fs.f_files and created[label] + int(replacing) + 1 > fs.f_favail:
+                raise Full("insufficient backup inodes")
+            cost = allocation(member.size, fs.f_frsize) + extra * fs.f_frsize
+            yield group, number, member, cost, replacing
+
+    def needed(self, index):
+        needed = dict.fromkeys(self.sides, 0)
+        for group, _, _, cost, _ in self.transfers(index):
+            if cost is not None:
+                needed[group["backup"]] += cost
+        return needed
+
     def copy(self, index, fetch, remaining):
         """Use only independently verified bytes. Repair through a fresh inode."""
         # Queue only immutable, file-backed inputs. Leave S3 requests serial.
@@ -217,43 +284,28 @@ class Vault:
         limit = 16
         pending = deque()
         transfer = Counter()
-        # A repaired blob needs its own temporary inode and all new data blocks.
-        # Report logical traffic separately from the peak allocation charged here.
-        volumes = {label: os.statvfs(self.root(label)) for label in self.sides}
         allocated = Counter()
-        created = Counter()
 
         def finish():
             while pending:
                 pending.popleft().result()
 
         with ThreadPoolExecutor(max_workers=limit) as pool:
-            for group, number, member in unique(index):
+            for group, number, member, cost, replacing in self.transfers(index):
+                if cost is None:
+                    transfer["reused"] += member.size
+                    continue
                 label = group["backup"]
-                path = self.blob(label, member, create=True)
-                replacing = path.exists()
-                if replacing:
-                    try:
-                        read(path, member)
-                    except Mismatch:
-                        pass
-                    else:
-                        transfer["reused"] += member.size
-                        continue
-                fs = volumes[label]
-                allocated[label] += member.size + (-member.size % fs.f_frsize)
+                allocated[label] += cost
                 if allocated[label] > remaining[label]:
                     raise Full("increase the approved backup peak")
-                if fs.f_files and created[label] >= fs.f_favail:
-                    raise Full("insufficient backup inodes")
-                if not replacing:
-                    created[label] += 1
+                path = self.blob(label, member, create=True)
                 transfer[label] += member.size
 
                 def write(out, g=group, i=number, m=member):
                     fetch(g, i, m, out)
 
-                if group["type"] == "inputs" and member.size <= 8 * 1024**2:
+                if not replacing and group["type"] == "inputs" and member.size <= 8 * 1024**2:
                     if len(pending) == limit:
                         pending.popleft().result()
                     pending.append(pool.submit(atomic, path, write))

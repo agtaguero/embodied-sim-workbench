@@ -29,12 +29,16 @@ def command(*args, **kwargs):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kwargs).stdout
 
 
-def git(*args):
+def git_environment():
     # The mounted repository is the only source. Ignore ambient worktree, object
     # database and replacement settings, and never fetch a missing object.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
-    return command("git", *args, env=env)
+    return env
+
+
+def git(*args):
+    return command("git", *args, env=git_environment())
 
 
 def export(revision, directory):

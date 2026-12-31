@@ -1,6 +1,7 @@
 """The site lock fixes the boundary. A durable database pin protects the longer copy."""
 
 import errno
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -9,8 +10,16 @@ from tools.delivery.admission import references
 from tools.delivery.records import Records
 from tools.recovery import dependencies, postgres, sources
 from tools.recovery.authority import Source
-from tools.recovery.media import Vault, exclusive, name, sync, unique
-from workbench.storage.capacity import Capacity, Full, digest, encode, load, save
+from tools.recovery.media import Vault, allocation, exclusive, name, sync, unique
+from workbench.storage.capacity import (
+    Capacity,
+    Full,
+    InsufficientHeadroom,
+    digest,
+    encode,
+    load,
+    save,
+)
 from workbench.storage.content import Mismatch
 
 
@@ -24,15 +33,63 @@ def issue(error):
     return "mismatch" if isinstance(error, (ValueError, Mismatch, FileNotFoundError)) else "failed"
 
 
-def reserve(config, operation, action, *, retry=False):
+def reserve(config, operation, action):
     cap = config["capacity"]
     ledger = Capacity(cap["root"], cap["volumes"])
-    previous = None
-    if retry:
-        with ledger.locked() as data:
-            previous = data["operations"][operation]["remaining"]
-    ledger.reserve(operation, cap[action], previous=previous, large=True, exclusive=not retry)
+    ledger.reserve(operation, cap[action], large=True, exclusive=True)
     return ledger
+
+
+def reservation(ledger, operation):
+    with ledger.locked() as data:
+        row = data["operations"].get(operation)
+        if not row or row.get("large") is not True:
+            raise ValueError("missing backup reservation")
+        return row["remaining"]
+
+
+def manifest_budget(config, ledger, operation, index, missing):
+    """A checked point may resume after either manifest was durably saved."""
+    previous = reservation(ledger, operation)
+    if not missing:
+        return
+    peaks = config["capacity"]["snapshot"].copy()
+    size = len(encode(index)) + 1024  # record envelope
+    for side in ("nvme", "hdd"):
+        label = config.get(side, side)
+        amount = 0
+        if side in missing:
+            fs = os.statvfs(missing[side].parent)
+            if fs.f_files and not fs.f_favail:
+                raise Full("insufficient backup inodes")
+            amount = allocation(size, fs.f_frsize) + fs.f_frsize
+            if amount > peaks[label]:
+                raise Full("insufficient manifest peak")
+        peaks[label] = amount
+    ledger.reserve(operation, peaks, previous=previous, large=True)
+
+
+def copy_budget(config, ledger, operation, vault, index):
+    limits = budget(config, index)
+    peaks = config["capacity"]["snapshot"].copy()
+    previous = reservation(ledger, operation)
+    try:
+        ledger.reserve(operation, peaks, previous=previous, large=True)
+    except InsufficientHeadroom:
+        # Both plan copies are pinned. Check the dumps before excluding them
+        # from new writes. Keep the final manifest and all unrelated reserves.
+        vault.check_dumps(index)
+        needed = vault.needed(index)
+        metadata = len(encode(index)) + 65536
+        for label, remaining in needed.items():
+            if remaining > limits[label]:
+                raise Full("increase the approved backup peak") from None
+            peaks[config.get(label, label)] = remaining + metadata
+        ledger.reserve(operation, peaks, previous=previous, large=True)
+        # Recheck on copy. Losing a previously verified blob cannot borrow
+        # from a different operation's reservation or the volume floor.
+        return needed
+    return limits
 
 
 def cleanup(records):
@@ -181,10 +238,8 @@ def copy(config, point):
                     raise ValueError("database receipt differs from archived point")
                 source.receipt(point, row["sha256"])
             if row["phase"] == "copy":
-                reserve(config, operation, "snapshot", retry=True)
-                transferred = vault.copy(
-                    index, sources.reader(config, vault), budget(config, index)
-                )
+                limits = copy_budget(config, source.ledger, operation, vault, index)
+                transferred = vault.copy(index, sources.reader(config, vault), limits)
                 checked = vault.check(index)
                 row.update(phase="checked", checked=checked, checked_at=now(), transfer=transferred)
                 save(records.root / "recovery.json", row)
@@ -193,9 +248,19 @@ def copy(config, point):
             index.update(
                 checked=row["checked"], checked_at=row["checked_at"], transfer=row["transfer"]
             )
-            if row["phase"] == "archived" and digest(index) != row["sha256"]:
-                raise ValueError("changed archived point")
-            expected = vault.persist(index, "manifest.json")
+            if row["phase"] == "archived":
+                expected = row["sha256"]
+                if digest(index) != expected:
+                    raise ValueError("changed archived point")
+                vault.active(point, expected)
+            else:
+                expected = vault.persist(
+                    index,
+                    "manifest.json",
+                    before_write=lambda paths: manifest_budget(
+                        config, source.ledger, operation, index, paths
+                    ),
+                )
         except Exception as error:
             if row["phase"] != "archived":
                 postgres.notice(writer, operation, issue(error), point=point, data=index)

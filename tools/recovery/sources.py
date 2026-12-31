@@ -10,11 +10,12 @@ from botocore.config import Config
 from contracts.api import CreateRun, External, Manifest, Upload
 from contracts.api.evaluation import Selection
 from contracts.api.trial import Trial
+from tools.delivery.admission import roles
 from tools.recovery import dependencies
 from tools.recovery.media import directory, name, read
 from workbench.benchmarks.evaluation import resolve
 from workbench.execution.runs import inputs as run_inputs
-from workbench.storage.capacity import digest
+from workbench.storage.capacity import digest, encode
 from workbench.storage.content import Mismatch, ObjectLocation, read_catalog
 from workbench.storage.objects import Objects, object_key
 
@@ -44,10 +45,13 @@ def logical(group, number):
     return object_key(group["project"], group["version"], group["manifest"], number)
 
 
-def template(config):
-    if not config.get("trial"):
+def template(config, key="trial"):
+    if not config.get(key):
         return None
-    return Trial.model_validate_json(Path(config["trial"]).read_bytes())
+    path = Path(config[key])
+    if key == "rollback_trial" and path.resolve() != path:
+        raise ValueError("unsafe rollback template path")
+    return Trial.model_validate_json(path.read_bytes())
 
 
 def catalog(config):
@@ -155,6 +159,46 @@ def bundles(site):
     return (site.inputs, *(p.inputs for p in (*site.production, *site.evaluations)))
 
 
+def release_trial(index, slot):
+    """Bind each archived installation to its own Release, including worker roles."""
+    if not (ref := index["state"].get(slot)):
+        return None
+    release = index["releases"][ref]["body"]
+    values = release["values"]
+    pin = values.get("runtime", {}).get("template")
+    workers = {k: v for k, v in values["images"].items() if k.startswith("worker-")}
+    raw = index["trial"]
+    if slot == "rollback":
+        if not pin and not workers and not index.get("rollback_trial"):
+            return None
+        raw = index.get("rollback_trial", raw)
+    if not pin and not workers and not raw:
+        return None
+    site = Trial.model_validate_json(encode(raw)) if raw else None
+    if (
+        not site
+        or not site.packaged
+        or site.digest() != pin
+        or not index["trial"]
+        or site.inputs.project != index["trial"]["inputs"]["project"]
+        or site.inputs.namespace != release.get("target", {}).get("namespace")
+        or roles(site) != workers
+    ):
+        raise ValueError(f"missing or inconsistent {slot} release template")
+    return site
+
+
+def site_rollback(index):
+    """Only a distinct rollback installation needs extra inputs and a second file."""
+    if index["scope"] == "site":
+        active = release_trial(index, "active")
+        previous = release_trial(index, "rollback")
+        if previous and previous != active:
+            check_profiles(previous, index["business"])
+            return previous
+    return None
+
+
 def installation_inputs(root, templates, required=None):
     """Expand a shared inventory once per material tree, including queued older bindings."""
     inputs = {}
@@ -226,6 +270,12 @@ def bind(config, vault, index, snapshots, required):
     index["trial"] = trial.model_dump(mode="json") if trial else None
     check_profiles(trial, index["business"])
     templates = list(snapshots)
+    if index["scope"] == "site" and index["state"].get("rollback"):
+        previous = template(config, "rollback_trial")
+        if previous and previous != trial:
+            index["rollback_trial"] = previous.model_dump(mode="json")
+    if previous := site_rollback(index):
+        templates.append(previous)
     if trial:
         # Report discontinued images before operators start rebuilding the database.
         pending = {i for t in templates for b in bundles(t) for i in b.images.values()}

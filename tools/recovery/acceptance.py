@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import stat
+from contextlib import ExitStack
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -10,6 +12,7 @@ from pathlib import Path
 from contracts.api import Manifest, Run
 from contracts.api.trial import Trial
 from contracts.artifacts import Member
+from tools.delivery.admission import roles
 from tools.delivery.records import Records
 from tools.recovery import postgres, rehearsal, sources
 from tools.recovery.authority import Source
@@ -36,7 +39,54 @@ def manifest(ref):
     return checksum(pin)
 
 
-def observe(root, slot, values, pods):
+def read_trial(path):
+    """Open only the named regular file, without following any indirect path."""
+    if path.anchor != "/" or ".." in path.parts:
+        raise ValueError("unsafe trial path")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as stack:
+            parent = None
+            for part in path.parts[:-1]:
+                parent = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("irregular file")
+                return Trial.model_validate_json(stream.read())
+    except (OSError, ValueError):
+        raise ValueError("missing, unsafe or invalid trial file") from None
+
+
+def config_dir(mounts, volumes):
+    """Both application entry points load /config/trial.json on startup."""
+    covering = [m for m in mounts if Path("/config/trial.json").is_relative_to(m["mountPath"])]
+    if len(covering) != 1:
+        raise ValueError("missing or shadowed /config mount")
+    mount = covering[0]
+    hosts = [v.get("hostPath") for v in volumes if v["name"] == mount["name"]]
+    if (
+        mount["mountPath"] != "/config"
+        or mount.get("readOnly") is not True
+        or mount.get("subPath")
+        or mount.get("subPathExpr")
+        or len(hosts) != 1
+        or not hosts[0]
+        or hosts[0]["type"] != "Directory"
+    ):
+        raise ValueError("expected read-only /config directory")
+    path = Path(hosts[0]["path"])
+    if path.anchor != "/" or ".." in path.parts or str(path) != hosts[0]["path"] or not path.name:
+        raise ValueError("unsafe /config directory")
+    return path
+
+
+def mount_key(mount):
+    return mount["name"], mount.get("subPath", ""), mount.get("subPathExpr", "")
+
+
+def observe(root, slot, values, pods, *, config_dirs=()):
     """Retain no Pod environment, tokens, raw logs or credentials."""
     captured = []
     for component, settings in values["services"].items():
@@ -75,19 +125,32 @@ def observe(root, slot, values, pods):
         ):
             raise ValueError("application, role, revision or image drift")
         mounted = {
-            v["name"]: (v["mountPath"], v.get("readOnly", False)) for v in container["volumeMounts"]
+            mount_key(v): (v["mountPath"], v.get("readOnly", False))
+            for v in container["volumeMounts"]
         }
         volumes = {v["name"]: v.get("hostPath") for v in pod["spec"]["volumes"]}
         if (
             len(mounted) != len(settings["mounts"])
+            or len(mounted) != len(container["volumeMounts"])
             or len(volumes) != len(settings["volumes"])
+            or len(volumes) != len(pod["spec"]["volumes"])
             or any(
-                mounted[m["name"]] != (m["mountPath"], m.get("readOnly", False))
+                mounted.get(mount_key(m)) != (m["mountPath"], m.get("readOnly", False))
                 for m in settings["mounts"]
             )
             or any(volumes[v["name"]] != v.get("hostPath") for v in settings["volumes"])
         ):
             raise ValueError("restored volume mapping differs from Helm")
+        pin = values.get("runtime", {}).get("template")
+        if component in ("api", "scheduler") and pin:
+            location = config_dir(container["volumeMounts"], pod["spec"]["volumes"])
+            if location not in config_dirs:
+                raise ValueError("Pod config directory was not approved")
+            trial = read_trial(location / "trial.json")
+            if trial.digest() != pin or trial.inputs.namespace != meta["namespace"]:
+                raise ValueError("mounted trial does not match the release")
+        else:
+            trial = None
         captured.append(
             dict(
                 component=component,
@@ -96,6 +159,7 @@ def observe(root, slot, values, pods):
                 image=container["image"],
                 image_id=status[0]["imageID"],
                 revision=revision,
+                **({"trial_sha256": trial.digest()} if trial else {}),
             )
         )
     if (
@@ -116,7 +180,7 @@ def normalized(values, *, original=None):
         if not service.pop("revision"):
             raise ValueError("missing certificate/configuration revision")
         volumes = {v["name"]: v for v in service["volumes"]}
-        mounts = {m["name"]: m for m in service["mounts"]}
+        mounts = {mount_key(m): m for m in service["mounts"]}
         if len(volumes) != len(service["volumes"]) or len(mounts) != len(service["mounts"]):
             raise ValueError("duplicate volume or mount")
         for vol in volumes.values():
@@ -131,15 +195,16 @@ def normalized(values, *, original=None):
                     raise ValueError("unsafe restored volume")
                 host["path"] = "<volume>"
         if original and key == "api":
-            prior = {m["name"] for m in original["services"][key]["mounts"]}
+            prior = {mount_key(m) for m in original["services"][key]["mounts"]}
             for extra in set(mounts) - prior:
                 if (
                     mounts[extra].get("readOnly") is not True
                     or mounts[extra]["mountPath"] != "/restored"
-                    or "hostPath" not in volumes[extra]
+                    or any(extra[1:])
+                    or "hostPath" not in volumes[extra[0]]
                 ):
                     raise ValueError("unexpected restored mount")
-                del volumes[extra], mounts[extra]
+                del volumes[extra[0]], mounts[extra]
         for mount in mounts.values():
             path = Path(mount["mountPath"])
             if not path.is_absolute() or ".." in path.parts or path == Path("/"):
@@ -150,7 +215,7 @@ def normalized(values, *, original=None):
     return result
 
 
-def release(index, slot, observation, template):
+def release(index, slot, observation, template, *, rollback_pin=None):
     if observation["schema"] != "restored-release/1" or observation["slot"] != slot:
         raise ValueError("unexpected release observation")
     pointer = "active" if slot == "restarted" else slot
@@ -158,10 +223,28 @@ def release(index, slot, observation, template):
     expected = release["values"]
     actual = observation["values"]
     original = normalized(expected)
-    if template:
-        previous = Trial.model_validate_json(encode(index["trial"]))
-        if original["runtime"].get("template") == previous.digest():
-            original["runtime"]["template"] = template.digest()
+    previous = sources.release_trial(index, pointer)
+    if previous:
+        from tools.recovery.restore import relocated
+
+        if not template:
+            raise ValueError("missing target execution template")
+        workers = {k: v for k, v in actual["images"].items() if k.startswith("worker-")}
+        target = template
+        if pointer == "rollback":
+            active = sources.release_trial(index, "active")
+            current = roles(template)
+            moves = {ref: current[k] for k, ref in roles(active).items()}
+            for role, ref in roles(previous).items():
+                image = workers.get(role)
+                if not image or moves.setdefault(ref, image) != image:
+                    raise ValueError("inconsistent rollback image mapping")
+            target = relocated(previous, template, moves)
+            if index.get("rollback_trial") and target.digest() != rollback_pin:
+                raise ValueError("rollback differs from the restored template")
+        if workers != roles(target):
+            raise ValueError("worker images differ from the target template")
+        original["runtime"]["template"] = target.digest()
     if original != normalized(actual, original=expected):
         raise ValueError("runtime or component differs from archived release")
     pods = observation["pods"]
@@ -173,6 +256,12 @@ def release(index, slot, observation, template):
         key = pod["component"]
         role = "web" if key == "web" else "control"
         image = actual["images"][role]
+        if (
+            key in ("api", "scheduler")
+            and (index.get("rollback_trial") or "trial_sha256" in pod)
+            and pod.get("trial_sha256") != actual["runtime"]["template"]
+        ):
+            raise ValueError("missing or changed mounted trial observation")
         build = index["releases"][release["builds"][role]]["body"]
         pin = re.search(r"sha256:([0-9a-f]{64})$", pod["image_id"])
         if (
@@ -285,7 +374,7 @@ def validate_run(index, run, project, jobs, gpu):
         raise ValueError("incomplete or repeated work")
 
 
-def evaluate(index, root, project, template, *, db=None, store=None, prior=None):
+def evaluate(index, root, project, template, *, db=None, store=None, prior=None, rollback_pin=None):
     evidence = []
 
     def artifact(path):
@@ -306,15 +395,38 @@ def evaluate(index, root, project, template, *, db=None, store=None, prior=None)
         compatible(original, template)
     elif index["trial"]:
         raise ValueError("missing execution template")
-    active = release(index, "active", json.loads(artifact("active.json")), template)
-    restarted = release(index, "restarted", json.loads(artifact("restarted.json")), template)
+    locations = {}
+
+    def observed(slot):
+        row = json.loads(artifact(slot + ".json"))
+        if index.get("rollback_trial"):
+            services = row["values"]["services"]
+            if not {"api", "scheduler"} <= services.keys():
+                raise ValueError("missing application configuration observation")
+            locations[slot] = {
+                config_dir(services[k]["mounts"], services[k]["volumes"])
+                for k in ("api", "scheduler")
+            }
+        return release(index, slot, row, template, rollback_pin=rollback_pin)
+
+    active = observed("active")
+    restarted = observed("restarted")
     if not {"api", "scheduler"} <= set(active) or any(
         active[k] == restarted[k] for k in ("api", "scheduler")
     ):
         raise ValueError("missing independent API and scheduler restart")
     if index["state"]["rollback"]:
-        rollback = release(index, "rollback", json.loads(artifact("rollback.json")), template)
-        if active == rollback or restarted == rollback:
+        rollback = observed("rollback")
+        if locations and locations["rollback"] & (locations["active"] | locations["restarted"]):
+            raise ValueError("rollback requires independent configuration directories")
+        if (
+            active == rollback
+            or restarted == rollback
+            or (
+                locations
+                and any(rollback[k] in (active[k], restarted[k]) for k in ("api", "scheduler"))
+            )
+        ):
             raise ValueError("no independent rollback observation")
     if len(artifact("readback.log").strip()) < 16:
         raise ValueError("missing original readback evidence")
@@ -332,6 +444,15 @@ def evaluate(index, root, project, template, *, db=None, store=None, prior=None)
     return dict(files=evidence, cases=cases, jobs=jobs)
 
 
+def exercised_templates(index, output, rollback_pin):
+    if index.get("rollback_trial"):
+        if not rollback_pin or read_trial(output / "rollback-trial.json").digest() != rollback_pin:
+            raise ValueError("missing or changed exercised rollback template")
+    elif rollback_pin is not None:
+        raise ValueError("unexpected exercised rollback template")
+    return read_trial(output / "trial.json") if index["trial"] else None
+
+
 def witness(config, point, expected, root, project):
     records = Records(config["records"])
     root = directory(root, private=True)
@@ -344,20 +465,19 @@ def witness(config, point, expected, root, project):
         fence = db.execute(
             "SELECT origin::text FROM recovery_state WHERE hold IS NULL AND operation IS NULL"
         ).fetchone()
+        exercise = dict(state.get("exercise") or {})
+        rollback_pin = (
+            checksum(exercise.pop("rollback_pin")) if "rollback_pin" in exercise else None
+        )
         if (
             not fence
-            or state.get("exercise")
-            != {"point": point, "sha256": expected, "origin": fence["origin"]}
+            or exercise != {"point": point, "sha256": expected, "origin": fence["origin"]}
             or config.get("isolated") is not True
         ):
             raise ValueError("exercise the independent target first")
         index = vault.active(point, expected)
         vault.check(index)
-        template = (
-            Trial.model_validate_json((Path(config["output"]) / "trial.json").read_bytes())
-            if index["trial"]
-            else None
-        )
+        template = exercised_templates(index, Path(config["output"]), rollback_pin)
         origin = fence["origin"]
         if origin == index["database"]["boundary"]["origin"]:
             raise ValueError("source database is not an exercise target")
@@ -370,7 +490,13 @@ def witness(config, point, expected, root, project):
         ):
             raise ValueError("exercise has an unverified active template")
         result = evaluate(
-            index, root, project, template, db=db, store=sources.objects(config["s3"])
+            index,
+            root,
+            project,
+            template,
+            db=db,
+            store=sources.objects(config["s3"]),
+            rollback_pin=rollback_pin,
         )
         report = dict(
             schema="recovery-witness/1",
@@ -381,6 +507,7 @@ def witness(config, point, expected, root, project):
             project=project,
             at=now(),
             template=template.model_dump(mode="json") if template else None,
+            rollback_pin=rollback_pin,
             evidence=result,
         )
         return dict(point=point, receipt=record(root / "witness.json", report))
@@ -416,7 +543,14 @@ def accept(config, point, expected, root, receipt, approver):
         template = (
             Trial.model_validate_json(encode(proof["template"])) if proof["template"] else None
         )
-        result = evaluate(index, root, proof["project"], template, prior=proof["evidence"]["jobs"])
+        result = evaluate(
+            index,
+            root,
+            proof["project"],
+            template,
+            prior=proof["evidence"]["jobs"],
+            rollback_pin=proof.get("rollback_pin"),
+        )
         if result != proof["evidence"]:
             raise ValueError("changed exercise evidence")
         approved = dict(point=point, sha256=expected, receipt=receipt, approver=approver, at=now())
