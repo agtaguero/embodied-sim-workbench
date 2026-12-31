@@ -10,7 +10,7 @@ from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -207,8 +207,14 @@ def gateway(client, origin, preview, dist, peer, *, environment="development"):
         return proxy("GET", "runs", params={"limit": 11, "before": before})
 
     @app.get("/api/runs/{run_id}/status")
-    def status(run_id: Id):
-        return proxy("GET", f"runs/{run_id}/status")
+    def status(run_id: Id, include_logs: bool = True):
+        response = proxy("GET", f"runs/{run_id}/status")
+        if include_logs or response.status_code != 200:
+            return response
+        detail = json.loads(response.body)
+        for attempt in detail["attempts"]:
+            attempt["log"] = None
+        return JSONResponse(detail)
 
     @app.post("/api/runs/{run_id}/{action}")
     def command(run_id: Id, action: Literal["cancel", "pause", "resume", "retry"]):
