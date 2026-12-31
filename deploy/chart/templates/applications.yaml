@@ -24,6 +24,10 @@ spec:
     spec:
       automountServiceAccountToken: false
       serviceAccountName: {{ required "account" $app.account }}
+      {{- if eq $component "api" }}
+      # Keep the default 30 seconds for in-flight requests after preStop.
+      terminationGracePeriodSeconds: 35
+      {{- end }}
       {{- if or (hasKey $app "runAsUser") (hasKey $app "runAsGroup") (hasKey $app "fsGroup") }}
       securityContext:
         {{- if hasKey $app "runAsUser" }}
@@ -41,6 +45,13 @@ spec:
         - name: {{ $component }}
           image: {{ required "image" (index $.Values.images $role) | quote }}
           command: {{ required "approved entry point" $app.command | toJson }}
+          {{- if eq $component "api" }}
+          # Keep accepting connections while the Service withdraws this endpoint.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          {{- end }}
           envFrom:
             - secretRef:
                 name: {{ $app.secret }}
