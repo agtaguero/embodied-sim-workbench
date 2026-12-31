@@ -439,6 +439,24 @@ def worker_site():
     )
 
 
+def test_first_worker_build_precedes_binding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tools.delivery import __main__ as manual
+
+    config = dict(worker_site(), work=str(tmp_path), registry={}, capacity={"build": {}})
+    config["maintenance"]["open"].extend(["--bindings", "/lab"])
+    ledger = Mock()
+    build = Mock(return_value={"worker-data": "first"})
+    monkeypatch.setattr(manual, "export", lambda *_: None)
+    monkeypatch.setattr(manual, "build", build)
+    args = SimpleNamespace(action="build", operation="first", revision="a" * 40, builds=None)
+    assert manual.manual(args, config, Mock(), ledger) == build.return_value
+    build.assert_called_once()
+    ledger.release.assert_called_once_with("build-first", confirmed=True)
+
+
 @pytest.mark.parametrize("entry", ["auto", "verify", "release"])
 @pytest.mark.parametrize("operator", ["unbound", "bound", "external"])
 def test_worker_binding_checked_at_delivery_entry(tmp_path, monkeypatch, entry, operator):
