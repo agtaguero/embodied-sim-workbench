@@ -6,6 +6,8 @@ import time
 import pytest
 
 from tools.delivery import automatic
+from tools.delivery.build import scope
+from tools.delivery.transaction import obsolete_control
 from workbench.storage.capacity import Full, identity, load, save
 
 
@@ -105,10 +107,11 @@ class Harness:
     def build(self, tree, rev, config, store, previous, registry):
         self.event("build")
         return {
-            "web": store.record(
+            role: store.record(
                 "BuildResult",
-                dict(image="registry/web@sha256:" + str(self.v) * 64, target="web", config="id"),
+                dict(image=f"registry/{role}@sha256:" + str(self.v) * 64, target=role, config="id"),
             )
+            for role in config["bases"]
         }
 
     def check(self, argv, images, target, *, context=None):
@@ -288,6 +291,20 @@ def test_confirm_lost_helm_response_or_resume_confirmed_cleanup(lab, step):
     assert lab.reconcile()["status"] == "released"
     assert lab.controller.auto()["status"] == "unchanged"
     assert lab.events.count("apply") == 1 and "undo" not in lab.events
+
+
+def test_first_install_cannot_confirm_with_an_expired_permit(lab):
+    lab.authorize()
+    lab.actions["apply"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    state = lab.state
+    state["automation"]["until"] = 1
+    save(lab.store.pointer, state)
+    lab.events.clear()
+    with pytest.raises(RuntimeError, match="authorized"):
+        lab.reconcile()
+    assert state == lab.state and not {"apply", "probe", "open"}.intersection(lab.events)
 
 
 def test_recheck_failed_install_without_replaying_ambiguous_apply(lab):
@@ -523,3 +540,334 @@ def test_resume_checks_the_exact_source_and_qualified_image(lab):
     with pytest.raises(ValueError, match="qualification"):
         lab.reconcile()
     assert lab.state["active"] is None and "open" not in lab.events
+
+
+@pytest.fixture
+def upgrade(lab, monkeypatch):
+    """The old control cannot run once the tenth migration has committed."""
+    lab.config.update(
+        bases={"control": "pinned"},
+        checks={k: [k] for k in scope(["control"], ["schema"])},
+    )
+    lab.controller.config = lab.config
+    lab.write_config()
+
+    def target(cfg, tree):
+        versions = 9 if lab.v == 1 else 10
+        return dict(
+            runtime=cfg["runtime"], services={}, schema=[f"{n:064x}" for n in range(versions)]
+        )
+
+    monkeypatch.setattr(automatic, "settings", target)
+    lab.authorize()
+    lab.controller.auto()
+    lab.main(2)
+    lab.v = 2
+    lab.authorize()
+    lab.events.clear()
+    return lab
+
+
+def test_migration_boundary_does_not_publish_an_unsafe_rollback(upgrade):
+    lab = upgrade
+    first = lab.state["active"]
+    second = lab.controller.auto()["active"]
+    assert lab.state["rollback"] is None
+    assert len(lab.store.read("Release", first)["target"]["schema"]) == 9
+    lab.main(3)
+    lab.v = 3
+    lab.authorize()
+    lab.controller.auto()
+    assert lab.state["rollback"] == second
+
+
+def test_control_boundary_requires_a_migration_operator_before_copy(upgrade):
+    lab = upgrade
+    target = automatic.settings(lab.config, None)
+    builds = lab.build(None, lab.rev, lab.config, lab.store, {}, lab)
+    proof = automatic.qualify(lab.store, builds, target, lab.config["checks"], lab.check)
+    args = lab.store, lab, lab, proof, target, lambda: []
+    prior = lab.state
+    with pytest.raises(RuntimeError, match="migration operator"):
+        automatic.release(*args, maintenance=lab.event)
+    assert lab.state == prior and "copy" not in lab.events
+
+    def transition(action, desired, previous):
+        assert desired["operation"] == "manual"
+        assert len(previous["target"]["schema"]) == 9
+        lab.event(action)
+
+    key = automatic.release(*args, operator=transition, operation="manual")
+    assert key == lab.state["active"] and lab.state["rollback"] is None
+    assert lab.events[-5:] == ["closed", "migrate", "apply", "probe", "open"]
+
+
+@pytest.mark.parametrize("declared", [None, [], "unknown-version"])
+def test_unknown_control_schema_cannot_establish_rollback_eligibility(declared):
+    previous = {"builds": {"control": "baseline"}, "target": {"schema": declared}}
+    with pytest.raises(ValueError, match="baseline lacks a schema"):
+        obsolete_control(previous, {"schema": list(range(10))})
+
+
+def test_web_only_baseline_cannot_serve_as_rollback_after_control_installation():
+    previous = {"builds": {"web": "baseline"}, "target": {}}
+    assert obsolete_control(previous, {"schema": list(range(10))})
+    assert not obsolete_control(previous, {})
+
+
+def test_resume_revalidates_same_migration_and_exports_the_qualified_chart(upgrade, monkeypatch):
+    lab = upgrade
+    lab.actions["migrate"] = InterruptedError("lost commit reply")
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    assert lab.state["pending"]["phase"] == "migrate"
+    lab.actions["rollback"] = RuntimeError("prior incompatible")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        lab.reconcile("withdraw")
+    operation = lab.state["delivery"]["operation"]
+    seen = []
+
+    def export(source, tree):
+        assert source == lab.rev
+        seen.append(tree)
+
+    def helm(cfg, tree):
+        if seen:
+            assert tree == seen[-1]
+            lab.event("chart")
+        return lab
+
+    monkeypatch.setattr(automatic, "export", export)
+    monkeypatch.setattr(automatic, "Helm", helm)
+    monkeypatch.setattr(automatic, "verify_inputs", lambda *a: lab.event("inputs"))
+    lab.events.clear()
+    assert lab.reconcile()["status"] == "released"
+    assert len(seen) == 1 and lab.events.count("inspect") == 2
+    assert lab.events.index("inputs") < lab.events.index("migrate") < lab.events.index("apply")
+    assert "chart" in lab.events and lab.events[-4:] == ["apply", "probe", "inputs", "open"]
+    assert lab.store.read("Release", lab.state["active"])["operation"] == operation
+    assert lab.state["pending"] is None and not load(lab.controller.ledger.path)["operations"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("paused", "authorized"),
+        ("expired", "authorized"),
+        ("helm", "Helm"),
+        ("candidate", "qualification"),
+        ("values", "qualification"),
+        ("owner", "maintenance ownership"),
+        ("main", "trusted main"),
+        ("changed", "Helm changed"),
+    ],
+)
+def test_migration_resume_stops_before_helm_on_drift(upgrade, fault, message):
+    lab = upgrade
+    lab.actions["migrate"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    state = lab.state
+    if fault == "paused":
+        state["automation"]["paused"] = True
+    elif fault == "expired":
+        state["automation"]["until"] = 1
+    elif fault == "helm":
+        lab.history.append(lab.history[-1])
+    elif fault == "candidate":
+        state["pending"]["values"]["images"]["control"] = "registry/control@sha256:" + "a" * 64
+    elif fault == "values":
+        state["pending"]["values"]["unqualified"] = True
+    elif fault == "owner":
+        lab.actions["migrate"] = RuntimeError("maintenance ownership changed")
+    elif fault == "changed":
+        lab.actions["migrate"] = lambda: lab.history.append(lab.history[-1])
+    else:
+        lab.actions["migrate"] = lambda: lab.main(3)
+    save(lab.store.pointer, state)
+    lab.events.clear()
+    with pytest.raises((RuntimeError, ValueError), match=message):
+        lab.reconcile()
+    assert lab.events.count("migrate") == int(fault in ("owner", "main", "changed"))
+    assert "apply" not in lab.events and "open" not in lab.events
+    assert lab.state == state and load(lab.controller.ledger.path)["operations"]
+
+
+@pytest.mark.parametrize("status", ["deployed", "failed", "pending-upgrade"])
+def test_incompatible_rollback_allows_only_observed_forward_recovery(upgrade, status):
+    lab = upgrade
+    lab.actions["probe"] = RuntimeError("smoke")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        lab.controller.auto()
+    assert lab.state["pending"]["phase"] == "prepare-rollback" and "undo" not in lab.events
+    lab.status = status
+    lab.events.clear()
+    if status != "deployed":
+        with pytest.raises(RuntimeError):
+            lab.reconcile()
+    if status != "failed":
+        with pytest.raises(RuntimeError):
+            lab.reconcile("retry-upgrade")
+    assert "apply" not in lab.events and "open" not in lab.events
+    if status == "pending-upgrade":
+        return
+    result = lab.reconcile("resume" if status == "deployed" else "retry-upgrade")
+    assert result["status"] == "released" and lab.state["rollback"] is None
+    assert lab.events.count("apply") == int(status == "failed")
+    assert lab.events.count("migrate") == 1 and lab.events[-2:] == ["probe", "open"]
+    assert "undo" not in lab.events and lab.history[-1] == lab.history[1]
+
+
+def test_failed_upgrade_cannot_bypass_a_pause_or_reuse_unknown_state(upgrade):
+    lab = upgrade
+    lab.actions["probe"] = RuntimeError("smoke")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        lab.controller.auto()
+    lab.status = "failed"
+    lab.events.clear()
+    state = lab.state
+    state["automation"]["paused"] = True
+    save(lab.store.pointer, state)
+    for decision in ("resume", "retry-upgrade"):
+        with pytest.raises(RuntimeError, match="authorized"):
+            lab.reconcile(decision)
+    with pytest.raises(RuntimeError, match="incompatible"):
+        lab.reconcile("rollback")
+    assert lab.state == state
+    assert not set(lab.events) & {"migrate", "apply", "undo", "open"}
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_interruption_before_helm_history_reuses_the_pending_revision(upgrade, monkeypatch, retry):
+    lab = upgrade
+    if retry:
+        lab.actions["apply"] = InterruptedError()
+        with pytest.raises(InterruptedError):
+            lab.controller.auto()
+        lab.status = "failed"
+
+    def interrupt(values):
+        raise InterruptedError("before Helm history")
+
+    with monkeypatch.context() as patch, pytest.raises(InterruptedError, match="before Helm"):
+        patch.setattr(lab, "apply", interrupt)
+        if retry:
+            lab.reconcile("retry-upgrade")
+        else:
+            lab.controller.auto()
+    pending = lab.state["pending"]
+    assert pending["phase"] == "apply" and pending["expected"] == len(lab.history) + 1
+    lab.events.clear()
+    with pytest.raises(RuntimeError):
+        lab.reconcile()
+    if not retry:
+        with pytest.raises(RuntimeError, match="incompatible"):
+            lab.reconcile("withdraw")
+    actual = lab.history[-1]
+    lab.history[-1] = dict(actual, runtime={"other": True})
+    with pytest.raises(RuntimeError, match="Helm"):
+        lab.reconcile("retry-upgrade")
+    assert "apply" not in lab.events and "migrate" not in lab.events
+    lab.history[-1] = actual
+    result = lab.reconcile("retry-upgrade")
+    assert result["status"] == "released" and lab.events.count("apply") == 1
+    assert len(lab.history) == pending["expected"] and lab.history[-1] == pending["values"]
+
+
+@pytest.mark.parametrize("start", ["initial", "migrate", "failed"])
+def test_expiry_during_new_helm_probe_keeps_the_migrated_station_closed(
+    upgrade, monkeypatch, start
+):
+    lab = upgrade
+    if start != "initial":
+        lab.actions["migrate" if start == "migrate" else "apply"] = InterruptedError()
+        with pytest.raises(InterruptedError):
+            lab.controller.auto()
+        if start == "failed":
+            lab.status = "failed"
+    original = lab.state["active"]
+    until = lab.state["automation"]["until"]
+
+    def expire():
+        monkeypatch.setattr(automatic.time, "time", lambda: until)
+
+    lab.actions["probe"] = expire
+    lab.events.clear()
+    with pytest.raises(RuntimeError, match="authorized"):
+        if start == "initial":
+            lab.controller.auto()
+        else:
+            lab.reconcile("resume" if start == "migrate" else "retry-upgrade")
+    assert lab.events.count("apply") == lab.events.count("probe") == 1
+    assert not {"open", "undo", "rollback"}.intersection(lab.events)
+    assert lab.state["active"] == original and lab.state["pending"]["phase"] == "apply"
+    assert load(lab.controller.ledger.path)["operations"]
+
+
+@pytest.mark.parametrize("fault", ["paused", "expired", "during-probe", None])
+def test_deployed_migration_needs_live_authorization_until_confirmation(
+    upgrade, monkeypatch, fault
+):
+    lab = upgrade
+    lab.actions["apply"] = InterruptedError()
+    with pytest.raises(InterruptedError):
+        lab.controller.auto()
+    state = lab.state
+    assert state["pending"]["phase"] == "apply"
+    if fault == "paused":
+        state["automation"]["paused"] = True
+    elif fault == "expired":
+        state["automation"]["until"] = 1
+    elif fault == "during-probe":
+
+        def expire():
+            monkeypatch.setattr(automatic.time, "time", lambda: state["automation"]["until"])
+
+        lab.actions["probe"] = expire
+    save(lab.store.pointer, state)
+    lab.events.clear()
+    if fault:
+        with pytest.raises(RuntimeError, match="authorized"):
+            lab.reconcile()
+        assert lab.state == state and "open" not in lab.events
+    else:
+        lab.actions["open"] = InterruptedError()
+        with pytest.raises(InterruptedError):
+            lab.reconcile()
+        assert "migrate" in lab.events and lab.state["pending"]["phase"] == "reopen"
+        state = lab.state
+        state["automation"]["paused"] = True
+        save(lab.store.pointer, state)
+        assert lab.reconcile()["status"] == "released"
+    assert "apply" not in lab.events
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("loss", ["old", "missing", "control"])
+def test_refuse_downgrade_before_copy_even_for_manual_release(upgrade, compatible, loss):
+    lab = upgrade
+    lab.controller.auto()
+    lab.v = 3
+    target = dict(automatic.settings(lab.config, None), compatible=compatible)
+    if loss == "missing":
+        del target["schema"]
+    elif loss == "old":
+        target["schema"].pop()
+    else:
+        lab.config["bases"] = {"web": "pinned"}
+    builds = lab.build(None, lab.rev, lab.config, lab.store, {}, lab)
+    checks = dict(lab.config["checks"], compatibility=["compatibility"], browser=["browser"])
+    proof = automatic.qualify(lab.store, builds, target, checks, lab.check)
+    state = lab.state
+    lab.events.clear()
+    with pytest.raises(ValueError, match="explicit collection"):
+        automatic.release(
+            lab.store,
+            lab,
+            lab,
+            proof,
+            target,
+            lambda: [],
+            maintenance=None if compatible else lab.event,
+        )
+    assert lab.state == state and "copy" not in lab.events and "apply" not in lab.events

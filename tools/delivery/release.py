@@ -4,7 +4,12 @@ import json
 import os
 
 from tools.delivery.build import SHA, command, migrations, scope
-from tools.delivery.transaction import Rollout, require_live
+from tools.delivery.transaction import (
+    Rollout,
+    obsolete_control,
+    predates_collection_intent,
+    require_live,
+)
 from workbench.storage.capacity import digest, load
 
 
@@ -232,8 +237,17 @@ def release(
             raise ValueError("an application release cannot switch sites")
         require_live(platform, current)
         old = current["values"]["images"] if current else {}
+        if "control" not in proof["builds"] and predates_collection_intent(
+            target.get("schema"), None
+        ):
+            raise ValueError("missing control for explicit collection decisions")
         if current:
             check_release(store, current, registry)
+            declared = target.get("schema") if "control" in proof["builds"] else None
+            if predates_collection_intent(current["target"].get("schema"), declared):
+                raise ValueError("target predates explicit collection decisions")
+            if obsolete_control(current, target) and not operator:
+                raise RuntimeError("a migration operator is required for this upgrade")
         roles, fields = changes(current, proof["builds"], target)
         if not roles and not fields:
             return state["active"]
@@ -293,7 +307,7 @@ def release(
             rollout.transition("migrate")
         if guard:
             guard(state)
-        return rollout.apply()
+        return rollout.apply(guard=(lambda: guard(state)) if guard else None)
 
 
 def reconcile_copy(store, platform):

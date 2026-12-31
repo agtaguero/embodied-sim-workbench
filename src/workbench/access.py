@@ -72,6 +72,15 @@ def instance(db, project, actor, binding: Binding):
     return row
 
 
+def file_read(db):
+    # Registry sessions outlive their transactions, including the object transfer
+    # and any availability update. Take the lock before checking for a closed gate.
+    db.execute("SELECT pg_advisory_lock_shared(581673)")
+    if not db.execute("""SELECT 1 FROM admission CROSS JOIN recovery_state
+        WHERE mode <> 'closed' OR hold IS NULL OR hold NOT LIKE 'storage:%'""").fetchone():
+        raise Conflict("storage in maintenance")
+
+
 def writable(db, *, finishing=False):
     # Share the state lock through the final mutation, including late callbacks.
     mode = db.execute("SELECT mode FROM admission FOR SHARE").fetchone()["mode"]

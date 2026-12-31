@@ -21,6 +21,7 @@
 | 004–005 | [生效模板](../src/workbench/storage/004.sql)、[数据集记录](../src/workbench/storage/005.sql) |
 | 006–007 | [保护回执与恢复写入限制](../src/workbench/storage/006.sql)、[保护选择变更及回收限制](../src/workbench/storage/007.sql) |
 | 008–009 | [资源来源、依赖及核验](../src/workbench/storage/008.sql)、[评测选择与有序运行映射](../src/workbench/storage/009.sql) |
+| 010 | [回收意图与删除条件](../src/workbench/storage/010.sql) |
 
 装配 `create_app(registry, verify, site=…)` 时，由 `registry` 提供项目材料目录和分桶的 S3 客户端，`verify` 核验 Bearer 凭据，`site` 提供可选的站点模板。用户身份只包含主体，权限从项目成员表读取。读者可查，编辑者可登记、创建与取消，所有者另可隐藏版本和修改保护选择。实例只按经核实的 Pod UID 和当前尝试操作本批次。参见[隔离装配样例](../tests/integration/requests/conftest.py)。以下相对路由均位于 `/v1/projects/{project}`。
 
@@ -29,7 +30,7 @@
 3. `PUT requests/{key}` 固定配置、资源需求和原生来源版本。预先提供的来源文件须在绑定的材料清单内。同批生成的原生记录无需填入 `sources`，按[同批来源](#批次读回)核验。用 `GET runs/{id}` 查询已提交批次及续跑位置，`POST runs/{id}/cancel` 按[取消规则](../docs/architecture.md#任务生命周期)处理。未派发时直接取消，存在在途实例时先持久化意图。
 4. 提交响应不明时，先查原版本或运行，沿用原 ID 和清单重试。只在原键缺失时补传。摘要或条件冲突时保留现场，身份失效后停止写入。按[受控发布](../docs/architecture.md#业务版本与对象发布)核验完成后再登记。
 5. 启用[后台调度](../docs/delivery.md#单节点后台调度)后，创建请求可附带 `interactive=true`。同键重放不得修改优先级。对已上传的单文件材料，可用 `PUT inspections/{key}` 传入 `Version`，由 CPU 统计 1 字节至 1 MiB 的字节分布。用 `GET runs?limit=20` 倒序查询，每页 1 至 100 项，续页传入 `before=<末项 seq>`。`GET runs/{id}/status` 返回暂停意图、维护状态、未决上传和最近 20 次准备或执行记录。`POST runs/{id}/actions/{action}` 支持 `pause`、`resume` 和 `retry`。恢复或重试前须核清在途尝试和未决上传。
-6. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。所有者用 `PUT versions/{id}/collection?discard=false` 登记后台回收，仅在明确放弃未登记上传时设为 `true`。202 表示已入队，后台再次核对权限和引用，受阻原因保存在数据库的 `collection.reason`。
+6. 先查版本详情中的产生运行、使用方和保护选择。`DELETE versions/{id}` 只隐藏版本。`protected` 表示禁止回收，平台上传的材料和权重默认选中，不证明已有跨盘副本。[回收](../src/workbench/execution/retention.py)须先按[保留规则](../docs/architecture.md#业务数据保留与回收)排除在途写入、故障保留和恢复点引用。暂存授权 5 分钟，预约 24 小时，过期后另留 5 分钟宽限。未登记上传须明确确认放弃，提交竞争或删除失败时按原 ID 重查。所有者用 `PUT versions/{id}/collection?discard=false` 登记已就绪版本的暂存清理。释放已隐藏版本须另传 `&release={版本的 sha256}`，明确放弃未登记上传只传 `discard=true`。202 表示已入队。后台再次核对意图、保护轮次、权限和引用。已开始的释放或放弃不接受相反请求。若放弃排队后登记先完成，后台只确认过时请求，保留已登记版本。旧队列中若有正在释放的版本被误记为放弃，由所有者核对原摘要后重新提交释放。隐藏及保护变更不会使旧的清理请求获得释放权，受阻原因保存在数据库的 `collection.reason`。
 
 `GET protection` 返回项目[保护回执](api/protection.py)。`Inventory.protected` 是当前选择，回执按版本、摘要和选择代次核对，区分 `unprotected`、`pending`、`protected`、`incomplete`。重新选择不会沿用上一代回执。`scope` 表示 `none`、`evidence` 或 `full`，与读回状态分开。原生运行的项目所有者用 `PUT runs/{run_id}/protection` 提交 `BatchChoice`，带批次版本及摘要、所见 `epoch` 和目标范围。仅本批含原生来源的策略评测允许单独选择证据，不含普通录像。变更冲突时重新读回，不重放旧选择。[恢复点](../docs/recovery.md#一致性恢复点)另行核验。
 

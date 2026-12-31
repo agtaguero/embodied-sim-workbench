@@ -83,11 +83,11 @@
 | `images`、`infrastructure_images` | 前者由完整的 `仓库@sha256:摘要` 映射至独立 OCI layout 目录，保留原始清单、配置及所有层。后者由基础服务角色映射至同样格式的镜像引用。按现役、回退、运维工具、任务绑定和基础服务引用取并集 |
 | `files` | 整站点至少分别列出 `installation`、`cluster`、`volumes`、`network`、`certificates`。每项含 `root` 及按路径排序的 `manifest.members`，成员含 `path`、`size`、`sha256`。保存无密钥的安装件、重建声明和证书补发办法，敏感凭据另行保管 |
 
-数据库操作从受控环境读取 `PG_DSN`，显式指定 `host`、`dbname`、`user`，可用 `passfile` 和 TLS。使用同版本的专用 PostgreSQL 16 集群与匹配的 `pg_dump`、`pg_restore` 客户端，样例为 16.16。按[数据库迁移](delivery.md#数据库迁移)核对源库 `schema_version` 与[控制面迁移摘要](../src/workbench/storage/database.py)。本版迁移至 009，其中 [008](../src/workbench/storage/008.sql) 增加资源来源、依赖和检查记录，[009](../src/workbench/storage/009.sql) 增加评测选择与运行关联。旧恢复点按归档时的结构和兼容软件复建。
+数据库操作从受控环境读取 `PG_DSN`，显式指定 `host`、`dbname`、`user`，可用 `passfile` 和 TLS。使用同版本的专用 PostgreSQL 16 集群与匹配的 `pg_dump`、`pg_restore` 客户端，样例为 16.16。按[数据库迁移](delivery.md#数据库迁移)核对源库 `schema_version` 与[控制面迁移摘要](../src/workbench/storage/database.py)。本版迁移至 010，其中 [008](../src/workbench/storage/008.sql) 增加资源来源、依赖和检查记录，[009](../src/workbench/storage/009.sql) 增加评测选择与运行关联，[010](../src/workbench/storage/010.sql) 保留明确的回收意图和开始删除时的保护轮次。恢复时先核对[版本与回退范围](delivery.md#数据库迁移)。旧恢复点按归档时的结构和兼容软件复建。
 
 业务对象限于 `public`，归档账号能锁表、读取全部表与序列并更新保护记录。隔离目标按清单预建相同的角色、成员关系、数据库所有者、权限与表空间，密码另行配置。恢复账号需能恢复对象所有权和授权。拒绝版本或声明不符、目标非空、清单与内容不符。不要在运维命令行或仓库保存 DSN、服务私钥及原始验收文件。
 
-PostgreSQL 16 的日常归档和 `audit` 支持分权。独立集群预建无额外权限和角色成员关系的 `wb_backup LOGIN`、`wb_receipts LOGIN`，密码独立。迁移至 009 后，表所有者先按站点目标写定 `recovery_state.max_age_seconds`，再执行一次[日常归档授权](../tools/recovery/backup.sql)。在源端设置 `"snapshot_guard": "wb_snapshot_guard"`。恢复时先按清单另建角色，授权、函数和视图随转储重建。
+PostgreSQL 16 的日常归档和 `audit` 支持分权。独立集群预建无额外权限和角色成员关系的 `wb_backup LOGIN`、`wb_receipts LOGIN`，密码独立。新建站点完成迁移后，表所有者先按站点目标写定 `recovery_state.max_age_seconds`，再执行一次[日常归档授权](../tools/recovery/backup.sql)。在源端设置 `"snapshot_guard": "wb_snapshot_guard"`。恢复时先按清单另建角色，授权、函数和视图随转储重建。
 
 - `PG_DSN` 指向 `wb_backup`。这个账号只读业务表和序列，通过空视图取得快照锁，只能按既定时限登记带随机编号和点名的备份操作。对象存储凭据只读正式桶。
 - 可信运维进程通过 `PG_RECEIPT_PASSWORD_FILE` 读取独立的 `wb_receipts` 密码。使用绝对路径、仅所有者可读的普通文件，不交给数据库导出进程或工作负载。回执账号无表权限，只能通过受限函数处理已登记的操作或报告介质损坏。成功回执以本次快照的版本和当前选择代次为准，不能为重选后的版本补签。审计失败只能撤销匹配的已验证点。

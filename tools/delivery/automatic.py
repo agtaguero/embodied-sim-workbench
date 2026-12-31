@@ -27,7 +27,7 @@ from tools.delivery.release import (
     run_check,
     settings,
 )
-from tools.delivery.transaction import Rollout, require_live
+from tools.delivery.transaction import Rollout, recovering_migration, require_live
 from workbench.storage.capacity import (
     Capacity,
     Full,
@@ -224,6 +224,12 @@ class Delivery:
             return False
         accepted(result, action)
 
+    def guard_inputs(self, state, tree, target):
+        if settings(self.config, tree) != target:
+            raise RuntimeError("installation target differs")
+        verify_inputs(tree, self.config["bases"], self.store, self.job["builds"])
+        self.guard(state)
+
     def references(self):
         result = run_check(self.config["references"], {}, self.target, context=self.job)
         if result.get("passed") is not True or not isinstance(result.get("images"), list):
@@ -335,10 +341,7 @@ class Delivery:
                     self.stage("release")
 
                     def guard(state):
-                        self.guard(state)
-                        if settings(self.config, tree) != self.target:
-                            raise RuntimeError("installation target differs")
-                        verify_inputs(tree, self.config["bases"], self.store, builds)
+                        self.guard_inputs(state, tree, self.target)
 
                     promoted = release(
                         self.store,
@@ -388,23 +391,37 @@ class Delivery:
             return dict(status=status, active=state["active"], operation=job["operation"])
 
     def recheck(self, state, decision):
-        """No new image pulls or changes after an interruption without a fresh preflight."""
+        """Revalidate reservations and images. Return whether an exported chart is required."""
         pending = state["pending"]
-        if decision == "retry-install" and (
-            pending["phase"] != "apply" or pending["baseline"] is not None
-        ):
+        phase = pending["phase"]
+        if decision == "retry-install" and (phase != "apply" or pending["baseline"] is not None):
             raise RuntimeError("only an interrupted first install may be retried")
-        if pending["phase"] == "copy":
-            return
+        current = self.current(state)
+        migration = recovering_migration(current, pending)
+        if decision == "retry-upgrade" and (not migration or phase == "migrate"):
+            raise RuntimeError("only an interrupted incompatible upgrade may be retried")
+        if phase == "copy":
+            return False
+        chart = decision in ("retry-install", "retry-upgrade") or (
+            decision == "resume" and (migration or phase == "apply")
+        )
+        if chart:
+            self.guard(state)
         budget = peaks(self.config["capacity"])
         self.ledger.reserve(self.job["operation"], budget, large=True, previous=budget)
-        current = self.current(state)
         if current:
             check_release(self.store, current, self.registry)
-        if pending["phase"] == "apply" and decision in ("retry-install", "resume"):
-            if pending["values"]["qualification"] != pending["qualification"]:
+        if chart:
+            proof = self.store.read("Qualification", pending["qualification"])
+            if (
+                set(pending["values"]) != {"images", "qualification", "runtime", "services"}
+                or pending["values"]["qualification"] != pending["qualification"]
+                or proof["baseline"] != pending["baseline"]
+                or pending["tool"] != state["tools"]["current"]
+            ):
                 raise RuntimeError("pending qualification differs")
             check_release(self.store, dict(pending, builds=self.job["builds"]), self.registry)
+        return chart
 
     def reconcile(self, operation, decision):
         with self.store.invocation() as owned:
@@ -436,19 +453,18 @@ class Delivery:
                         for k in ("operation", "policy", "source", "baseline", "qualification")
                     ):
                         raise RuntimeError("different pending site operation")
-                    self.recheck(state, decision)
-                    if decision == "retry-install":
+                    if self.recheck(state, decision):
                         self.guard(state)
                         with TemporaryDirectory(dir=self.config["work"]) as work:
                             tree = Path(work) / "source"
                             export(job["source"], tree)
-                            if settings(self.config, tree) != pending["target"]:
-                                raise RuntimeError("installation target differs")
-                            verify_inputs(tree, self.config["bases"], self.store, job["builds"])
-                            self.guard(state)
+
+                            def guard():
+                                self.guard_inputs(state, tree, pending["target"])
+
                             Rollout(
                                 self.store, state, Helm(self.config, tree), self.operator
-                            ).reconcile(decision)
+                            ).reconcile(decision, guard=guard)
                     else:
                         Rollout(self.store, state, platform, self.operator).reconcile(decision)
                 else:

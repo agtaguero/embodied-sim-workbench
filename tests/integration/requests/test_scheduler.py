@@ -183,7 +183,11 @@ def test_uploaded_cpu_task_and_checked_collection(site, enabled, tmp_path):
             (site.project,),
         )
         site.call("PUT", "versions/report/collection?discard=false", who="reader", code=403)
-        site.call("PUT", "versions/report/collection?discard=false", who="owner", code=202)
+        collection = "versions/report/collection?discard=false"
+        site.call("PUT", collection, who="owner", code=409)
+        site.call("PUT", collection + "&release=" + "0" * 64, who="owner", code=409)
+        assert not retention.sweep(site.registry)
+        site.call("PUT", collection + "&release=" + result["sha256"], who="owner", code=202)
         assert retention.sweep(site.registry)
         assert site.call("GET", "versions/report")["state"] == "released"
         retention.schedule(db, site.project, site.tokens["owner"], "report")

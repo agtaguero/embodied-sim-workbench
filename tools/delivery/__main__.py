@@ -39,7 +39,9 @@ def main():
     parser.add_argument("--tool")
     parser.add_argument("--active")
     parser.add_argument("--until", type=int, help="authorization deadline, UTC epoch seconds")
-    parser.add_argument("--decision", choices=("resume", "withdraw", "rollback", "retry-install"))
+    parser.add_argument(
+        "--decision", choices=("resume", "withdraw", "rollback", "retry-install", "retry-upgrade")
+    )
     args = parser.parse_args()
     config = json.loads(args.site.read_bytes())
     store = Records(config["records"])

@@ -90,7 +90,7 @@ deploy/images/requests.sh
 
 1. 先核对所用卷的挂载点和 UUID。将[脱敏样例](../deploy/sites/isolated.example.json)中 `capacity` 对象单独提供为编排器的 `/config/capacity.json`。填入真实绝对路径、由 [identity](../src/workbench/storage/capacity.py) 在实际运行环境读出的设备号和目录 inode、各项字节预算、设备 UUID 和观测路径。零值仅为占位。各进程须看见相同路径和卷身份。预建仅属主可读写的状态目录，按下方首次安装方式初始化一次。控制面 API、业务及候选 Pod 均无需挂载预留账本。
 2. 在单卡宿主用 `PYTHONPATH=src python3 -m apps.orchestrator.device "$OBSERVATION"` 运行[只读观测](../apps/orchestrator/device.py)，每 2 秒读取一次 `nvidia-smi`。向编排器只读提供观测目录。超过 8 秒、设备不匹配、已有计算进程或显存不足时停止新 GPU 派发。实际用卡仍须 DRA 分配和加载前复核。
-3. 在独立控制面进程启动 `python -m apps.orchestrator.scheduler` 和 `python -m apps.orchestrator.collector`。前者使用编排器身份、数据库及预留账本。后者仅使用项目目录、数据库和有权处理目标桶中指定对象的存储身份。按[项目请求](../contracts/README.md#项目请求)操作。回收仅处理显式登记项。一个数据库运行一个调度器，单节点试验一次启用一个项目。不要同时用前台编排器派发。重启时先对照预期 Job、实际 UID 和申请，回收后人工重试中断任务。身份或创建结果不明时保留现场。
+3. 在独立控制面进程启动 `python -m apps.orchestrator.scheduler` 和 `python -m apps.orchestrator.collector`。前者使用编排器身份、数据库及预留账本。后者使用项目目录、数据库和有权处理目标桶中指定对象的存储身份。有生效模板时，为回收器只读挂载与 API 一致的 `/config/trial.json`，并允许它核对和锁定项目的生效绑定。模板缺失或摘要不符时暂停材料和权重的正式释放。按[项目请求](../contracts/README.md#项目请求)操作。回收仅处理显式登记项。一个数据库运行一个调度器，单节点试验一次启用一个项目。不要同时用前台编排器派发。重启时先对照预期 Job、实际 UID 和申请，回收后人工重试中断任务。身份或创建结果不明时保留现场。
 4. 可信运维进程用 `python -m tools.delivery.gate` 访问对应站点的 `PG_DSN`。用 `window --operation ID --seconds N` 申请 1 至 3600 秒窗口，同 ID 查询须等到 `ready`，再复核双方实例、设备申请和宿主占用。窗口到期禁止新验收派发。取消、过期或工具重启后均须先核清在途验收及设备释放，再用 `end --operation ID` 恢复。该操作依赖运维方核验。维护依次使用 `draining` 和 `closed`，已有授权到期前不得强行关闭。核验通过后才用 `open`。切换已验模板用 `activate --binding 文件 --previous 原摘要`，回退也须核对当前值。存量任务继续使用其快照。
 
 ### 原生示范与生成
@@ -273,7 +273,7 @@ python -m tools.delivery "$SITE" auto
 - **已锁定的候选。** 站点可选 `staged_builds`。其中 `source` 为 40 位小写十六进制提交，`builds` 为全部启用角色到本站 [BuildResult](#交付记录) 键的映射。只有主线提交匹配时才采用这批记录，复核角色输入、基础镜像、平台、构建工具、候选仓库、清单和配置摘要，拒绝用重新构建的近似产物替换指定摘要。其他提交按现役构建记录增量处理。仍须运行软件回归和适用的变更检查。运维方须保护候选记录、站点配置、检查命令及独占锁，禁止候选自行写入。
 - **检查与维护。** 检查命令在原有输入外从 `WB_CONTEXT` 读取操作、提交、阶段和配置摘要，维护命令还接收 `action` 和上次 Helm 值 `previous`。核对通过后返回布尔 `passed` 和非空 `evidence`。可将 `probe` 配成 `python -m tools.delivery.probe NAMESPACE NAME --web-port PORT` 的参数数组，以独占回环端口转发到所核 Pod，复核页面、任务与任务列表。无网关时省略端口。各服务可在 `services` 中显式指定非 root 的 `runAsUser`、`runAsGroup`、`fsGroup`、`readOnlyRootFilesystem`、`resources` 和 `recreate`。
 - **业务准入。** 配置 `PG_DSN` 后，`references` 和 `maintenance` 中的 `closed`、`migrate`、`rollback`、`open` 可分别调用 `python -m tools.delivery.admission 操作名`。`closed --seconds N` 超时仅在确认原应用可继续工作后延后，无法确认时保留待办。首装空库由 `migrate` 在关闭状态初始化，升级只执行摘要与本次控制面一致的迁移。启用工作角色时 `rollback` 和 `open` 另给 `--bindings 目录`，按 `runtime.template` 读取同名摘要加 `.json` 的 [Trial](../contracts/api/trial.py)，要求打包模式、命名空间和角色引用完全一致，核对旧绑定后原子切换。模板现仅支持单项目。业务兼容性和原生任务续跑还须按[验收隔离](#验收隔离)独立举证。
-- **中断与恢复。** 查 `status` 的 `delivery.operation`、`pending`、站点锁、实际 Helm 修订及未释放资源。配置 `maintenance.idle` 独立确认构建、验收、资源和写入已停止后，按[故障处置](#故障与应用回退)执行 `python -m tools.delivery "$SITE" reconcile --operation "$OP" --decision "$DECISION"`。现场已成功时用 `resume` 补确认或清理，变更未落地用 `withdraw`，已确认失败且有基线用 `rollback`。首装仅对可识别的失败修订使用 `retry-install`。状态不明、回退失败、检查未通过时保留现场和容量预留，不盲目重放。撤回或回退后重新授权。
+- **中断与恢复。** 查 `status` 的 `delivery.operation`、`pending`、站点锁、实际 Helm 修订及未释放资源。配置 `maintenance.idle` 独立确认构建、验收、资源和写入已停止后，按[故障处置](#故障与应用回退)执行 `python -m tools.delivery "$SITE" reconcile --operation "$OP" --decision "$DECISION"`。现场已成功时用 `resume` 补确认或清理，变更未落地用 `withdraw`，已确认失败且有兼容基线用 `rollback`。跨越结构 010 的例外按[升级要求](#数据库迁移)处置。首装仅对可识别的失败修订使用 `retry-install`。状态不明、回退失败、检查未通过时保留现场和容量预留，不盲目重放。每次新建修订或补确认时，在成功探针返回后、登记发布前再次检查授权和输入。若此时拒绝，保留待办与预留，不启动回退。已确认的发布可继续收尾。撤回或回退后重新授权。
 - **定时调用。** [服务](../deploy/sites/workbench-delivery.service)与[定时器](../deploy/sites/workbench-delivery.timer)仅为模板。经站点另行授权后才可安装。[启动脚本](../deploy/images/auto.sh)从私有环境文件读取 `WB_BOOTSTRAP` 引导摘要、`WB_MAIN` 裸仓库、`WB_SITE` 配置文件、`WB_RECORDS` 站点记录目录和 `WB_OPTIONS` 参数文件。预载引导与当前镜像，保持记录路径容器内外一致，配置文件独占父目录以便观察原子替换。参数文件按行提供单个 `--选项=值`，显式指定隔离网络、临时目录、资源、构建目录、账本、只读材料及最小权限凭据。经批准的 Docker 访问只给可信运维进程。启动器不会隐式挂载 Docker 套接字或拉取镜像。
 
 ## 模块职责
@@ -390,15 +390,25 @@ python -m tools.delivery "$SITE" auto
 
 [存储维护入口](../tools/delivery/storage.py)只控制准入和审计，不发起存储停启。私有站点 JSON 使用同一 `site` 与 `records`。在 `storage` 中登记原实例 UID `instance`、已核实的服务配置摘要 `service`、`volume.path` 和 `volume.identity`、`endpoint`、暂存桶 `stage`、正式桶 `bucket`、最终对象键前缀 `prefix` 和观测命令数组 `observe`。恢复站点须与核准的 `s3.stage`、`s3.final` 和 `s3.prefix` 一致。无前缀时可省略，暂存键始终不加前缀。用 `sample` 固定受保护版本的 `project`、`version`、清单摘要 `manifest` 和成员下标 `index`。设置 `PG_DSN`，复查时 `WB_STORAGE_READER` 指向只含 `accessKey` 与 `secretKey` 的受限文件，须能列举和读取两桶及相关分段。
 
-1. 用唯一 ID 依次执行 `python -m tools.delivery.storage "$SITE" drain --operation "$OP"` 和同形式的 `close`。暂停自动发布，持久记录维护归属。恢复点占用、尚有实例、未释放任务、分段、未决对象、回收或授权未到期时不能交接。只在交接前且原实例健康时允许 `defer` 撤回。旧实例失联且未决项阻塞关闭时，按[排空中断后的逐项处理](recovery.md#排空中断后的逐项处理)核清。
-2. 由独立的站点观测命令核对实际卷、唯一实例、就绪和可写性，返回原样的 `target` 与 `context`、实测 `instance` 和证据。交接还要求请求和分段均已排空、元数据写回已确认。缺证据则 `handoff --attended` 拒绝交接。人工维护后 `reopen --attended` 要求不同的新实例、旧实例确已停止、正常关闭及无重放证据、绑定核对、隔离写入和越权拒绝均通过。核对字段见[维护测试](../tests/integration/requests/test_site_storage.py)，测试夹具不能作为现场观测。
-3. 异常情况保持关闭。按[对象存储异常恢复](recovery.md#对象存储异常恢复)独立执行 `python -m tools.recovery inspect --config "$RECOVERY" > "$AUDIT"`，核对引用、日志、摘要、授权和未决差异。观测方将审计文件 SHA-256 作为 `review` 绑定到此次操作与实例。使用原 ID 执行 `recover --attended --audit "$AUDIT"`，工具在锁内重新盘点业务表和对象，核对边界并完整读回样本，确认后才开放。中断时保留同一配置、操作和决定，按 `pending.phase` 复核后续办。完成后审计记录保存在 `storage-*.json`，下一次维护另取 ID 并更新原实例。
+1. 用唯一 ID 依次执行 `python -m tools.delivery.storage "$SITE" drain --operation "$OP"` 和同形式的 `close`。暂停自动发布，持久记录维护归属，期间不得更换执行模板。恢复点占用、尚有实例、未释放任务、分段、未决对象、回收、业务文件读取与复核在途或授权未到期时不能关闭。存储维护关闭后，仍可查询历史元数据，暂停业务文件读取与复核，值守工具可独立读回样本。只在交接前且原实例健康时允许 `defer` 撤回。旧实例失联且未决项阻塞关闭时，按[排空中断后的逐项处理](recovery.md#排空中断后的逐项处理)核清。
+2. 由独立的站点观测命令核对实际卷、唯一实例、就绪和可写性，返回原样的 `target` 与 `context`、实测 `instance` 和证据。交接还要求请求和分段均已排空、元数据写回已确认。观测结束后复查卷身份、数据库归属、模板和关闭条件，样本读回后在开放事务中再次核对卷身份。任一不符时 `handoff --attended` 拒绝交接。人工维护后 `reopen --attended` 要求不同的新实例、旧实例确已停止、正常关闭及无重放证据、绑定核对、隔离写入和越权拒绝均通过。核对字段见[维护测试](../tests/integration/requests/test_site_storage.py)，测试夹具不能作为现场观测。
+3. 异常情况保持关闭。按[对象存储异常恢复](recovery.md#对象存储异常恢复)独立执行 `python -m tools.recovery inspect --config "$RECOVERY" > "$AUDIT"`，核对引用、日志、摘要、授权和未决差异。观测方将审计文件 SHA-256 作为 `review` 绑定到此次操作与实例。使用原 ID 执行 `recover --attended --audit "$AUDIT"`，工具在锁内重新盘点业务表和对象，核对边界并完整读回样本，确认后才开放。中断时保留同一配置、操作和决定，按 `pending.phase` 复核后续办。`opening` 只表示已记录开放意图。若数据库仍处于排空或关闭状态，延期决定尚未提交，原实例已失联时可用同一操作继续排空、处理未决项或关闭，保留中断证据。若数据库仍关闭，发现重放或新实例再次更换时转入 `recovery`，保留首次异常摘要，须独立复核后使用 `recover`。若数据库已开放，只能按原决定和原观测实例补齐回执。完成后审计记录保存在 `storage-*.json`，下一次维护另取 ID 并更新原实例。
 
 ### 数据库迁移
 
-迁移随控制面版本交付。首装从空库初始化。升级前在隔离副本核对结构版本、迁移耗时及新旧应用读写。优先增加兼容结构，再切换读写，退出回退期且无旧任务依赖后才移除旧结构。由发布者在站点锁内单次执行并记录结果。
+迁移随控制面版本交付。首装从空库初始化。建表、核验关闭状态和登记本次维护操作在同一事务中完成。已有维护锁的站点须先核对归属，不能靠重试迁移接管。升级前在隔离副本核对结构版本、迁移耗时及新旧应用读写。优先增加兼容结构，再切换读写，退出回退期且无旧任务依赖后才移除旧结构。由发布者在站点锁内单次执行并记录结果。
 
-分设迁移和应用账号时，按启用范围实测到批次提交。结构 009 下，仅开放评测也会在[登记来源](../src/workbench/datasets/service.py)时写入 `trajectory_labels`。除查询权限外，应用账号需有该表的 `INSERT` 和 `UPDATE (fingerprint)` 权限。用同一来源复验冲突更新，并确认不能改写划分或删除标签。若上传完成但登记失败，先核对运行、版本、未决上传和两桶对象，按[提交与恢复](architecture.md#分批执行与续跑)处理，不能用仿真成功信号代替提交回执。
+**升级到 010。** 排空在途业务、核对回收队列和恢复点，在站点关闭期间停用旧回收器。旧队列没有明确的释放轮次，隐藏版本保留，所有者须[重新确认释放](../contracts/README.md#项目请求)。已进入删除的版本沿用原决定。数据库在进入删除前要求记录当前保护轮次，因此旧回收器不能根据隐藏状态直接删除。按最小权限核对回收账号对 `collection.release_epoch` 和 `versions.removal_epoch` 的读写。未启用回收的站点不因此扩大应用权限。
+
+从 009 或更早的控制面升级，或向纯展示站点加入控制面时，选择已授权的自动交付或由受信的站点运维程序调用 [release](../tools/delivery/release.py)，传入操作号和执行准入迁移的 `operator`。只有维护开关的手动入口无法执行这个迁移。确认新版本后，不再把旧控制面或纯展示基线登记为可用回退，保留历史发布和恢复点。
+
+- 自动交付停在 `migrate` 时，先核实原操作已停止、无并行写入、Helm 仍为精确基线。按[中断与恢复](#授权自动交付)使用 `resume`。工具重新验证原授权、可信源码、资格、站点镜像、模板和容量，复核原操作持有的关闭状态，幂等执行迁移并应用原候选。
+- 迁移后基线不兼容，停在 `apply` 或 `prepare-rollback` 时，核对操作号、授权、候选和 Helm 值。预期修订已部署时仅用 `resume` 补确认。预期修订明确为 `failed` 时用 `retry-upgrade` 提交同一候选的下一修订。
+- 仅在 `apply` 已记账但 Helm 未创建预期修订时，`retry-upgrade` 沿用预期修订号。首次尝试要求现场仍为原部署基线，后续尝试要求现场恰好是上一修订且为同一候选的失败记录。已暂停、授权过期、站点漂移或状态不明时保留待办和现场，执行独立恢复复核。
+
+迁移完成后，使用 010 及以上的交付工具检查应用目标。不得切至缺少控制面、缺失结构声明或只支持 009 及更早结构的目标。升级前准备已通过隔离验证、支持 010 的回退应用和可恢复的旧库副本。没有兼容回退版本时，升级失败后保持关闭，核实恢复点、在途操作和数据库状态，再按[恢复方案](recovery.md#适用范围)处置。不能靠手改结构版本或删除列恢复开放。
+
+分设迁移和应用账号时，按启用范围实测到批次提交。结构 009 起，仅开放评测也会在[登记来源](../src/workbench/datasets/service.py)时写入 `trajectory_labels`。除查询权限外，应用账号需有该表的 `INSERT` 和 `UPDATE (fingerprint)` 权限。用同一来源复验冲突更新，并确认不能改写划分或删除标签。若上传完成但登记失败，先核对运行、版本、未决上传和两桶对象，按[提交与恢复](architecture.md#分批执行与续跑)处理，不能用仿真成功信号代替提交回执。
 
 失败时先确认实际结构和事务结果。旧应用可用时保留兼容结构并回退应用。兼容性不明时维持维护，按[恢复方案](recovery.md#适用范围)处置。破坏性数据库变更须另行授权，并在操作前确认可用恢复点。
 

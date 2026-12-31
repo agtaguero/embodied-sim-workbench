@@ -1,5 +1,6 @@
 """Resources and models share immutable versions and the same ownership boundary."""
 
+from dataclasses import replace
 from hashlib import sha256
 
 import psycopg
@@ -7,10 +8,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.web.gateway import gateway
+from contracts import Version
 from contracts.api import Manifest, Upload
 from contracts.artifacts import Member
 from workbench.access import Conflict
 from workbench.benchmarks.protocols import LIBERO_WEIGHTS
+from workbench.execution import gates
 from workbench.execution.retention import collect, sweep
 from workbench.models.compatibility import candidates
 from workbench.storage.content import Entry
@@ -213,6 +216,125 @@ def test_catalog_scope_symlinks_recheck_and_removal(site, tmp_path):
     assert sweep(site.registry)
     assert site.call("GET", path(ref))["inventory"]["state"] == "released"
     assert original.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("key", ["weights", "material"])
+def test_template_input_safe_before_first_run(site, enabled, key):
+    ref = site.call("GET", "versions/" + key)["version"]
+    assert site.call("GET", path(ref))["bindings"]
+    site.call("DELETE", "versions/" + key, who="reader", code=403)
+    site.call("DELETE", "versions/" + key, code=409)
+    assert site.call("GET", "versions/" + key)["state"] == "ready"
+
+
+def test_hidden_template_input_cannot_be_queued(site, enabled):
+    ref = enabled.default.config.policy.weights
+    # Simulate an earlier client that hid the weight before installing the fix.
+    with site.db.session() as db:
+        db.execute(
+            "UPDATE versions SET state='hidden' WHERE project=%s AND id=%s",
+            (site.project, ref.version_id),
+        )
+    site.call("PUT", "versions/weights/collection?discard=false&release=" + ref.sha256, code=409)
+    assert not sweep(site.registry)
+
+
+def test_activation_and_collection_recheck_same_template_inputs(site, enabled, monkeypatch):
+    from workbench.storage.objects import Objects
+
+    ref = publish(site, "candidate")
+    age(site, "candidate")
+    review(site, ref, "unprotect")
+    site.call("DELETE", "versions/candidate")
+    url = "versions/candidate/collection?discard=false&release=" + ref["sha256"]
+    site.call("PUT", url, code=202)
+    changed = enabled.model_copy(update={"recipe": Version(**ref)})
+    with site.db.session() as db:
+        with pytest.raises(Conflict, match="template input"):
+            gates.activate(db, changed, enabled.digest())
+        # Old installations could switch despite a queued release. Neither
+        # a stale collector nor a current one may act on that old decision.
+        db.execute(
+            "UPDATE active_bindings SET template=%s WHERE project=%s",
+            (changed.digest(), site.project),
+        )
+        with pytest.raises(Conflict, match="template input"):
+            gates.activate(db, changed, changed.digest())
+        for template in (None, enabled, changed):
+            assert sweep(site.registry, site=template)
+            assert site.call("GET", "versions/candidate")["state"] == "hidden"
+            retry = db.execute(
+                """UPDATE collection SET due=now() WHERE project=%s AND version_id='candidate'
+                RETURNING reason""",
+                (site.project,),
+            ).fetchone()
+            assert retry == {"reason": "Conflict"}
+        gates.activate(db, enabled, changed.digest())
+
+    clear = Objects.clear
+
+    def activate_during_cleanup(*args, **kwargs):
+        with site.db.session() as db, pytest.raises(Conflict, match="template input"):
+            gates.activate(db, changed, enabled.digest())
+        return clear(*args, **kwargs)
+
+    monkeypatch.setattr(Objects, "clear", activate_during_cleanup)
+    assert sweep(site.registry, site=enabled)
+    assert site.call("GET", "versions/candidate")["state"] == "released"
+
+
+def test_unconfigured_collector_retains_hidden_input(site, enabled, tmp_path, monkeypatch):
+    from apps.orchestrator import collector
+
+    ref = publish(site, "unrelated")
+    age(site, "unrelated")
+    review(site, ref, "unprotect")
+    review(site, ref, "hide")
+    review(site, ref, "release")
+    assert sweep(site.registry)
+    assert site.call("GET", "versions/unrelated")["state"] == "hidden"
+    with site.db.session() as db:
+        db.execute("UPDATE collection SET due=now() WHERE project=%s", (site.project,))
+
+    # Start a collector with the active project configuration and real storage.
+    (tmp_path / "s3.json").write_text("{}")
+    (tmp_path / "trial.json").write_bytes(enabled.canonical_bytes())
+    monkeypatch.setattr(collector, "Path", lambda name: tmp_path / name.rsplit("/", 1)[1])
+    monkeypatch.setattr(collector, "database", lambda: site.db)
+    monkeypatch.setattr(collector, "make_registry", lambda *_: site.registry)
+
+    def once(registry, **kwargs):
+        assert sweep(registry, **kwargs)
+        raise SystemExit
+
+    monkeypatch.setattr(collector, "sweep", once)
+    with pytest.raises(SystemExit):
+        collector.main()
+    assert site.call("GET", "versions/unrelated")["state"] == "released"
+
+
+def test_other_project_with_same_input_can_retire_its_copy(site, enabled):
+    other = replace(site, project=site.project + "2")
+    other.registry.catalog[other.project, "fixtures", "weights"] = site.registry.catalog[
+        site.project, "fixtures", "weights"
+    ]
+    ref = enabled.default.config.policy.weights
+    other.call(
+        "PUT",
+        "versions/weights/external",
+        dict(library="fixtures", entry="weights", sha256=ref.sha256),
+        who="other",
+    )
+    other.call("DELETE", "versions/weights", who="other")
+    other.call(
+        "PUT",
+        "versions/weights/collection?discard=false&release=" + ref.sha256,
+        who="other",
+        code=202,
+    )
+    assert sweep(site.registry, site=enabled)
+    assert other.call("GET", "versions/weights", who="other")["state"] == "released"
+    assert site.call("GET", "versions/weights")["state"] == "ready"
 
 
 def test_actual_template_and_policy_history(site, enabled):

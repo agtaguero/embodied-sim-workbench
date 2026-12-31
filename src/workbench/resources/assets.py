@@ -1,8 +1,9 @@
 """Project library. User-supplied provenance never grants execution or filesystem access."""
 
 from contracts.api.assets import Annotation, Decision
-from workbench.access import Conflict, Denied, Missing, member
-from workbench.execution import retention, runs
+from workbench.access import Conflict, Denied, Missing, file_read, member
+from workbench.execution import retention
+from workbench.execution.gates import bindings
 from workbench.models import compatibility
 from workbench.resources.versions import active_input, dependents, inventory, lookup
 from workbench.storage.capacity import digest
@@ -168,34 +169,6 @@ def declare(registry, project, actor, note: Annotation):
     return note.version
 
 
-def bindings(db, project, site, version):
-    current = db.execute(
-        "SELECT template FROM active_bindings WHERE project=%s FOR SHARE", (project,)
-    ).fetchone()
-    if not current:
-        return []
-    if not site or site.inputs.project != project or site.digest() != current["template"]:
-        return None
-    requests = [site.default, site.selected, *(p.request for p in site.production)]
-    tasks = {
-        request.config.task.version_id
-        for request in requests
-        if any(ref == version for ref, _ in runs.inputs(request))
-    }
-    for profile in site.evaluations:
-        if version in (
-            profile.protocol,
-            profile.environment,
-            *profile.launches.values(),
-            profile.policy.weights,
-            profile.policy.normalization,
-        ):
-            tasks.add(profile.protocol.version_id)
-    if site.recipe == version:
-        tasks.add(site.recipe.version_id)
-    return sorted(tasks)
-
-
 def review(db, project, row, site, info=None):
     key = row["id"]
     info = info or inventory(db, row)
@@ -290,11 +263,17 @@ def decide(registry, project, actor, site, decision: Decision):
             member(db, project, actor, "manage")
             row = asset(db, project, key, decision.version.sha256)
             validate(db, row)
-            retention.schedule(db, project, actor, key)
+            retention.schedule(db, project, actor, key, release=decision.version.sha256, site=site)
     else:
         protect = None if decision.action == "hide" else decision.action == "protect"
         registry.change(
-            project, actor, key, expected=decision.version.sha256, protect=protect, guard=validate
+            project,
+            actor,
+            key,
+            expected=decision.version.sha256,
+            protect=protect,
+            guard=validate,
+            site=site,
         )
     return decision.version
 
@@ -305,6 +284,7 @@ def check(registry, project, identify, key, expected):
         actor = identify()
         with db.transaction():
             member(db, project, actor, "write")
+            file_read(db)
             row = asset(db, project, key, expected)
             info = inventory(db, row)
             if info.state not in ("ready", "hidden"):
