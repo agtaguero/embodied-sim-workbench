@@ -267,15 +267,23 @@ def _check_targets(manager, action, before):
     return grippers
 
 
+# Keep native timing elsewhere. Applying the guard to seed 1, layout 0
+# makes its final 100-step stability check fail. Layouts beyond index 0
+# must still pass the full tree check in _checked_layout.
+EGG_HOLDER_LAYOUTS = {
+    ("fill_egg_holder", 2, 0): SAMPLE_LAYOUTS["fill_egg_holder"][2],
+    ("fill_egg_holder", 2, 1): "ed7741bf38174fd380f4b81e6d2872488939278fb926be0cc0dd81a836aff0e5",
+}
+
+
 @contextmanager
 def _egg_holder_placement(env, index, checksum):
-    """Prevent premature free fall in the affected, pinned layout only."""
-    # Other layouts need their native reset timing. Applying this change to
-    # seed 1, layout 0 makes its final 100-step stability check fail.
-    if (env.task_name, env.eval_seed, index) != ("fill_egg_holder", 2, 0):
+    """Prevent premature free fall only for the verified layouts."""
+    expected = EGG_HOLDER_LAYOUTS.get((env.task_name, env.eval_seed, index))
+    if expected is None:
         yield
         return
-    if checksum != SAMPLE_LAYOUTS[env.task_name][env.eval_seed]:
+    if checksum != expected:
         raise ValueError("unexpected RoboDojo egg holder layout digest")
 
     # 90cdf710 restores eggs, then the articulated holder, then the static

@@ -195,7 +195,7 @@ PYTHONPATH=. python tests/e2e/robodojo_assets.py /materials /work/overlay
 
 **桌面和地面材质。** 上游按文件名查找 MDL 导出项。[离线复核](../tests/e2e/robodojo_assets.py)另查布局引用的模块摘要和声明。只有 `material_0291/Rug_Carpet.mdl` 和 `material_0508/Caoutchouc.mdl` 缺少同名导出。对锁定的两个文件，[仿真适配器](../workers/benchmarks/robodojo_mdl.py)仅在重置时分别选择模块自带的基础材质 `Rug_Carpet_Base`、`Rubber`，首帧前核对场景实际绑定并记录 `mdl-binding`。此选择用于开发抽测，上游未指定花纹或颜色变体。复验时同时检查渲染日志和实帧，出现未解析着色器、材质回退或绑定不符时隔离该次结果。
 
-**摆放鸡蛋的场景重置。** `90cdf710` 先放鸡蛋，再放关节蛋盒，最后放篮子。蛋盒的 [Kit 更新](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/90cdf710580e4fa6585961dbec0fdb881050fd2b/env/scene_manager/objects/articulation.py#L260-L268) 会让鸡蛋提前下落。仅对 `fill_egg_holder` 种子 2、布局 0，[仿真适配器](../workers/benchmarks/robodojo.py)在重置前核对固定布局摘要，放置蛋盒期间关闭自动物理步进，核对时钟未变并恢复原设置。保留桌面稳定过程和上游 300 步检查。其他布局沿用原生时序。
+**摆放鸡蛋的场景重置。** `90cdf710` 先放鸡蛋，再放关节蛋盒，最后放篮子。蛋盒的 [Kit 更新](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/90cdf710580e4fa6585961dbec0fdb881050fd2b/env/scene_manager/objects/articulation.py#L260-L268) 会让鸡蛋提前下落。仅对 `fill_egg_holder` 种子 2 的布局 0 和 1，[仿真适配器](../workers/benchmarks/robodojo.py)在重置前按布局编号核对各自的固定摘要，放置蛋盒期间关闭自动物理步进，核对时钟未变并恢复原设置。布局 1 仍须先校验整棵布局树。保留桌面稳定过程和上游 300 步检查。其他布局沿用原生时序。
 
 复验时核对 `egg-holder-placement` 事件中的种子、布局编号、文件摘要、原开关及前后时钟。仅目标布局正常重置时应有一条，须早于首次动作。摘要不符、蛋盒异常、开关切换失败或重置不稳定时中止回合，排查后按原种子和布局复验。更换仿真版本或材料时须重新核对放置顺序和独立对照，不能根据计分结果选择初始化方式。
 
