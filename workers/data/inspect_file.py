@@ -13,6 +13,12 @@ from workers.common.session import authorized, digest, event, request
 
 
 def inspect(root, task, member, data):
+    if (
+        len(task.config.work) != 1
+        or task.config.work[0].work_id != "inspect"
+        or tuple(p.role for p in task.config.participants) != ("data",)
+    ):
+        raise ValueError("expected one data-only inspection")
     ref = task.config.work[0].initial_condition
     if (
         not 0 < len(data) <= 2**20
