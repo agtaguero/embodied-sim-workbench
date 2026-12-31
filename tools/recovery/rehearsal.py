@@ -45,6 +45,7 @@ def software():
             "media",
             "postgres",
             "reconcile",
+            "rehearsal",
             "restore",
             "sources",
         )
@@ -56,6 +57,11 @@ def software():
             "content.py",
             "database.py",
             "objects.py",
+            "001.sql",
+            "002.sql",
+            "003.sql",
+            "004.sql",
+            "005.sql",
             "006.sql",
             "007.sql",
             "008.sql",
@@ -68,6 +74,9 @@ def software():
     paths.extend(
         (
             "tools/delivery/build.py",
+            "tools/delivery/records.py",
+            "tools/delivery/release.py",
+            "tools/delivery/transaction.py",
             "contracts/api/trial.py",
             "contracts/api/evaluation.py",
             "contracts/api/production.py",

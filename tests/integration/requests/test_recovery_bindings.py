@@ -2,13 +2,29 @@
 
 import json
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
 from tools.delivery.admission import roles
-from tools.recovery import acceptance
+from tools.recovery import acceptance, rehearsal
 
 pytest_plugins = ["tests.unit.test_trial"]
+
+
+def test_rehearsal_pins_schema_and_release_dependencies():
+    root = Path(rehearsal.__file__).resolve().parents[2]
+    files = list((root / "src/workbench/storage").glob("[0-9][0-9][0-9].sql"))
+    assert files
+    files += [
+        root / "tools/delivery" / name
+        for name in ("records.py", "release.py", "transaction.py", "admission.py", "build.py")
+    ]
+    pins = rehearsal.software()
+    for path in files:
+        key = path.relative_to(root).as_posix()
+        assert pins[key] == sha256(path.read_bytes()).hexdigest()
 
 
 def moved(site):
