@@ -450,7 +450,7 @@ def test_other_egg_layouts_keep_native_placement(native_episode, client, tmp_pat
     for seed in range(3):
         env.eval_seed = case["seed"] = seed
         for index in range(50):
-            if (seed, index) == (2, 0):
+            if seed == 2 and index in (0, 1):
                 continue
             case["index"] = index
             checksum = dojo.SAMPLE_LAYOUTS[case["task"]][seed] if index == 0 else "fixture"
@@ -459,6 +459,14 @@ def test_other_egg_layouts_keep_native_placement(native_episode, client, tmp_pat
     assert not events and not client.ticks and not client.actions
 
 
+@pytest.mark.parametrize(
+    "index, pinned",
+    [
+        (0, dojo.SAMPLE_LAYOUTS["fill_egg_holder"][2]),
+        (1, "ed7741bf38174fd380f4b81e6d2872488939278fb926be0cc0dd81a836aff0e5"),
+    ],
+    ids=["layout-0", "layout-1"],
+)
 @pytest.mark.parametrize(
     "fault, error, message",
     [
@@ -477,15 +485,17 @@ def test_other_egg_layouts_keep_native_placement(native_episode, client, tmp_pat
     ],
 )
 def test_egg_holder_update_cannot_advance_unplaced_basket(
-    native_episode, client, tmp_path, monkeypatch, fault, error, message
+    native_episode, client, tmp_path, monkeypatch, index, pinned, fault, error, message
 ):
     env, case, events = native_episode
-    case.update(task="fill_egg_holder", seed=2, index=0)
+    case.update(task="fill_egg_holder", seed=2, index=index)
     env.task_name, env.eval_seed = case["task"], case["seed"]
-    checksum = dojo.SAMPLE_LAYOUTS[case["task"]][case["seed"]] if fault != "layout" else "0" * 64
+    checksum = pinned
+    if fault == "layout":
+        checksum = dojo.SAMPLE_LAYOUTS["fill_egg_holder"][2] if index else "0" * 64
     monkeypatch.setattr(dojo, "event", lambda name, **fields: events.append((name, fields)))
-    env.seed_manager.seed_info[0] = env.seed_manager.seed_info.pop(3)
-    env.seed_manager.get_seeds = lambda max_count: [0]
+    env.seed_manager.seed_info[index] = env.seed_manager.seed_info.pop(3)
+    env.seed_manager.get_seeds = lambda max_count: [index]
     setting = "/app/player/playSimulations"
     initial = {"already-off": False, "unknown": None}.get(fault, True)
     settings = {setting: initial}
@@ -521,7 +531,7 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
 
     def reset(*, seed):
         assert fault != "layout"
-        assert seed == [0] and settings[setting] is initial
+        assert seed == [index] and settings[setting] is initial
         # The first native reset creates the simulation backend.
         env.sim = backend
         env.sim.sim = sim
@@ -553,7 +563,7 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
                 "egg-holder-placement",
                 dict(
                     seed=2,
-                    index=0,
+                    index=index,
                     layout_sha256=checksum,
                     automatic=initial,
                     before=342,
