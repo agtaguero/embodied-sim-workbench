@@ -23,7 +23,7 @@ from contracts.api.trial import Trial
 from contracts.artifacts import Member
 from contracts.execution import Binding
 from tools.delivery.records import Records
-from tools.recovery import acceptance, backup, sources
+from tools.recovery import acceptance, backup, media, sources
 from tools.recovery.media import Vault
 from tools.recovery.reconcile import addition, reconcile
 from tools.recovery.restore import Recovery
@@ -33,7 +33,7 @@ from workbench.execution.retention import collect
 from workbench.execution.runs import inputs as run_inputs
 from workbench.resources.protection import summary
 from workbench.resources.versions import Registry
-from workbench.storage.capacity import Capacity, Full, identity, load, save
+from workbench.storage.capacity import Capacity, Full, encode, identity, load, save
 from workbench.storage.content import Entry, Mismatch
 from workbench.storage.database import Database
 from workbench.storage.objects import Objects, object_key
@@ -531,7 +531,48 @@ def test_snapshot_pin_cas_and_incremental(site, pair, monkeypatch):
     assert states(site)["b"] == "incomplete"
     with pytest.raises(Conflict, match="suspended"):
         collect(site.registry, "lab", User("alice"), "a")
-    report = backup.copy(pair.source, "second")
+    # Only the free block count is simulated. Reuse and repair still read real
+    # files and the object comes from the independent S3 service.
+    cap = pair.source["capacity"]
+    nvme = cap["volumes"]["nvme"]
+    hdd = cap["volumes"]["hdd"]
+    vault = Vault(pair.source)
+    marker = load(Path(pair.source["records"]) / "recovery.json")
+    index = vault.index("second", marker["plan"], key="plan.json")
+    dump = Member.model_validate(index["database"]["dump"]).verify(vault.folder("hdd", "second"))
+    original_dump = dump.read_bytes()
+    statvfs = os.statvfs
+    ledger = Path(cap["root"]) / "reservations.json"
+
+    def pressure(path):
+        fs = statvfs(path)
+        if str(path) == nvme["path"]:
+            free = nvme["reserve"] + space
+        elif str(path) == hdd["path"]:
+            # Enough for a final manifest but not a second database dump.
+            free = hdd["reserve"] + len(encode(index)) + 65536 + fs.f_frsize
+        else:
+            return fs
+        fields = list(fs)
+        fields[4] = free // fs.f_frsize
+        return os.statvfs_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "statvfs", pressure)
+        booked = load(ledger)
+        space = 0
+        dump.write_bytes(b"damaged")
+        with pytest.raises(ValueError, match="content mismatch"):
+            backup.copy(pair.source, "second")
+        assert load(ledger) == booked
+        dump.write_bytes(original_dump)
+        with pytest.raises(Full, match="headroom"):
+            backup.copy(pair.source, "second")
+        assert load(ledger) == booked
+        space = 4 << 20
+        assert space < cap["snapshot"]["nvme"]
+        report = backup.copy(pair.source, "second")
+        assert not load(ledger)["operations"]
     second = report["sha256"]
     assert report["transfer"] == {"reused": 11, "nvme": 4}
     assert states(site)["a"] == "unprotected" and states(site)["late"] == "pending"
@@ -693,11 +734,53 @@ def test_recovery_authority_and_interrupted_release(site, pair, monkeypatch):
         for side in vault.sides
     )
     backup.snapshot(source, "full", "daily")
+    fast = vault.folder("nvme", "full") / "manifest.json"
+    slow = vault.folder("hdd", "full") / "manifest.json"
+
+    def lose_second(path, index):
+        if path == slow:
+            raise OSError("second manifest interrupted")
+        save(path, index)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "save", lose_second)
+        with pytest.raises(OSError, match="second manifest"):
+            backup.copy(source, "full")
+    checked = load(marker)
+    assert checked["phase"] == "checked"
+    original = fast.stat().st_mtime_ns
+    booked = load(ledger)
+    statvfs = os.statvfs
+
+    def pressure(path):
+        fields = list(statvfs(path))
+        if Path(path) == slow.parent:
+            fields[7] = inodes
+        if Path(path) == vault.root("hdd"):
+            fields[4] = blocks
+        return os.statvfs_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "statvfs", pressure)
+        blocks, inodes = 0, 0
+        with pytest.raises(Full, match="inodes"):
+            backup.copy(source, "full")
+        inodes = 1
+        with pytest.raises(Full, match="headroom"):
+            backup.copy(source, "full")
+    assert load(marker) == checked and load(ledger) == booked and not slow.exists()
+    save(ledger, dict(booked, operations={}))
+    with pytest.raises(ValueError, match="missing backup reservation"):
+        backup.copy(source, "full")
+    assert not slow.exists() and load(marker) == checked
+    save(ledger, booked)
+
     with monkeypatch.context() as patch:
         patch.setattr(Capacity, "release", failed)
         with pytest.raises(OSError):
             backup.copy(source, "full")
     archived = load(marker)
+    assert original == fast.stat().st_mtime_ns and load(slow) == load(fast)
     assert archived["phase"] == "archived"
     with pair.db.session() as db:
         db.execute("UPDATE recovery_state SET operation='unrelated'")
@@ -1049,26 +1132,28 @@ def test_trajectory_delivery_scope(site, pair, library, enabled, monkeypatch):
                     path.write_bytes(data)
 
 
-def test_git_and_oci_closure(pair, site, monkeypatch):
+@pytest.fixture
+def site_archive(pair):
     repo = folder(pair.nvme / "repo")
 
-    def git(*args):
-        return subprocess.run(["git", "-C", repo, *args], capture_output=True, check=True).stdout
+    def git(*args, root=repo, stdin=None):
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+        return (
+            subprocess.run(
+                ["git", "-C", root, *identity, *args], stdin=stdin, capture_output=True, check=True
+            )
+            .stdout.decode()
+            .strip()
+        )
 
     git("init", "-b", "codex/test")
     (repo / "input").write_bytes(b"example")
     git("add", "input")
-    git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-m",
-        "test: fixture",
-    )
+    git("commit", "-m", "test: fixture")
     git("tag", "v1")
+    git("tag", "-am", "annotated", "release")
     git("branch", "retained")
+    git("commit", "--allow-empty", "-m", "test: later revision")
     pair.source["repository"] = str(repo)
 
     def image(alias):
@@ -1087,13 +1172,17 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
         key: file for key in ("installation", "cluster", "volumes", "network", "certificates")
     }
 
-    def release(ref):
-        path = Path(pair.source["images"][ref])
-        body = json.loads((path / "blobs/sha256" / ref.split(":")[1]).read_bytes())
-        config = body["config"]["digest"]
-        build = records.record("BuildResult", dict(target="control", image=ref, config=config))
-        builds = {"control": build}
-        images = {"control": ref}
+    def release(ref, trial=None, rollback=None):
+        from tools.delivery.admission import roles
+
+        images = {"control": ref, **(roles(trial) if trial else {})}
+        builds = {}
+        for role, image in images.items():
+            path = Path(pair.source["images"][image])
+            body = json.loads((path / "blobs/sha256" / image.split(":")[1]).read_bytes())
+            builds[role] = records.record(
+                "BuildResult", dict(target=role, image=image, config=body["config"]["digest"])
+            )
         proof = records.record("Qualification", dict(builds=builds, images=images))
         service = dict(
             account="app",
@@ -1104,15 +1193,94 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
             mounts=[dict(name="inputs", mountPath="/config", readOnly=True)],
         )
         values = dict(qualification=proof, images=images, services=dict(api=service))
-        current = records.record("Release", dict(values=values, builds=builds))
+        body = dict(values=values, builds=builds)
+        if trial:
+            values["runtime"] = dict(template=trial.digest())
+            body["target"] = dict(namespace=trial.inputs.namespace)
+        current = records.record("Release", body)
         save(
             records.pointer,
-            dict(active=current, pending=None, rollback=None, tools=dict(current=ref)),
+            dict(active=current, pending=None, rollback=rollback, tools=dict(current=ref)),
         )
-        return values, config
+        return current, values, records.read("BuildResult", builds["control"])["config"]
 
-    values, config = release(uv)
-    old = pair.capture("old", "site")
+    return git, release, uv, node
+
+
+def test_site_rollback_installation(pair, site, enabled, site_archive, monkeypatch):
+    """Real backup and restore with a second installation unused by any queued run."""
+    from workbench.execution import gates
+
+    _, release, uv, node = site_archive
+    pair.source["images"][node] = "/oci/node"
+    row = enabled.model_dump(mode="json")
+    row["packaged"] = True
+    row["inputs"]["images"] = dict.fromkeys(row["inputs"]["images"], uv)
+    for request in ("default", "selected"):
+        for participant in row[request]["config"]["participants"]:
+            participant["image_sha256"] = uv.split(":")[1]
+    active = Trial.model_validate_json(json.dumps(row))
+    with site.db.session() as db:
+        gates.activate(db, active, enabled.digest())
+    pair.configure(site, active)
+
+    root = Path(pair.source["inputs"])
+    (root / "prior").write_bytes(b"old")
+    row["inputs"]["files"]["members"] = [Member.measure(root, "prior").model_dump()]
+    row["inputs"]["images"]["data"] = node
+    previous = Trial.model_validate_json(json.dumps(row))
+    rollback, _, _ = release(uv, previous)
+    release(uv, active, rollback)
+    with pytest.raises(ValueError, match="rollback"):
+        backup.snapshot(pair.source, "missing", "site")
+    backup.abandon(pair.source, "missing")
+    path = pair.nvme / "previous.json"
+    path.write_bytes(previous.canonical_bytes())
+    pair.source["rollback_trial"] = str(path)
+    anchor = pair.capture("both", "site")
+    assert backup.verify(pair.target, "both", anchor)["pending_images"] == [node]
+    with pytest.raises(ValueError, match="pending image mappings"):
+        Recovery(pair.target, "both", anchor)
+    root.rename(pair.hdd / "offline")
+    path.rename(pair.nvme / "offline.json")
+
+    image = node.replace("offline/", "restored/")
+    pair.target["pending_images"] = {node: image}
+    target = pair.recover("both", anchor, monkeypatch)
+    assert (target.output / "original/prior").read_bytes() == b"old"
+    old = target.output / "rollback-trial.json"
+    restored = Trial.model_validate_json(old.read_bytes())
+    assert restored.inputs.images["data"] == image
+    assert restored.inputs.namespace == target.trial.inputs.namespace == "new"
+    assert restored.default == previous.default
+    old.write_bytes(active.canonical_bytes())
+    with pytest.raises(ValueError, match="restored configuration differs"):
+        target.exercise()
+    old.write_bytes(restored.canonical_bytes())
+    assert target.exercise()["template"] == target.trial.digest()
+    assert load(target.records.pointer)["exercise"]["rollback_pin"] == restored.digest()
+    # Only the registry of an image unique to the rollback release changes.
+    switched = restored.model_dump(mode="json")
+    switched["inputs"]["images"]["data"] = node
+    old.write_text(json.dumps(switched))
+    proof = folder(pair.nvme / "witness")
+    with pytest.raises(ValueError, match="exercised rollback"):
+        acceptance.witness(pair.target, "both", anchor, proof, "lab")
+    assert not (proof / "witness.json").exists()
+
+
+def test_git_and_oci_closure(pair, site, site_archive, monkeypatch):
+    git, release, uv, node = site_archive
+    repo = Path(pair.source["repository"])
+    layout = Path(pair.source["images"][uv])
+    _, values, config = release(uv)
+    unrelated = folder(pair.nvme / "unrelated")
+    git("init", "-b", "other", root=unrelated)
+    git("commit", "--allow-empty", "-m", "test: different source", root=unrelated)
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_DIR", str(unrelated / ".git"))
+        old = pair.capture("old", "site")
+    assert backup.verify(pair.target, "old", old)["git"] == git("rev-parse", "HEAD")
     blob = max((layout / "blobs" / "sha256").iterdir(), key=lambda p: p.stat().st_size)
     blob.unlink()
     with pytest.raises(ValueError, match="missing OCI layer"):
@@ -1127,12 +1295,53 @@ def test_git_and_oci_closure(pair, site, monkeypatch):
     for key, anchor, role in (("old", old, uv), ("new", expected, node)):
         snapshot = Vault(pair.source).index(key, anchor)
         assert [g["image"] for g in snapshot["groups"] if g["type"] == "image"] == [role]
-    target = pair.recover("old", old, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_ALLOW_PROTOCOL", "")
+        patch.setenv("GIT_DIR", str(unrelated / ".git"))
+        target = pair.recover("old", old, patch)
+    monkeypatch.setenv("PG_DSN", pair.other.dsn)
     restored = target.output / "source.git"
-    assert subprocess.run(
-        ["git", "-C", restored, "rev-parse", "v1"], capture_output=True, check=True
-    ).stdout == git("rev-parse", "HEAD")
-    target.exercise()
+    base = git("rev-parse", "v1")
+    head = git("rev-parse", "HEAD")
+    assert git("rev-parse", "release", root=restored) == git("rev-parse", "release")
+
+    def rejected():
+        with pytest.raises(ValueError, match="Git"):
+            target.exercise()
+        with pair.other.session() as db:
+            assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "closed"
+            assert db.execute("SELECT hold FROM recovery_state").fetchone()["hold"] == "old"
+
+    git("update-ref", "-d", "refs/tags/v1", root=restored)
+    rejected()
+    git("update-ref", "refs/tags/v1", base, root=restored)
+    git("update-ref", "refs/heads/retained", head, root=restored)
+    rejected()
+    git("update-ref", "refs/heads/retained", base, root=restored)
+    git("update-ref", "--no-deref", "HEAD", base, root=restored)
+    rejected()
+    git("update-ref", "--no-deref", "HEAD", head, root=restored)
+
+    # Keep all refs and commits intact while removing one reachable file.
+    packs = restored / "objects" / "pack"
+    saved = pair.nvme / "packs"
+    packs.rename(saved)
+    packs.mkdir()
+    for pack in saved.glob("*.pack"):
+        with pack.open("rb") as stream:
+            git("unpack-objects", root=restored, stdin=stream)
+    oid = git("rev-parse", "HEAD:input")
+    missing = restored / "objects" / oid[:2] / oid[2:]
+    missing.rename(saved / "blob")
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(repo / ".git" / "objects"))
+        rejected()
+    alternates = restored / "objects" / "info" / "alternates"
+    alternates.write_text(str(repo / ".git" / "objects") + "\n")
+    rejected()
+    alternates.unlink()
+    (saved / "blob").rename(missing)
+    assert target.exercise()["target"] == "isolated"
 
     root = folder(pair.nvme / "evidence")
     service = values["services"]["api"]
@@ -2047,8 +2256,24 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
 
     total = 45 * 4096
     block = os.statvfs(vault.root("hdd")).f_frsize
-    budget = 45 * (4096 + (-4096 % block))
+    shards = {row["sha256"][:2] for row in rows}
+    blobs = vault.root("hdd") / "blobs"
+    budget = 45 * (4096 + (-4096 % block) + block) + (1 + len(shards)) * block
     with vault.lease():
+        assert vault.needed(index)["hdd"] == budget
+        assert not blobs.exists()
+        with pytest.raises(Full, match="approved backup peak"):
+            vault.copy(index, reader, {"hdd": 3 * block - 1})
+        assert not blobs.exists()
+        with (
+            patch(
+                "tools.recovery.media.os.statvfs",
+                return_value=SimpleNamespace(f_files=100, f_favail=3, f_frsize=block),
+            ),
+            pytest.raises(Full, match="inodes"),
+        ):
+            vault.copy(index, reader, {"hdd": budget})
+        assert not blobs.exists()
         with pytest.raises(OSError, match="injected local"):
             vault.copy(index, interrupted, {"hdd": budget})
         assert 2 <= len(seen) < 45
@@ -2057,7 +2282,14 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
         assert not list(path.parent.parent.glob("*/tmp*"))
         first = vault.blob("hdd", Member.model_validate(rows[0]))
         assert first.read_bytes() == bytes(4096)
+        reused = dict(groups=[dict(type="inputs", backup="hdd", members=[rows[0]])])
+        remaining = vault.needed(reused)
+        assert remaining["hdd"] == 0
         first.write_bytes(b"damaged")
+        assert vault.needed(reused)["hdd"] == 4096 + (-4096 % block)
+        # A previously reusable block can become unreadable after rebudgeting.
+        with pytest.raises(Full):
+            vault.copy(reused, reader, remaining)
         with pytest.raises(Full):
             vault.copy(index, reader, {"hdd": 4095})
         result = vault.copy(index, reader, {"hdd": budget})
@@ -2072,9 +2304,11 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
         (source / "object").write_bytes(b"other")
         key = Member.measure(source, "object")
         objects = dict(groups=[dict(type="object", backup="hdd", members=[key.model_dump()])])
+        charge = vault.needed(objects)["hdd"]
+        assert charge == (2 + int(key.sha256[:2] not in shards)) * block
         with pytest.raises(Full, match="approved backup peak"):
-            vault.copy(objects, object_reader, {"hdd": block - 1})
-        assert vault.copy(objects, object_reader, {"hdd": block}) == {"hdd": 5}
+            vault.copy(objects, object_reader, {"hdd": charge - 1})
+        assert vault.copy(objects, object_reader, {"hdd": charge}) == {"hdd": 5}
         assert vault.blob("hdd", key).read_bytes() == b"other"
 
         tiny = []
@@ -2083,9 +2317,11 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
             (source / name).write_bytes(i.to_bytes(4, "big"))
             tiny.append(Member.measure(source, name).model_dump())
         scenes = dict(groups=[dict(type="inputs", backup="hdd", members=tiny)])
+        peak = vault.needed(scenes)["hdd"]
         with pytest.raises(Full, match="approved backup peak"):
-            vault.copy(scenes, reader, {"hdd": 11 * block + 4})
-        assert not vault.blob("hdd", Member.model_validate(tiny[-1])).exists()
+            vault.copy(scenes, reader, {"hdd": peak - 1})
+        left = vault.needed(scenes)["hdd"]
+        assert 2 * block <= left <= 3 * block
         with (
             patch(
                 "tools.recovery.media.os.statvfs",
@@ -2093,6 +2329,24 @@ def test_parallel_scene_copy_retries_only_checked_content(pair):
             ),
             pytest.raises(Full, match="inodes"),
         ):
-            vault.copy(scenes, reader, {"hdd": block})
-        assert vault.copy(scenes, reader, {"hdd": block}) == {"reused": 44, "hdd": 4}
+            vault.copy(scenes, reader, {"hdd": left})
+        assert vault.copy(scenes, reader, {"hdd": left}) == {"reused": 44, "hdd": 4}
         assert vault.copy(scenes, reader, {"hdd": 0}) == {"reused": 48}
+        with (
+            patch(
+                "tools.recovery.media.os.statvfs",
+                return_value=SimpleNamespace(f_files=100, f_favail=0, f_frsize=block),
+            ),
+            pytest.raises(Full, match="inodes"),
+        ):
+            vault.needed(scenes)
+        # Each repair releases its temporary inode before the next one starts.
+        for broken in tiny[:2]:
+            vault.blob("hdd", Member.model_validate(broken)).write_bytes(b"bad")
+        with patch(
+            "tools.recovery.media.os.statvfs",
+            return_value=SimpleNamespace(f_files=100, f_favail=2, f_frsize=block),
+        ):
+            assert vault.needed(scenes)["hdd"] == 2 * block
+            fixed = vault.copy(scenes, reader, {"hdd": 2 * block})
+            assert fixed == {"reused": 40, "hdd": 8}

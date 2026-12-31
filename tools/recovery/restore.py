@@ -21,6 +21,7 @@ from workbench.storage.content import BoundCatalog, ObjectLocation
 
 def trial(config, index):
     source = index.get("trial")
+    rollback = sources.site_rollback(index)
     target = sources.template(config)
     moves = TypeAdapter(dict[DigestImage, DigestImage]).validate_python(
         config.get("pending_images", {})
@@ -28,13 +29,13 @@ def trial(config, index):
     if not source:
         if target or moves:
             raise ValueError("unknown target template")
-        return None, None
+        return None, None, None
     old = Trial.model_validate_json(encode(source))
     sources.check_profiles(old, index["business"])
     if not target and moves:
         raise ValueError("pending images require a target template")
     if not target or (target == old and not moves):
-        return old, None
+        return old, rollback, None
 
     compatible(old, target)
     if "pending_images" in index and set(moves) != set(index["pending_images"]):
@@ -46,7 +47,9 @@ def trial(config, index):
             new = after.images[role]
             if moves.setdefault(image, new) != new:
                 raise ValueError("inconsistent target for the same pinned image")
-    return target, moves
+    if rollback:
+        rollback = relocated(rollback, target, moves)
+    return target, rollback, moves
 
 
 def bundle_rows(row):
@@ -183,7 +186,7 @@ class Recovery:
         check_site(config, self.index, self.output)
         self.point = point
         self.store = sources.objects(config["s3"])
-        self.trial, self.moves = trial(config, self.index)
+        self.trial, self.rollback_trial, self.moves = trial(config, self.index)
         self.pending = dict(
             phase="restore",
             point=point,
@@ -270,6 +273,8 @@ class Recovery:
             templates = postgres.pending_trials(db)
             if self.trial:
                 templates.append(self.trial)
+            if self.rollback_trial:
+                templates.append(self.rollback_trial)
             inputs = sources.installation_inputs(output / "original", templates)
             for group in self.index["groups"]:
                 if group["type"] == "inputs":
@@ -288,6 +293,8 @@ class Recovery:
         }
         if self.trial:
             settings["trial.json"] = self.trial.model_dump(mode="json")
+        if self.rollback_trial:
+            settings["rollback-trial.json"] = self.rollback_trial.model_dump(mode="json")
         if self.index.get("state"):
             settings["state.json"] = self.index["state"]
         for file, value in settings.items():
@@ -301,9 +308,9 @@ class Recovery:
                 members = dependencies.image(roots[id(g)], g["image"])
                 if [m.model_dump() for m in members] != g["members"]:
                     raise ValueError("restored OCI closure differs")
-        if not check and self.index.get("git"):
+        if self.index.get("git"):
             dependencies.restore_git(
-                self.vault.folder("hdd", self.point), self.index["git"], output
+                self.vault.folder("hdd", self.point), self.index["git"], output, check=check
             )
         for ref, record in self.index.get("releases", {}).items():
             kind = record["kind"]
@@ -404,6 +411,8 @@ class Recovery:
                 # file write must leave this database closed, even on a full disk.
                 state["pending"] = None
                 state["exercise"] = dict(point=self.point, sha256=self.expected, origin=origin)
+                if self.rollback_trial:
+                    state["exercise"]["rollback_pin"] = self.rollback_trial.digest()
                 save(self.records.pointer, state)
             return dict(
                 point=self.point,

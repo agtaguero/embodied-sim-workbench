@@ -18,6 +18,7 @@ CASES = {
     "test_paused_run_restore_resume",
     "test_trajectory_delivery_scope",
     "test_git_and_oci_closure",
+    "test_site_rollback_installation",
     "test_storage_incident_pending_and_committed",
     "test_reviewed_abandonment_never_reopens_or_publishes",
     "test_parallel_scene_copy_retries_only_checked_content",
@@ -35,6 +36,7 @@ def software():
     paths = [
         f"tools/recovery/{name}.py"
         for name in (
+            "__main__",
             "acceptance",
             "authority",
             "backup",
@@ -43,6 +45,7 @@ def software():
             "media",
             "postgres",
             "reconcile",
+            "rehearsal",
             "restore",
             "sources",
         )
@@ -54,15 +57,26 @@ def software():
             "content.py",
             "database.py",
             "objects.py",
+            "001.sql",
+            "002.sql",
+            "003.sql",
+            "004.sql",
+            "005.sql",
             "006.sql",
             "007.sql",
             "008.sql",
             "009.sql",
         )
     ]
-    paths.extend(("tools/delivery/storage.py", "tools/recovery/backup.sql"))
+    paths.extend(
+        ("tools/delivery/admission.py", "tools/delivery/storage.py", "tools/recovery/backup.sql")
+    )
     paths.extend(
         (
+            "tools/delivery/build.py",
+            "tools/delivery/records.py",
+            "tools/delivery/release.py",
+            "tools/delivery/transaction.py",
             "contracts/api/trial.py",
             "contracts/api/evaluation.py",
             "contracts/api/production.py",
@@ -107,6 +121,7 @@ def validate(data):
         ("test_recover_evaluation_installations_and_history", "data"),
         ("test_paused_run_restore_resume", "data"),
         ("test_git_and_oci_closure", "site"),
+        ("test_site_rollback_installation", "site"),
     ):
         if not any(
             row.get("scope") == scope and row.get("transfer") and row.get("tx")

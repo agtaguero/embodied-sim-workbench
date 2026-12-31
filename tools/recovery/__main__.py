@@ -41,6 +41,7 @@ def main():
     parser.add_argument("--slot", choices=("active", "rollback", "restarted"))
     parser.add_argument("--values", type=Path)
     parser.add_argument("--pods", type=Path)
+    parser.add_argument("--config-dir", type=Path, action="append", default=[])
     parser.add_argument("--receipt")
     parser.add_argument("--approver")
     parser.add_argument("--point")
@@ -61,6 +62,7 @@ def main():
             args.slot,
             json.loads(args.values.read_bytes()),
             json.loads(args.pods.read_bytes()),
+            config_dirs=args.config_dir,
         )
     if not args.config:
         parser.error("expected --config")

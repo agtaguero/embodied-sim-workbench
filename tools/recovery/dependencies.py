@@ -5,6 +5,7 @@ import os
 import subprocess
 
 from contracts.artifacts import Member
+from tools.delivery import build
 from tools.recovery.media import checksum, directory, read
 
 
@@ -15,12 +16,11 @@ def git_bundle(config, vault, folder):
     path = folder / "source.bundle"
 
     def git(*args):
-        return (
-            subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
-            .stdout.decode()
-            .strip()
-        )
+        return build.git("-C", root, *args).decode().strip()
 
+    bare = git("rev-parse", "--is-bare-repository") == "true"
+    if git("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel") != str(root):
+        raise ValueError("repository root differs from configured source")
     commit = git("rev-parse", "HEAD")
     git("bundle", "create", path, "--all")
     git("bundle", "verify", path)
@@ -35,18 +35,38 @@ def git_bundle(config, vault, folder):
     return dict(commit=commit, refs=heads, dump=Member.measure(folder, path.name).model_dump())
 
 
-def restore_git(folder, meta, output):
-    path = Member.model_validate(meta["dump"]).verify(folder)
+def restore_git(folder, meta, output, *, check=False):
     dest = output / "source.git"
-    subprocess.run(["git", "clone", "--mirror", path, dest], check=True, capture_output=True)
-    actual = subprocess.run(
-        ["git", "-C", dest, "show-ref"], check=True, stdout=subprocess.PIPE
-    ).stdout.decode()
-    refs = {line.split(" ", 1)[1]: line.split(" ", 1)[0] for line in actual.splitlines()}
+    if not check:
+        path = Member.model_validate(meta["dump"]).verify(folder)
+        # Only the verified, local bundle may supply this mirror.
+        env = build.git_environment()
+        env.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(
+            ["git", "clone", "--mirror", path, dest], env=env, check=True, capture_output=True
+        )
+    directory(dest)
+    objects = directory(dest / "objects")
+    if (
+        (dest / "commondir").exists()
+        or (dest / "shallow").exists()
+        or (objects / "info" / "alternates").exists()
+        or any((objects / "pack").glob("*.promisor"))
+    ):
+        raise ValueError("restored Git history is not self-contained")
+
+    # A mirror may attach HEAD to a different branch at the same commit. Linked
+    # worktrees' private HEADs in a bundle are not refs in the restored mirror.
     required = {name: sha for name, sha in meta["refs"].items() if name.startswith("refs/")}
-    if any(refs.get(name) != value for name, value in required.items()):
-        raise ValueError("Git bundle reference mismatch")
-    subprocess.run(["git", "-C", dest, "cat-file", "-e", meta["commit"] + "^{commit}"], check=True)
+    required["HEAD"] = meta["commit"]
+    try:
+        rows = build.git("--git-dir", dest, "show-ref", "--head").decode().splitlines()
+        if {name: sha for sha, name in (line.split(" ", 1) for line in rows)} != required:
+            raise ValueError("Git bundle reference mismatch")
+        build.git("--git-dir", dest, "cat-file", "-e", "HEAD^{commit}")
+        build.git("--git-dir", dest, "fsck", "--full", "--no-reflogs", "--no-dangling")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("incomplete restored Git repository") from exc
 
 
 def declarations(records, state):

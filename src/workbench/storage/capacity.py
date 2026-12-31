@@ -15,6 +15,10 @@ class Full(Exception):
     pass
 
 
+class InsufficientHeadroom(Full):
+    """A smaller, independently verified remaining peak may still fit."""
+
+
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -143,7 +147,7 @@ class Capacity:
                 for name, peak in row["remaining"].items():
                     totals[self.volumes[name]["identity"][0]] += natural(peak)
             if any(free[dev] < floors[dev] + amount for dev, amount in totals.items()):
-                raise Full("insufficient headroom")
+                raise InsufficientHeadroom("insufficient headroom")
             if old != new:
                 save(self.path, ledger)
 

@@ -60,7 +60,7 @@
 
 `data` 和 `site` 均保留快照时尚未回收的已提交版本，包括隐藏版本、普通录像及实际留存的轨迹。数据库保留资源来源、训练说明、依赖、检查记录以及评测选择、运行顺序与已提交结果。按原绑定读回已结束的任务，保留逻辑删除状态。已释放的附件、未发布的中间帧和未选择留存的轨迹不在恢复承诺内。
 
-按[评测与生产配置](delivery.md#评测与生产配置)核对现役模板与待办任务各自的快照。建立和恢复 `data` 或 `site` 点时，即使没有待办任务，也核对现役基础模板的 `default` 和 `selected` 两种请求的全部输入，以及已配置的 CPU 检查与数据集作业配方（`recipe`）。日常点仍按[跨盘保护范围](#跨盘保护)处理。
+按[评测与生产配置](delivery.md#评测与生产配置)核对现役模板与待办任务各自的快照。建立和恢复 `data` 或 `site` 点时，即使没有待办任务，也核对现役基础模板的 `default` 和 `selected` 两种请求的全部输入，以及已配置的 CPU 检查与数据集作业配方（`recipe`）。整站点另按各自的发布记录核对回退模板，即使没有任务引用旧版，也要保留其输入和镜像。日常点仍按[跨盘保护范围](#跨盘保护)处理。
 
 [归档工具](../tools/recovery/sources.py)按目录展开 `wb-inventory.json` 并逐项核对原件。评测保留对应协议、环境、权重、归一化参数与启动清单。按[生产绑定](../contracts/README.md#原生生产请求)核对任务、环境、配方、初态及角色启动清单，扩增还须包含训练父示范与来源记录。已隐藏、被撤销或摘要不符的版本不能充当在用配置或待续跑任务的可用输入。缺件时保全现场，核清原绑定后再建立恢复点。
 
@@ -70,7 +70,7 @@
 
 ### 站点配置
 
-`--config` 指向私有 JSON。按[双盘样例](../tests/integration/requests/recovery.py)中的 `side`、`Pair.configure` 和 `test_git_and_oci_closure` 准备。样例使用小型合成材料和测试发布记录，正式使用时应逐项替换为当前站点声明并复核覆盖范围。
+`--config` 指向私有 JSON。按[双盘样例](../tests/integration/requests/recovery.py)中的 `side`、`Pair.configure`、`test_git_and_oci_closure` 和 `test_site_rollback_installation` 准备。样例使用小型合成材料和测试发布记录，正式使用时应逐项替换为当前站点声明并复核覆盖范围。
 
 | 键 | 来源与用途 |
 | --- | --- |
@@ -80,6 +80,7 @@
 | `s3` | `endpoint`、独立的 `stage` 与 `final` 桶、可选 `prefix` 及 `credentials` 文件路径。文件仅保存 `accessKey`、`secretKey`。归档读正式桶，异常检查还需列举两桶、分段与暂存，恢复需写入全新目标桶 |
 | `max_age_seconds`、`repository` | 站点批准的数据库最大备份间隔和可读的完整 Git 仓库。省略间隔时不作逾期判定。省略仓库时日常点不含源码，须单独证明远端覆盖。整站点要求完整仓库 |
 | `catalog`、`inputs`、`trial` | 与 API 一致的材料目录 JSON、只读输入根及已激活的 Trial 文件。按登记摘要读取原件，含等待续跑的固定输入。核对[外部版本的保护选择](#跨盘保护) |
+| `rollback_trial` | 仅源站建立 `site` 点时使用。回退发布的 `runtime.template` 与现役摘要不同时，提供原回退 Trial 文件的绝对路径。两版须属同一项目，各自与发布记录中的命名空间、角色镜像和模板摘要一致。将两版原件按原相对路径放在同一只读 `inputs` 目录树中。同路径内容冲突时停止并核清原绑定 |
 | `images`、`infrastructure_images` | 前者由完整的 `仓库@sha256:摘要` 映射至独立 OCI layout 目录，保留原始清单、配置及所有层。后者由基础服务角色映射至同样格式的镜像引用。按现役、回退、运维工具、任务绑定和基础服务引用取并集 |
 | `files` | 整站点至少分别列出 `installation`、`cluster`、`volumes`、`network`、`certificates`。每项含 `root` 及按路径排序的 `manifest.members`，成员含 `path`、`size`、`sha256`。保存无密钥的安装件、重建声明和证书补发办法，敏感凭据另行保管 |
 
@@ -111,7 +112,7 @@ python -m tools.recovery verify --config /site/media.json --point "$point" --sha
 
 - 按批准间隔调度 `daily`，按[跨盘保护范围](#跨盘保护)归档。重新选择或从证据改为整版会使旧回执失效。未决记录可随日常归档保存，不能据此发布或续跑。定期在源站点用 `audit` 复核。来源与批准摘要均吻合时，介质损坏会撤销对应有效回执。来源不明、配置有误或摘要传错时拒绝变更，须先核对原始记录再复查。
 - `snapshot` 默认 `site`。先让未决上传、删除、发布和在途任务结束或在批次边界暂停。使用数据库快照固定表、序列、授权与业务清单，保存计划后释放站点锁。仅演练业务数据时使用 `--scope data`。
-- `copy` 逐项复用或写入并读回。期间允许新写入，站点的 `recovery.json` 和数据库保护记录暂停回收。重试使用同一配置与标识，容量扩大后可续传，不能替换归档盘。计划阶段失败或未核验复制明确废弃时，核实操作归属后执行 `abandon`，保留诊断文件。已完成读回的操作用 `copy` 收尾。中断时用原命令和同一来源继续。旧版未完标记缺少来源，或锁、账本、挂载不明时停止，先在建立该点的可信环境中核清。不要删除标记或直接改表。
+- `copy` 逐项复用或写入并读回。期间允许新写入，站点的 `recovery.json` 和数据库保护记录暂停回收。重试沿用原标识与归档盘。若保留线以上的空间已不足以再次预留整笔峰值，先复核两侧计划、数据库和源码包，再逐件校验归档内容。按卷计入缺失或损坏的内容、缺少的分片目录和新目录项所需的块，检查临时文件与目录的可用 inode。保留最终清单和其他卷的预留，按原账本重新核准剩余峰值。写入时再次核验，发现新增缺件且超出预留时停止，按原标识复核后再续传。读回完成后若只写出一侧清单，重试先核验现有清单、原预留和缺失侧的余量与 inode。已归档的点只读复核清单，不补写。计划阶段失败或未核验复制明确废弃时，核实操作归属后执行 `abandon`，保留诊断文件。已完成读回的操作用 `copy` 收尾。中断时用原命令和同一来源继续。旧版未完标记缺少来源，或锁、账本、挂载不明时停止，先在建立该点的可信环境中核清。不要删除标记或直接改表。
 - 离线配置 `media.json` 只需 `archive`，其中 `nvme`、`hdd` 分别包含当前只读挂载的 `path` 与 `identity`。`verify --survivor nvme` 或 `--survivor hdd` 只检查一侧，报告数据库可用性、已核字节和各版本的 `full`、`evidence`、`original-required` 或 `not-copied`。另核依赖和另一侧缺口，单项完整不能推定整站可用。
 - 经单独退役授权，在源站点用 `retire` 指定点与摘要。先检查当前回执、最近数据库边界、已验点、发布、任务、运维与基础服务镜像和其他保留点，再删除此次独占的归档内容。读回和复建期间持有介质共享锁，退役需独占双盘归档目录。有并发读者时稍后重试，中断时用相同参数续办。不要直接清理摘要目录或以退役代替源站点回收。
 
@@ -147,7 +148,9 @@ python -m tools.recovery verify --config /site/media.json --point "$point" --sha
 
 目标 JSON 沿用[站点配置](#站点配置)，使用新的 `site`、站点锁和账本、目标数据库与桶，另设 `isolated: true`、只读 `archive` 和空的 `output`。先断开源服务并清空目标可再生缓存。需要 API 更换挂载路径时指定 `catalog_root`，默认使用输出目录。可提供目标 `trial`，只允许调整根目录、控制地址、节点、命名空间、账号及镜像仓库地址，镜像摘要、任务、资源和设备适用条件必须不变。
 
-更换目标 `trial` 前，先看 `verify` 返回的 `pending_images`。其中列出待办任务的旧模板仍需、现役模板已不再引用的镜像。清单非空时，在目标 JSON 的 `pending_images` 对象中把每个原镜像引用映射到独立仓库中的完整引用，两端 `@sha256:` 摘要必须相同。现役模板已覆盖的引用随目标模板重绑。旧归档的清单为 `null` 时，另核对待办任务的原模板，缺少映射会阻止演练开放。
+更换目标 `trial` 前，先看 `verify` 返回的 `pending_images`。其中列出待办任务的旧模板仍需、现役模板已不再引用的镜像。`site` 点还包括回退模板需要、现役模板未引用的镜像。清单非空时，在目标 JSON 的 `pending_images` 对象中把每个原镜像引用映射到独立仓库中的完整引用，两端 `@sha256:` 摘要必须相同。现役模板已覆盖的引用随目标模板重绑。旧归档的清单为 `null` 时，另核对待办任务的原模板，缺少映射会阻止演练开放。
+
+两版模板摘要不同时，目标另生成 `rollback-trial.json`，按现役目标的位置和回退版自己的原始绑定重建。演练前核对回退专用的输入和镜像。`exercise` 成功时把已核验的回退模板摘要记入目标站点指针。见证时必须与原记录一致，记录缺失或文件发生变化时停止，不能根据现场文件补写摘要。旧整站点若缺少不同摘要的回退模板，仍可用 `verify` 核对已存内容，无法据此复建和验收整站。保全原归档，核清回退依赖后重新建立整站点。
 
 旧任务沿用入队时的权重、配方、镜像和执行条件。须在目标节点按重绑后的引用预装旧任务所需的 GPU 作业镜像。重绑要求新旧模板采用相同的源码挂载方式，挂载源码时还须使用同一源码摘要。
 
@@ -156,7 +159,7 @@ python -m tools.recovery restore --config /site/target.json --point "$point" --s
 python -m tools.recovery exercise --config /site/target.json --point "$point" --sha256 "$digest"
 ```
 
-`restore` 在业务关闭状态恢复 PG、物化材料和 OCI layout、重新发布并读回对象，按表校对数量和内容摘要。目标账号需有创建临时表的权限。恢复进程用独立的会话临时表登记新桶分段，源库的上传 ID 和分段记录原样保留，只供核对。中断时保留现场和未完成分段，另选干净目标重建。输出含 `catalog.json`，按覆盖范围另含 `materials/`、`original/`、`trial.json`、`source.git`、`images/<摘要>/`、`files/` 和 `state.json`。发布记录按原摘要导入，源站点指针留作比对。恢复完成后记录目标库新生成的 `origin`。补登、演练开放和验收取证时均复核目标来源。旧版未完现场缺少来源时不得凭同名恢复点开放。恢复中断保持封闭并保留现场核查，复建需另用空目标。切勿先在目标运行应用迁移或复用源凭据。
+`restore` 在业务关闭状态恢复 PG、物化材料和 OCI layout、重新发布并读回对象，按表校对数量和内容摘要。目标账号需有创建临时表的权限。初次复建和演练开放前均核对目标源码镜像的全部归档引用、HEAD 提交及对象完整性，拒绝依赖外部对象库或缺失历史的副本。恢复进程用独立的会话临时表登记新桶分段，源库的上传 ID 和分段记录原样保留，只供核对。中断时保留现场和未完成分段，另选干净目标重建。输出含 `catalog.json`，按覆盖范围另含 `materials/`、`original/`、`trial.json`、`source.git`、`images/<摘要>/`、`files/` 和 `state.json`。发布记录按原摘要导入，源站点指针留作比对。恢复完成后记录目标库新生成的 `origin`。补登、演练开放和验收取证时均复核目标来源。旧版未完现场缺少来源时不得凭同名恢复点开放。恢复中断保持封闭并保留现场核查，复建需另用空目标。切勿先在目标运行应用迁移或复用源凭据。
 
 将生成的 `catalog.json` 原样只读挂到 API 和回收器的 `/config/catalog.json`。文件采用 `workbench-catalog/1`，同时记录目标暂存桶、正式桶、正式对象前缀和各库条目。应用另配指向同一目标的 `OBJECT_ENDPOINT` 和独立签发的上传、发布凭据。恢复工具凭据不进入目录。演练时核对该映射，后续备份也须与站点配置一致。旧式纯条目目录只适用于应用默认的 `stage`、`final` 桶和空前缀，使用其他映射的旧恢复现场须在新的隔离目标重新恢复并读回。使用该格式前先验证现役和回退应用均支持它。
 
@@ -198,13 +201,17 @@ python -m tools.recovery exercise --config /site/target.json --point "$point" --
 
 对完整 `site` 点另做现场验收。站点负责人保管原始记录，用新建的 `/proof` 收集以下文件。
 
-1. 从归档恢复现役和回退应用，分别确认就绪。每次在同一目标命名空间保存 `helm get values <release> -o json`、`kubectl get pods -o json` 的原始输出。用下例按次提取 `active` 和 `rollback`，无回退版本时省略后者。确认镜像摘要、配置修订、卷绑定及证书补发范围，Helm 值中只使用密钥引用。
-2. 用现役版本在目标新建一个 CPU 作业。确认已完成并释放，将完整运行查询响应保存为 `cpu-before.json`。重启 API 和调度器后再次查询保存为 `cpu-after.json`，重新采集 `restarted`。归档包含 `trial` 时，另保存目标新建并完成的 GPU 闭环运行响应 `gpu.json`。按[见证检查](../tools/recovery/acceptance.py)留存设备申请、仿真端首次动作与回合结束、策略端前向事件。旧任务、暂停续跑或无推理的生产作业均不能代替该闭环。
+1. 从归档恢复现役和回退应用，分别确认就绪。每次在同一目标命名空间保存 `helm get values <release> -o json`、`kubectl get pods -o json` 的原始输出。用下例按次提取 `active` 和 `rollback`，无回退版本时省略后者。确认镜像摘要、配置修订、卷绑定及证书补发范围，Helm 值中只使用密钥引用。有独立回退模板时，按下述目录规则部署。目标见证和源站登记均按原回退模板、目标位置与实测镜像复算摘要。
+2. 用现役版本在目标新建一个 CPU 作业。只开放评测的模板不允许新建文件检查作业，该项无法完成时保持未验状态。确认已完成并释放，将完整运行查询响应保存为 `cpu-before.json`。重启 API 和调度器后再次查询保存为 `cpu-after.json`，重新采集 `restarted`。归档包含 `trial` 时，另保存目标新建并完成的 GPU 闭环运行响应 `gpu.json`。按[见证检查](../tools/recovery/acceptance.py)留存设备申请、仿真端首次动作与回合结束、策略端前向事件。旧任务、暂停续跑或无推理的生产作业均不能代替该闭环。
 3. 保存[业务读回](#业务读回)、资源释放、重启及差异审查记录为 `readback.log`。复核故障证据仍适用，将上述 `RECOVERY_REPORT` 原件作为 `rehearsal.json`。目标 `witness` 比对实机观测、版本清单、数据库任务和已释放的 Job、Pod、设备申请、观测动作事件及所有结果字节，输出 `witness.json` 和回执摘要。
 4. 由项目所有者复核上述[恢复验收](#恢复验收)各项与人工判断，独立确认回执。把证据目录只读交给源站点，使用源库和独立确认的回执执行 `accept`。登记动作校验来源、证据和所有者权限，不替代人员身份核验或操作授权。不得仅凭归档或自填通过标记登记，存在缺项时保留未验状态。
 
+[API](../apps/api/trial.py) 与[调度器](../apps/orchestrator/scheduler.py)启动时都读取 `/config/trial.json`。异版回退须用与现役及重启实例不同的独立配置目录和 Pod。将目标 `rollback-trial.json` 放入回退目录并命名为 `trial.json`，现役与重启实例使用现役模板。各目录另配对应的材料目录清单、容量声明等必要文件，按本版模板摘要设置 `runtime.template`。使用只读 `Directory` 类型的 `hostPath` 整目录挂载到 `/config`，禁止子路径替换、遮挡、软链接和原地修改。
+
+带模板时，先核对就绪 Pod 所在节点的实际配置路径及全部上级目录。将该目录下的 `trial.json` 只读挂入观测容器的同一绝对位置，以 `--config-dir` 明确指定允许读取的目录。API 和调度器使用不同目录时按需重复该参数，无模板时省略。观测按 Pod 挂载检查文件摘要与命名空间，只在对应 Pod 证据中增加模板摘要。检查覆盖观测时的文件，须保证从启动到取证目录不可变。
+
 ```sh
-python -m tools.recovery observe --evidence /proof --slot "$slot" --values /input/values.json --pods /input/pods.json
+python -m tools.recovery observe --evidence /proof --slot "$slot" --values /input/values.json --pods /input/pods.json --config-dir "$config_dir"
 python -m tools.recovery witness --config /site/target.json --point "$point" --sha256 "$digest" --project "$project" --evidence /proof
 python -m tools.recovery accept --config /site/source.json --point "$point" --sha256 "$digest" --evidence /proof --receipt "$receipt" --approver "$owner"
 ```
