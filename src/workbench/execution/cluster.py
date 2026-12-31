@@ -80,6 +80,7 @@ class Job:
         self.events = f"/api/v1/namespaces/{ns}/events"
         self.claims = f"/apis/resource.k8s.io/v1/namespaces/{ns}/resourceclaims"
         self.uid = None
+        self.conditions = []
         self.pod_uid = None
         self.claim = None
 
@@ -104,6 +105,7 @@ class Job:
         job = self.get(self.jobs + "/" + self.name)
         if not job or job["metadata"]["uid"] != self.uid or "deletionTimestamp" in job["metadata"]:
             raise RuntimeError("job disappeared")
+        self.conditions = job.get("status", {}).get("conditions", [])
         pods = self.get(self.pods, self.selector)["items"]
         if not pods and not self.pod_uid:
             return None
@@ -137,18 +139,26 @@ class Job:
         return False
 
     def observations(self):
-        rows = self.get(self.events, {"fieldSelector": "involvedObject.uid=" + self.pod_uid})[
-            "items"
-        ]
-        return [
-            {
-                "reason": r["reason"],
-                "count": r.get("count", 1),
-                "time": r.get("lastTimestamp") or r.get("eventTime"),
-                "message": r.get("message", "")[:512],
+        uid = self.pod_uid or self.uid
+        # Bound optional reads so they cannot stall other attempts' lease renewals.
+        response = self.kube.get(
+            self.events, params={"fieldSelector": "involvedObject.uid=" + uid}, timeout=2
+        )
+        rows = response.raise_for_status().json()["items"]
+        events = []
+        for row in rows:
+            if row["involvedObject"]["uid"] != uid:
+                continue
+            event = {
+                "reason": row["reason"],
+                "count": row.get("count", 1),
+                "time": row.get("lastTimestamp") or row.get("eventTime"),
             }
-            for r in rows
-        ]
+            # Raw event messages may contain private admission or mount details.
+            if self.pod_uid and row["reason"] in ("FailedMount", "FailedAttachVolume"):
+                event["ready_path"] = "/ready/" in row.get("message", "")[:512]
+            events.append(event)
+        return events
 
     def log(self, pod, role):
         r = self.kube.get(
@@ -170,15 +180,26 @@ class Job:
         if r.status_code != 404:
             r.raise_for_status()
 
+    def _pending_claim(self, claim):
+        meta = claim["metadata"]
+        owners = meta.get("ownerReferences", [])
+        if meta["name"] == self.claim or any(o["uid"] == self.pod_uid for o in owners):
+            return True
+        if not self.body["spec"]["template"]["spec"].get("resourceClaims"):
+            return False
+        # A short-lived Pod can disappear before its UID is recorded. Our Job names
+        # include a unique attempt ID. Use that prefix only to defer release.
+        prefix = self.name + "-"
+        return any(o["kind"] == "Pod" and o["name"].startswith(prefix) for o in owners) or any(
+            ref["resource"] == "pods" and ref["name"].startswith(prefix)
+            for ref in claim.get("status", {}).get("reservedFor", [])
+        )
+
     def gone(self):
         return (
             self.get(self.jobs + "/" + self.name) is None
             and not self.get(self.pods, self.selector)["items"]
-            and not any(
-                c["metadata"]["name"] == self.claim
-                or any(o["uid"] == self.pod_uid for o in c["metadata"].get("ownerReferences", []))
-                for c in self.get(self.claims)["items"]
-            )
+            and not any(self._pending_claim(c) for c in self.get(self.claims)["items"])
         )
 
     def recover(self, uid, pod_uid):
