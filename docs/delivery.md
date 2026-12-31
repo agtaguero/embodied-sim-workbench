@@ -378,6 +378,10 @@ python -m tools.delivery "$SITE" auto
 
 变更前核对受影响任务能否以原绑定恢复。不可拆分任务无法在窗口内结束时保留原服务、延后发布。新版本不能继续处理已保存状态时，先解决兼容性或等原任务结束。不得强制截断或改写原绑定。
 
+滚动升级时，[API 容器](../deploy/chart/templates/applications.yaml)通过 Kubernetes 原生 [preStop 等待](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)延后 5 秒接收终止信号，在服务转发规则更新期间继续接受新连接。35 秒终止宽限期包含这段等待。连续性验收要求新旧 Pod 可重叠，且新 Pod 在旧 Pod 退出前就绪。采用 `Recreate` 或当前 Pod 没有等待钩子时，须先排空再更新，后者包括首次引入和回退到旧模板后的再次升级。目标集群须支持 `lifecycle.preStop.sleep`，在备有 Helm 和 PyYAML 的验收环境执行 `python3 tests/integration/delivery_chart.py` [检查渲染结果](../tests/integration/delivery_chart.py)。
+
+等待时间不能保证转发规则已生效。在隔离站保持旧 API 的读请求，分别在旧 Pod 开始终止、EndpointSlice 将旧端点标为未就绪和旧进程停止监听时读完响应，立即通过同一个 Service 新建连接执行写请求。同时连续抽查短连接。记录新旧实例、EndpointSlice、请求结果及对应时刻。若出现中断，保留原尝试并暂停兼容发布，排查转发时序与请求处理，不能用整项重试代替在途验收。
+
 ### 对象存储维护
 
 应用发布与回退不得连带重启存储。存储服务、入口、权限或卷变更单独维护。涉及版本、持久卷或数据布局时先核对授权、[恢复点](recovery.md#一致性恢复点)与回退兼容性。依据[专项结果](m0.1-results.md#seaweedfs-停机专项)，目标镜像和站点通过[独立验收](#离线与自动交付)前，计划停机须有人值守。
