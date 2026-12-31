@@ -23,7 +23,20 @@ class Database:
                 )
             yield db
 
+    @contextmanager
+    def migration(self):
+        """Keep preflight, schema changes and the first maintenance claim atomic."""
+        with self.session() as db, db.transaction():
+            db.execute("SELECT pg_advisory_xact_lock(581670)")
+            yield db
+
     def initialize(self, *, closed=False):
+        with self.migration() as db:
+            self.apply_migrations(db, closed=closed)
+
+    @staticmethod
+    def apply_migrations(db, *, closed):
+        """Called inside migration(), with the schema lock already held."""
         migrations = [
             Path(__file__).with_name(name).read_bytes()
             for name in (
@@ -36,27 +49,26 @@ class Database:
                 "007.sql",
                 "008.sql",
                 "009.sql",
+                "010.sql",
             )
         ]
         expected = [
             {"version": i, "checksum": sha256(sql).hexdigest()}
             for i, sql in enumerate(migrations, 1)
         ]
-        with self.session() as db, db.transaction():
-            db.execute("SELECT pg_advisory_xact_lock(581670)")
-            db.execute("""CREATE TABLE IF NOT EXISTS schema_version (
-                version integer PRIMARY KEY, checksum text NOT NULL)""")
-            applied = db.execute("SELECT * FROM schema_version ORDER BY version").fetchall()
-            if applied != expected[: len(applied)]:
-                raise RuntimeError("incompatible database schema")
-            for i in range(len(applied), len(migrations)):
-                db.execute(migrations[i].decode())
-                db.execute(
-                    "INSERT INTO schema_version VALUES (%s,%s)", (i + 1, expected[i]["checksum"])
-                )
-            if closed:
-                if not applied:
-                    db.execute("UPDATE admission SET mode='closed'")
-                gate = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
-                if not gate or gate["mode"] != "closed":
-                    raise RuntimeError("drain and close the existing site before migration")
+        db.execute("""CREATE TABLE IF NOT EXISTS schema_version (
+            version integer PRIMARY KEY, checksum text NOT NULL)""")
+        applied = db.execute("SELECT * FROM schema_version ORDER BY version").fetchall()
+        if applied != expected[: len(applied)]:
+            raise RuntimeError("incompatible database schema")
+        for i in range(len(applied), len(migrations)):
+            db.execute(migrations[i].decode())
+            db.execute(
+                "INSERT INTO schema_version VALUES (%s,%s)", (i + 1, expected[i]["checksum"])
+            )
+        if closed:
+            if not applied:
+                db.execute("UPDATE admission SET mode='closed'")
+            gate = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
+            if not gate or gate["mode"] != "closed":
+                raise RuntimeError("drain and close the existing site before migration")

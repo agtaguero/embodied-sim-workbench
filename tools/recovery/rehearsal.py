@@ -58,6 +58,7 @@ def software():
             "007.sql",
             "008.sql",
             "009.sql",
+            "010.sql",
         )
     ]
     paths.extend(("tools/delivery/storage.py", "tools/recovery/backup.sql"))
@@ -69,6 +70,9 @@ def software():
             "tools/evaluation.py",
             "src/workbench/benchmarks/evaluation.py",
             "src/workbench/benchmarks/production.py",
+            "src/workbench/access.py",
+            "src/workbench/resources/versions.py",
+            "src/workbench/execution/gates.py",
             "src/workbench/execution/runs.py",
             "src/workbench/execution/retention.py",
         )

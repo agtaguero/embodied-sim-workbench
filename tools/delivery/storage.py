@@ -60,18 +60,26 @@ def require(report, *conditions):
             raise Conflict("unconfirmed storage condition: " + condition)
 
 
-def clean(report):
-    """A zero exit alone does not establish a complete SeaweedFS shutdown."""
-    return (
-        report.get("signal") == "SIGTERM"
-        and type(report.get("elapsed_ms")) is int
-        and 0 < report["elapsed_ms"] <= 60000
-        and all(type(report.get(k)) is int and report[k] == 0 for k in ("exit_code", "replayed"))
-        and report.get("components_closed") is True
-        and report.get("metadata_durable") is True
-        and report.get("forced") is False
-        and report.get("oom") is False
+HEALTH = ("passed", "single_instance", "ready", "writable_volume")
+
+
+def clean(report, *, partial=False):
+    """During startup, distinguish missing evidence from an explicit shutdown fault."""
+    checks = dict(
+        signal=report.get("signal") == "SIGTERM",
+        elapsed_ms=type(report.get("elapsed_ms")) is int and 0 < report["elapsed_ms"] <= 60000,
+        exit_code=type(report.get("exit_code")) is int and report["exit_code"] == 0,
+        replayed=type(report.get("replayed")) is int and report["replayed"] == 0,
+        components_closed=report.get("components_closed") is True,
+        metadata_durable=report.get("metadata_durable") is True,
+        forced=report.get("forced") is False,
+        oom=report.get("oom") is False,
     )
+    if any(k in report and not ok for k, ok in checks.items()):
+        return False
+    if partial and not all(checks.values()):
+        return None
+    return all(checks.values())
 
 
 def review(db, reader):
@@ -158,10 +166,13 @@ class Maintenance:
             db.execute("UPDATE recovery_state SET hold=%s", (self.hold,))
         self.step("draining")
 
-    def observe(self, action, audit, resolution=None):
+    def check_volume(self):
         volume = self.cfg["volume"]
         if identity(volume["path"]) != volume["identity"]:
             raise Conflict("wrong storage volume")
+
+    def observe(self, action, audit, resolution=None):
+        self.check_volume()
         target = dict(site=self.site, service=self.cfg["service"])
         context = dict(
             operation=self.job["operation"],
@@ -172,7 +183,7 @@ class Maintenance:
         if resolution:
             context["resolution"] = resolution.model_dump(mode="json")
         report = self.check(self.cfg["observe"], {}, target, context=context)
-        require(report, "passed", "single_instance", "ready", "writable_volume")
+        self.check_volume()
         if (
             report.get("target") != target
             or report.get("context") != context
@@ -202,6 +213,7 @@ class Maintenance:
             )
             if mode == "closed":
                 gates.maintenance(db, "closed")
+            self.check_volume()
             if mode != "open":
                 db.execute("UPDATE recovery_state SET hold=NULL WHERE hold=%s", (self.hold,))
                 gates.maintenance(db, "open")
@@ -243,6 +255,7 @@ class Maintenance:
         ):
             raise Conflict("different service, operation or review")
         report = self.observe("resolve", request.review, request)
+        require(report, *HEALTH)
         approval = request.digest()
         if report["instance"] != request.instance or report.get("approval") != approval:
             raise Conflict("independent decision required for the exact version")
@@ -286,12 +299,14 @@ class Maintenance:
         with db.transaction():
             if self.assert_owner(db) != "draining":
                 raise Conflict("changed maintenance state")
+            self.check_volume()
         entry = dict(request=request.model_dump(mode="json"), evidence=digest(report))
         log[approval] = entry
         self.step("draining")
 
         def before_clear(connection, key, uploads):
             # Called only after the owner, retention and grace checks, under the version lock.
+            self.check_volume()
             item = pending.get(key, {})
             if "checkpoint" in item:
                 row = connection.execute(
@@ -307,10 +322,12 @@ class Maintenance:
                         raise Conflict("changed multipart upload")
                     entry["aborting"] = item["checkpoint"]
                     self.step("draining")
+                    self.check_volume()
                     return
             if uploads:
                 raise Conflict("unreviewed multipart upload")
 
+        self.check_volume()
         result = retention.collect(
             Registry(self.database, {}, replace(self.reader, before_clear=before_clear)),
             request.project,
@@ -360,6 +377,22 @@ class Maintenance:
             phase = self.job["phase"]
             with db.transaction():
                 mode = self.assert_owner(db)
+                if (
+                    phase == "opening"
+                    and self.job["decision"] == "defer"
+                    and (
+                        mode == "draining"
+                        and action in ("close", "resolve")
+                        or mode == "closed"
+                        and action in ("close", "handoff", "recover")
+                    )
+                ):
+                    # The prior defer never committed. Keep its evidence even when
+                    # the original service is gone and can no longer be reopened.
+                    interrupted = {k: self.job.pop(k) for k in ("decision", "observed", "evidence")}
+                    self.job.setdefault("interrupted", []).append(interrupted)
+                    phase = mode
+                    self.step(phase)
                 if action == "drain" and phase == "enter" and mode in ("open", "draining"):
                     if mode == "open":
                         gates.maintenance(db, "draining")
@@ -402,11 +435,18 @@ class Maintenance:
                     raise Conflict("reopen review changed")
             report = self.observe(action, audit)
             if action in ("defer", "handoff"):
+                require(report, *HEALTH)
                 if report["instance"] != self.job["instance"]:
                     raise Conflict("storage instance changed")
                 if action == "handoff" and phase == "closed":
                     require(report, "requests_idle", "multipart_idle", "metadata_durable")
-                    self.step("handoff", preflight=digest(report))
+                    # The external observation ran outside the admission transaction.
+                    with db.transaction():
+                        if self.assert_owner(db) != "closed":
+                            raise Conflict("admission changed during storage observation")
+                        gates.maintenance(db, "closed")
+                        self.check_volume()
+                        self.step("handoff", preflight=digest(report))
                     return "attended-handoff"
                 if action != "defer" or phase not in ("draining", "closed", "opening"):
                     raise Conflict("cannot withdraw after handing over storage")
@@ -416,10 +456,35 @@ class Maintenance:
                 "recovery",
                 "opening",
             ):
-                if report["instance"] == self.job["instance"]:
+                # A durable opening intent does not mean the transaction committed.
+                # Keep the first fault even if a later observation appears clean.
+                changed = (
+                    phase == "opening"
+                    and mode == "closed"
+                    and report["instance"] != self.job["observed"]
+                )
+                result = clean(report, partial=True)
+                if mode == "closed" and result is False:
+                    # A container may restart in the same Pod. Preserve the first
+                    # explicit fault even when the instance check below fails.
+                    self.job.setdefault("shutdown", digest(report))
+                    self.step("recovery")
+                if not changed and report["instance"] == self.job["instance"]:
                     raise Conflict("expected a distinct recovered instance")
+                if not changed and result is None:
+                    # Retry readiness when the observer has no shutdown verdict yet.
+                    require(report, *HEALTH)
+                if changed or (
+                    action == "reopen"
+                    and (phase not in ("handoff", "opening") or result is not True)
+                ):
+                    if mode == "closed" and result is not False:
+                        self.job.setdefault("shutdown", digest(report))
+                        self.step("recovery")
+                    raise Conflict("abnormal shutdown or replacement requires independent review")
                 require(
                     report,
+                    *HEALTH,
                     "old_stopped",
                     "requests_idle",
                     "multipart_idle",
@@ -427,18 +492,15 @@ class Maintenance:
                     "isolated_write",
                     "denial",
                 )
-                if action == "reopen":
-                    if phase not in ("handoff", "opening") or not clean(report):
-                        if phase != "opening":
-                            self.step("recovery", shutdown=digest(report))
-                        raise Conflict("abnormal shutdown requires independent recovery review")
-                elif not re.fullmatch("[0-9a-f]{64}", audit or "") or report.get("review") != audit:
-                    raise Conflict("independent recovery review required")
-                else:
+                if action == "recover":
+                    if (
+                        not re.fullmatch("[0-9a-f]{64}", audit or "")
+                        or report.get("review") != audit
+                    ):
+                        raise Conflict("independent recovery review required")
                     require(
                         report, "references_reconciled", "logs_reconciled", "authority_reconciled"
                     )
-                if action == "recover":
                     if mode == "closed":
                         current = review(db, self.reader)
                         if (

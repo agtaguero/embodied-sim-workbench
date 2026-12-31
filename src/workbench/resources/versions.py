@@ -6,8 +6,9 @@ from io import BytesIO
 from contracts import Version
 from contracts.api import External, Inventory, Manifest, Upload
 from contracts.artifacts import Batch
-from workbench.access import Conflict, Denied, Missing, Pod, instance, member
+from workbench.access import Conflict, Denied, Missing, Pod, file_read, instance, member
 from workbench.datasets import service as datasets
+from workbench.execution.gates import require_unbound
 from workbench.execution.runs import (
     check_native_document,
     check_sidecar,
@@ -134,6 +135,7 @@ class Registry:
             actor = identify()
             with db.transaction():
                 member(db, project, actor, "write")
+                file_read(db)
                 existing = db.execute(
                     "SELECT * FROM versions WHERE project=%s AND id=%s", (project, version_id)
                 ).fetchone()
@@ -317,6 +319,7 @@ class Registry:
             actor = identify()
             with db.transaction():
                 member(db, project, actor)
+                file_read(db)
                 info = inventory(db, lookup(db, project, ref.version_id))
             if info.state != "ready" or not info.available or info.version != ref:
                 raise Conflict("unavailable version or digest mismatch")
@@ -350,7 +353,9 @@ class Registry:
                 )
                 raise
 
-    def change(self, project, actor, version_id, *, protect=None, expected=None, guard=None):
+    def change(
+        self, project, actor, version_id, *, protect=None, expected=None, guard=None, site=None
+    ):
         with self.database.session(project, version_id) as db, db.transaction():
             member(db, project, actor, "manage")
             row = lookup(db, project, version_id)
@@ -361,6 +366,7 @@ class Registry:
             if guard:
                 guard(db, row)
             if protect is None:
+                require_unbound(db, project, site, row)
                 if row["state"] == "ready" and active_input(db, project, version_id):
                     raise Conflict("input still required by an unfinished run")
                 db.execute(

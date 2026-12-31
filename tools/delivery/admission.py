@@ -9,6 +9,7 @@ from pathlib import Path
 
 from contracts.api.trial import Trial
 from tools.delivery.build import migrations
+from tools.delivery.transaction import predates_collection_intent
 from workbench.access import Conflict
 from workbench.execution import gates
 
@@ -36,8 +37,7 @@ def schema(db):
 
 def ownership(db, operation, *, claim=False, release=False):
     """Serialize with recovery under the admission row lock, including across restarts."""
-    if not db.execute("SELECT to_regclass('recovery_state') AS fence").fetchone()["fence"]:
-        # Only migrations from versions before the recovery fence take this path.
+    if not gates.has_recovery_fence(db):
         return
     owner = "application:" + operation if operation else None
     row = db.execute("SELECT hold FROM recovery_state FOR UPDATE").fetchone()
@@ -135,9 +135,14 @@ def activate(db, trial, target, previous, *, rollback=False, operation=None):
             raise Conflict("site gate missing or reserved")
         # An idempotent retry after COMMIT may see an already open station.
         ownership(db, operation if gate["mode"] != "open" else None)
-        if target.get("schema"):
+        if "schema" in target or trial is not None:
             actual = schema(db)
-            if actual[: len(target["schema"])] != target["schema"]:
+            declared = target.get("schema") or []
+            # Older schedulers infer removal from visibility. Do not reopen or
+            # roll back to one once the queue requires explicit release intent.
+            if predates_collection_intent(actual, declared):
+                raise Conflict("target predates explicit collection decisions")
+            if not declared or actual[: len(declared)] != declared:
                 raise Conflict("schema not compatible with this target")
         old = previous and previous["runtime"].get("template")
         expected = trial and trial.digest()
@@ -187,14 +192,13 @@ def migrate(database, target, *, operation=None):
     expected = target["schema"]
     if not expected or migrations(Path(module.__file__).parent) != expected:
         raise ValueError("run migrations from the verified control version")
-    with database.session() as db, db.transaction():
+    with database.migration() as db:
         if installed(db):
             row = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
             if row["mode"] != "closed":
                 raise RuntimeError("close the existing gate before migration")
             ownership(db, operation)
-    database.initialize(closed=True)
-    with database.session() as db, db.transaction():
+        database.apply_migrations(db, closed=True)
         row = db.execute("SELECT mode FROM admission FOR UPDATE").fetchone()
         if row["mode"] != "closed" or schema(db) != expected:
             raise Conflict("migration did not establish the expected schema and admission")

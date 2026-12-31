@@ -866,7 +866,10 @@ def test_active_trial_requires_cpu_and_example_inputs(site, pair, enabled, monke
                 restore.trial({}, dict(index, business=dict(business, versions=versions)))
     sources.check_profiles(active.model_copy(update={"recipe": None}), business)
 
-    site.call("DELETE", "versions/recipe")
+    site.call("DELETE", "versions/recipe", code=409)
+    # Simulate a legacy record whose active reference was already hidden.
+    with site.db.session() as db:
+        db.execute("UPDATE versions SET state='hidden' WHERE id='recipe'")
     with pytest.raises(ValueError, match="CPU recipe"):
         backup.snapshot(pair.source, "withdrawn", "data")
     backup.abandon(pair.source, "withdrawn")
@@ -1615,7 +1618,10 @@ def test_recover_evaluation_installations_and_history(
         anchor = pair.capture("matrix")
         # No request has used this production recipe yet.
         unused = next(p for p in demonstrations if p.recipe.benchmark == "robotwin")
-        site.call("DELETE", f"versions/{unused.request.config.protocol.version_id}")
+        key = unused.request.config.protocol.version_id
+        site.call("DELETE", f"versions/{key}", code=409)
+        with site.db.session() as db:
+            db.execute("UPDATE versions SET state='hidden' WHERE id=%s", (key,))
         site.call("PUT", f"production/{unused.digest()}/revoked", code=409)
         with pytest.raises(ValueError, match="production version"):
             backup.snapshot(pair.source, "revoked", "data")
@@ -1814,6 +1820,7 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
     from botocore.exceptions import EndpointConnectionError
     from psycopg import Connection, OperationalError
 
+    from tools.delivery import storage
     from tools.delivery.storage import Maintenance, Resolution
     from tools.recovery.inspection import inspect
     from workbench.access import Denied
@@ -1850,13 +1857,14 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
         patch.setattr(site.objects.signer, "delete_object", lose)
         with pytest.raises(EndpointConnectionError):
             collect(site.registry, "lab", User(owner), "retiring")
+    volume = folder(pair.nvme / "separate-storage")
     policy = dict(
         settings,
         storage=dict(
             instance="lost",
             service="c" * 64,
             observe=["fixture"],
-            volume=dict(path=str(pair.nvme), identity=identity(pair.nvme)),
+            volume=dict(path=str(volume), identity=identity(volume)),
             sample=dict(
                 project="lab", version="sample", manifest=upload(payload).manifest.digest(), index=0
             ),
@@ -1936,6 +1944,33 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
     decide()
     approved = approval
     abort = client.abort_multipart_upload
+    old = volume.with_name("original-volume")
+
+    def swap_after(f):
+        def switched(*args, **kwargs):
+            result = f(*args, **kwargs)
+            volume.rename(old)
+            folder(volume)
+            return result
+
+        return switched
+
+    def reject_change(obj, method):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, method, swap_after(getattr(obj, method)))
+            try:
+                with pytest.raises(Conflict, match="wrong storage volume"):
+                    resolve()
+            finally:
+                if old.exists():
+                    volume.rmdir()
+                    old.rename(volume)
+
+    reject_change(storage, "review")
+    assert site.objects.uploads(key) == [transfer["upload_id"]]
+    with pair.db.session() as db:
+        row = db.execute("SELECT state FROM versions WHERE id='blocked'").fetchone()
+        assert row["state"] == "pending"
 
     def interrupted(**kwargs):
         abort(**kwargs)
@@ -2003,6 +2038,22 @@ def test_reviewed_abandonment_never_reopens_or_publishes(pair, site, tmp_path, m
     decide("discarding")
     assert resolve() == "discarded"
     decide("deleting")
+    # The volume can change while waiting for the version lock or reading S3.
+    original = Objects.clear
+
+    def delayed(*args, **kwargs):
+        volume.rename(old)
+        folder(volume)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Objects, "clear", delayed)
+        try:
+            with pytest.raises(Conflict, match="wrong storage volume"):
+                resolve()
+        finally:
+            volume.rmdir()
+            old.rename(volume)
     assert resolve() == "released"
     with pair.db.session() as db:
         assert db.execute("SELECT mode FROM admission").fetchone()["mode"] == "draining"

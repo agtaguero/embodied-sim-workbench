@@ -162,13 +162,17 @@ def create_app(
 
     @router.delete("/versions/{version_id}")
     def hide(project: Id, version_id: Id, auth: Auth) -> Inventory:
-        return registry.change(project, auth(), version_id)
+        return registry.change(project, auth(), version_id, site=site)
 
     @router.put("/versions/{version_id}/collection", status_code=202)
-    def collect(project: Id, version_id: Id, discard: bool, auth: Auth):
+    def collect(
+        project: Id, version_id: Id, discard: bool, auth: Auth, release: Sha256 | None = None
+    ):
         actor = auth()
         with registry.database.session(project, version_id) as db, db.transaction():
-            retention.schedule(db, project, actor, version_id, discard=discard)
+            retention.schedule(
+                db, project, actor, version_id, discard=discard, release=release, site=site
+            )
         return {"queued": version_id}
 
     @router.put("/versions/{version_id}/protection")
