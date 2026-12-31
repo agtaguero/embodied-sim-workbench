@@ -428,6 +428,8 @@ def native_episode(tmp_path, monkeypatch):
     "fault, error, message",
     [
         (None, StopIteration, "reached evaluation"),
+        ("already-off", StopIteration, "reached evaluation"),
+        ("unknown", ValueError, "unknown automatic physics"),
         ("update", RuntimeError, "Kit update failed"),
         ("advanced", ValueError, "physics advanced"),
         ("missing", ValueError, "missing egg holder"),
@@ -447,7 +449,8 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     env.seed_manager.seed_info[0] = env.seed_manager.seed_info.pop(3)
     env.seed_manager.get_seeds = lambda max_count: [0]
     setting = "/app/player/playSimulations"
-    settings = {setting: True}
+    initial = {"already-off": False, "unknown": None}.get(fault, True)
+    settings = {setting: initial}
 
     def set_setting(key, value):
         if fault != ("restore" if value else "disable"):
@@ -479,7 +482,7 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     )
 
     def reset(*, seed):
-        assert seed == [0] and settings[setting]
+        assert seed == [0] and settings[setting] is initial
         # The first native reset creates the simulation backend.
         env.sim = backend
         env.sim.sim = sim
@@ -487,8 +490,8 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
             Holder().apply_saved_pose()
         if fault == "duplicate":
             Holder().apply_saved_pose()
-        # Native stability checks must still run with physics enabled.
-        assert settings[setting] and sim.current_time_step_index == 342
+        # Native stability checks must see the original auto-step setting.
+        assert settings[setting] is initial and sim.current_time_step_index == 342
         if fault == "unstable":
             raise RuntimeError("All scene Unstable Error!")
 
@@ -499,8 +502,8 @@ def test_egg_holder_update_cannot_advance_unplaced_basket(
     env.run_eval = run
     with pytest.raises(error, match=message):
         dojo._episode(env, case, client, tmp_path, "fixture")
-    assert updates == ([] if fault in ("missing", "other", "disable") else [False])
-    assert settings == {setting: fault != "restore"}
+    assert updates == ([] if fault in ("missing", "other", "unknown", "disable") else [False])
+    assert settings == {setting: False if fault == "restore" else initial}
     assert Holder.apply_saved_pose is original
     assert env.seed_manager.get_seed_scene_info is pytest.fail
     assert not events and not client.ticks and not client.actions
